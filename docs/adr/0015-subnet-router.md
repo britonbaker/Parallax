@@ -68,8 +68,10 @@ operator's own Tailscale or Headscale objects (step 10, external mode).
   configuration moved to another Headscale, which doesn't know it; waiting;
   a failed look); only a look that finds the operator's node clears it
   (#119). A tailscaled socket that can't be reached means no router only
-  when the Tailscale interface is gone too; a socket that refuses gets a few
-  seconds for a restarting tailscaled to come back. A client is matched to
+  when no look found Parallax's own router (restarted, it would route its
+  saved routes again) and the Tailscale interface is gone too, the current
+  configuration's and the last applied one's; a socket that refuses gets a
+  few seconds for a restarting tailscaled to come back. A client is matched to
   its Headscale node by key and node id, since an earlier login can leave
   two nodes with one key.
   `parallax-tailscaled.service` is `PartOf=parallax.service` and wanted by

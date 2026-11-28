@@ -1196,9 +1196,9 @@ pub(crate) enum Owner {
 impl Owner {
     /// The node key to remember as Parallax's router, given what was
     /// remembered before this look.
-    pub(crate) fn remember(self, known: Option<String>) -> Option<String> {
+    pub(crate) fn remember(&self, known: Option<String>) -> Option<String> {
         match self {
-            Owner::Ours(key) => Some(key),
+            Owner::Ours(key) => Some(key.clone()),
             Owner::Theirs => None,
             Owner::Unknown => known,
         }
@@ -1256,16 +1256,30 @@ const TAILSCALED_BACK: Duration = Duration::from_secs(5);
 
 /// Take Parallax's own router's routes away, for a daemon about to remove
 /// its firewall ([`parallax_core::subnet_router::withdraw`]). `known`: the
-/// key the last look found as Parallax's. True if it withdrew; false if
-/// there was nothing to withdraw. `Err` when it can't tell that nothing
-/// routes: the firewall has to stay.
+/// key the last look found as Parallax's. `applied`: the configuration
+/// of the last apply that worked, whose Tailscale interface may still be
+/// the live one. True if it withdrew; false if there was nothing to
+/// withdraw. `Err` when it can't tell that nothing routes: the firewall
+/// has to stay.
 pub(crate) fn withdraw_router(
     config: &Config,
+    applied: Option<&Config>,
     socket: &str,
     known: Option<&str>,
 ) -> Result<bool, String> {
-    let interface = &config.server.headscale.interface;
-    if !tailscaled_reachable(socket, interface, TAILSCALED_BACK)? {
+    let mut interfaces = vec![config.server.headscale.interface.as_str()];
+    if let Some(applied) = applied {
+        interfaces.push(applied.server.headscale.interface.as_str());
+        interfaces.dedup();
+    }
+    if !tailscaled_reachable(socket, &interfaces, TAILSCALED_BACK)? {
+        // Gone for now, but Parallax's own router comes back with the
+        // routes it saved when its tailscaled restarts.
+        if known.is_some() {
+            return Err(format!(
+                "can't reach Parallax's router at {socket}; restarted, it would route again"
+            ));
+        }
         return Ok(false);
     }
     let api = headscale::Api::new(&config.server, owner::ConfigFiles::default());
@@ -1279,13 +1293,13 @@ pub(crate) fn withdraw_router(
 }
 
 /// Whether a tailscaled answers on `socket`. False only when none does and
-/// `interface` is gone too: with no tailscaled, nothing routes Tailscale
-/// peers' traffic. A socket that can't be reached says nothing about the
-/// router by itself (#119): it may have been moved or hidden (a stale bind
-/// mount), or its tailscaled may be restarting. So while `interface` is up
-/// that's an `Err`; a socket that refuses connections gets `wait` for its
-/// tailscaled to come back first.
-fn tailscaled_reachable(socket: &str, interface: &str, wait: Duration) -> Result<bool, String> {
+/// every one of `interfaces` is gone too: with no tailscaled, nothing
+/// routes Tailscale peers' traffic. A socket that can't be reached says
+/// nothing about the router by itself (#119): it may have been moved or
+/// hidden (a stale bind mount), or its tailscaled may be restarting. So
+/// while one of `interfaces` is up that's an `Err`; a socket that refuses
+/// connections gets `wait` for its tailscaled to come back first.
+fn tailscaled_reachable(socket: &str, interfaces: &[&str], wait: Duration) -> Result<bool, String> {
     let until = std::time::Instant::now() + wait;
     let refused = loop {
         match std::os::unix::net::UnixStream::connect(socket) {
@@ -1302,15 +1316,22 @@ fn tailscaled_reachable(socket: &str, interface: &str, wait: Duration) -> Result
             Err(_) => return Ok(true),
         }
     };
-    match interface_exists(interface) {
-        Ok(false) => Ok(false),
-        Ok(true) => Err(format!(
-            "can't reach tailscaled at {socket} ({refused}), but {interface} is up, so a tailscaled may still route"
-        )),
-        Err(e) => Err(format!(
-            "can't reach tailscaled at {socket} ({refused}), and can't tell whether {interface} is up: {e}"
-        )),
+    for interface in interfaces {
+        match interface_exists(interface) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(format!(
+                    "can't reach tailscaled at {socket} ({refused}), but {interface} is up, so a tailscaled may still route"
+                ))
+            }
+            Err(e) => {
+                return Err(format!(
+                    "can't reach tailscaled at {socket} ({refused}), and can't tell whether {interface} is up: {e}"
+                ))
+            }
+        }
     }
+    Ok(false)
 }
 
 /// Whether this network namespace has an interface named `name`.
@@ -2437,16 +2458,30 @@ mod router_tests {
     }
 
     #[test]
+    fn a_router_parallax_set_up_that_cant_be_reached_keeps_the_firewall() {
+        let dir = TempDir::new_in(&std::env::temp_dir(), "parallax-router-test").unwrap();
+        let socket = dir.path().join("tailscaled.sock");
+        let mut config = parallax_core::testing::canonical_config();
+        config.server.headscale.interface = "parallax-none0".into();
+        let socket = socket.to_str().unwrap();
+        assert_eq!(withdraw_router(&config, None, socket, None), Ok(false));
+        let err = withdraw_router(&config, None, socket, Some("nodekey:ab")).unwrap_err();
+        assert!(err.contains("would route again"), "{err}");
+    }
+
+    #[test]
     fn a_missing_socket_is_no_router_only_without_its_interface() {
         let dir = TempDir::new_in(&std::env::temp_dir(), "parallax-router-test").unwrap();
         let socket = dir.path().join("tailscaled.sock");
         let socket = socket.to_str().unwrap();
         assert_eq!(
-            tailscaled_reachable(socket, "parallax-none0", Duration::ZERO),
+            tailscaled_reachable(socket, &["parallax-none0"], Duration::ZERO),
             Ok(false)
         );
-        // `lo` stands in for a tailscale0 whose tailscaled can't be reached.
-        let err = tailscaled_reachable(socket, "lo", Duration::ZERO).unwrap_err();
+        // `lo` stands in for a tailscale0 whose tailscaled can't be reached,
+        // here the one the last good apply used.
+        let err =
+            tailscaled_reachable(socket, &["parallax-none0", "lo"], Duration::ZERO).unwrap_err();
         assert!(err.contains("lo is up"), "{err}");
     }
 
@@ -2457,7 +2492,7 @@ mod router_tests {
         // A socket file nobody listens on any more: connections are refused.
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         let socket = path.to_str().unwrap();
-        let err = tailscaled_reachable(socket, "lo", Duration::ZERO).unwrap_err();
+        let err = tailscaled_reachable(socket, &["lo"], Duration::ZERO).unwrap_err();
         assert!(err.contains("lo is up"), "{err}");
         let back = std::thread::spawn({
             let path = path.clone();
@@ -2471,7 +2506,7 @@ mod router_tests {
             }
         });
         assert_eq!(
-            tailscaled_reachable(socket, "lo", Duration::from_secs(5)),
+            tailscaled_reachable(socket, &["lo"], Duration::from_secs(5)),
             Ok(true)
         );
         drop(back.join().unwrap());
