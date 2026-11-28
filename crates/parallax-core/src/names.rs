@@ -536,13 +536,19 @@ pub fn kept_on_restore(
 ) -> Resolved {
     let used = used(new);
     let elsewhere = asked_on_save(Some(old), new);
-    known
+    let mut kept = allowed(new, public_ip, known);
+    kept.retain(|name, _| used.contains(name.as_str()) && !elsewhere.contains(name.as_str()));
+    kept
+}
+
+/// The answers of `resolved` that `config` allows with `public_ip` as the
+/// home's public IP ([`refused`]). Generation skips the others anyway;
+/// dropping them keeps a later change (a subnet or the public IP moving
+/// back) from making one count again before its name is asked.
+pub fn allowed(config: &Config, public_ip: Option<Ipv4Addr>, resolved: &Resolved) -> Resolved {
+    resolved
         .iter()
-        .filter(|(name, addresses)| {
-            used.contains(name.as_str())
-                && !elsewhere.contains(name.as_str())
-                && refused(new, public_ip, name, addresses).is_none()
-        })
+        .filter(|(name, addresses)| refused(config, public_ip, name, addresses).is_none())
         .map(|(name, addresses)| (name.clone(), addresses.clone()))
         .collect()
 }

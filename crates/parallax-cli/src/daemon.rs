@@ -1597,8 +1597,13 @@ impl Engine {
 
     /// Take a lookup's result, from the settings `from`: a new address is
     /// published and remembered in the database; a failure is logged once.
+    /// Answers at the old address no longer count; the name lookups that
+    /// follow ask for them again.
     fn note_public_ip(&mut self, found: Result<Found, Vec<String>>, from: Source) {
         if self.record_public_ip(found, from) {
+            let config = &self.view.config;
+            let ip = public_ip::effective(&config.server, self.view.public_ip);
+            self.record_names(names::allowed(config, ip, &self.view.names));
             self.publish();
         }
     }

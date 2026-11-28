@@ -56,9 +56,9 @@ home's DNS stays the only place a machine's address is written down.
   until it resolves again, and the daemon logs why once. An earlier answer
   is never kept in its place: a name that's gone may have been dropped on
   purpose, and its old address may belong to something else by now.
-  A save or a restore drops an answer its configuration refuses (a
-  network renumbered, the public IP moved), so changing back before the
-  next lookup doesn't make it count again. Answers aren't stored either; after a restart the first lookups run right
+  A save, a restore or a new public IP drops the answers that are refused
+  from then on (a network renumbered, the public IP moved), so changing
+  back before the next lookup doesn't make one count again. Answers aren't stored either; after a restart the first lookups run right
   after the first apply.
 - **A save can't add a problem.** The daemon looks up the names a change
   adds, and the names whose resolvers it changes (`upstream_dns`, or a zone
