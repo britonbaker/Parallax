@@ -847,7 +847,8 @@ async fn keep_router(mut views: Views, socket: String, mut stop: watch::Receiver
     // (a node's address, a name's answer) mustn't put the next look off (#78).
     let mut next = tokio::time::Instant::now();
     let mut pace = Pace::default();
-    // The node key the last look found as Parallax's own router.
+    // The node key a look last found as Parallax's own router; kept through
+    // looks that can't tell whose the router is (#119).
     let mut ours: Option<String> = None;
     'looking: loop {
         tokio::select! {
@@ -918,13 +919,13 @@ async fn keep_router(mut views: Views, socket: String, mut stop: watch::Receiver
         };
         let (wait, note) = match looked {
             Ok(look) if !look.done.is_empty() => {
-                ours = look.ours;
+                ours = look.owner.remember(ours);
                 look.done.iter().for_each(log);
                 next = tokio::time::Instant::now() + pace.after(Looked::Changed);
                 continue 'looking;
             }
             Ok(look) => {
-                ours = look.ours;
+                ours = look.owner.remember(ours);
                 (pace.after(Looked::Fine), look.note)
             }
             Err(e) => (pace.after(Looked::Failed), Some(e)),
