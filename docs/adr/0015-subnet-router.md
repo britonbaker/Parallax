@@ -62,10 +62,16 @@ operator's own Tailscale or Headscale objects (step 10, external mode).
   routes away (`tailscale set --advertise-routes=`: tailscaled then drops
   forwarded packets at once, Headscale or not), then removes the firewall.
   If that fails or takes too long, the daemon fails closed: it leaves the
-  firewall and `wg0` in place, as a crash does, and says so. A node key the
-  last look found as Parallax's is trusted at shutdown without asking
-  Headscale; a client is matched to its Headscale node by key and node id,
-  since an earlier login can leave two nodes with one key.
+  firewall and `wg0` in place, as a crash does, and says so. A node key a
+  look found as Parallax's is trusted at shutdown without asking
+  Headscale, and kept while later looks can't tell whose the router is (the
+  configuration moved to another Headscale, which doesn't know it; waiting;
+  a failed look); only a look that finds the operator's node clears it
+  (#119). A tailscaled socket that can't be reached means no router only
+  when the Tailscale interface is gone too; a socket that refuses gets a few
+  seconds for a restarting tailscaled to come back. A client is matched to
+  its Headscale node by key and node id, since an earlier login can leave
+  two nodes with one key.
   `parallax-tailscaled.service` is `PartOf=parallax.service` and wanted by
   it, so it stops, restarts and starts with Parallax.
 - **Native `tailscaled` runs as root, bounded:** only `CAP_NET_ADMIN` and

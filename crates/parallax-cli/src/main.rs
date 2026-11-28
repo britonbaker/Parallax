@@ -2463,8 +2463,11 @@ mod router_tests {
             let path = path.clone();
             move || {
                 std::thread::sleep(Duration::from_millis(300));
-                std::fs::remove_file(&path).unwrap();
-                std::os::unix::net::UnixListener::bind(&path).unwrap()
+                // Renamed into place, so the path is never missing meanwhile.
+                let fresh = path.with_extension("new");
+                let listener = std::os::unix::net::UnixListener::bind(&fresh).unwrap();
+                std::fs::rename(&fresh, &path).unwrap();
+                listener
             }
         });
         assert_eq!(
