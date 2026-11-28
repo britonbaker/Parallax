@@ -1907,13 +1907,14 @@ impl Engine {
             // The rows just copied in: what the database now holds.
             anyhow::Ok((lines, restored))
         })?;
-        // What the restored configuration doesn't use, or asks other
-        // resolvers for, goes; the lookups for those follow.
-        let used = names::used(&config);
-        let elsewhere = names::asked_on_save(Some(before.as_ref()), &config);
-        let mut resolved = self.view.names.clone();
-        resolved
-            .retain(|name, _| used.contains(name.as_str()) && !elsewhere.contains(name.as_str()));
+        // What the restored configuration doesn't use, asks other resolvers
+        // for, or refuses goes; the lookups for those follow.
+        let resolved = names::kept_on_restore(
+            &before,
+            &config,
+            public_ip::effective(&config.server, self.view.public_ip),
+            &self.view.names,
+        );
         self.replace(config);
         self.set_names_from_save(resolved, false);
         self.publish();
