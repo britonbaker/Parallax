@@ -27,6 +27,7 @@ pub enum ArtifactKind {
     ProxyRoutes,
     ClientConfig,
     HeadscalePolicy,
+    HeadscaleDns,
 }
 
 /// One generated file, addressed relative to the output directory.

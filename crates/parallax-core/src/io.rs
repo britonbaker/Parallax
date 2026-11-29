@@ -101,6 +101,8 @@ pub trait HeadscaleApi {
     fn get(&self, path: &str) -> Result<HttpReply>;
     /// `POST path` with the API key and a JSON body.
     fn post(&self, path: &str, body: &str) -> Result<HttpReply>;
+    /// `PUT path` with the API key and a JSON body.
+    fn put(&self, path: &str, body: &str) -> Result<HttpReply>;
 }
 
 /// Everything `apply` needs, bundled.
@@ -312,6 +314,18 @@ pub mod memory {
                 .get(&format!("POST {path}"))
                 .cloned()
                 .ok_or_else(|| Error::Headscale(format!("POST {path}: connection refused")))
+        }
+        /// Answered from the table under `PUT path`; recorded with the
+        /// posts as `PUT path`.
+        fn put(&self, path: &str, body: &str) -> Result<HttpReply> {
+            let key = format!("PUT {path}");
+            self.posted
+                .borrow_mut()
+                .push((key.clone(), body.to_string()));
+            self.replies
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| Error::Headscale(format!("{key}: connection refused")))
         }
     }
 

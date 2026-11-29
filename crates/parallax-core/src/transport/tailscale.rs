@@ -96,10 +96,10 @@ impl Transport for TailscaleTransport {
         })
     }
 
-    /// Headscale's policy (ADR 0017). The daemon pushes it; the routes
-    /// are the subnet router's (ADR 0015).
+    /// Headscale's policy and DNS settings (ADR 0017), which the daemon
+    /// keeps in place; the routes are the subnet router's (ADR 0015).
     fn generate(&self, model: &Model<'_>, _fs: &dyn FileSystem) -> Result<Vec<Artifact>> {
-        Ok(vec![crate::generate::headscale::render(model)?])
+        crate::generate::headscale::render(model)
     }
 
     fn export(&self, _model: &Model<'_>, _peer: &Peer, _platform: Platform) -> Result<Export> {

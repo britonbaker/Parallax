@@ -79,8 +79,13 @@ impl Api {
         Ok(Some(Secret::new(key)))
     }
 
-    /// `body` set: a POST of that JSON; otherwise a GET.
-    async fn ask(&self, path: &str, body: Option<&str>) -> std::result::Result<HttpReply, String> {
+    /// `method` is GET, POST or PUT; `body` is the JSON of a POST or PUT.
+    async fn ask(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> std::result::Result<HttpReply, String> {
         let uri: Uri = format!("{}{path}", self.url).parse().map_err(|e| {
             format!(
                 "server.headscale.server_url '{}' isn't a URL: {e}",
@@ -108,9 +113,10 @@ impl Api {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_connect_timeout(Some(TIMEOUT));
-        let mut request = match body {
-            Some(_) => Request::post(uri).header(header::CONTENT_TYPE, "application/json"),
-            None => Request::get(uri),
+        let mut request = match (method, body) {
+            ("PUT", Some(_)) => Request::put(uri).header(header::CONTENT_TYPE, "application/json"),
+            (_, Some(_)) => Request::post(uri).header(header::CONTENT_TYPE, "application/json"),
+            (_, None) => Request::get(uri),
         }
         .header(header::ACCEPT, "application/json");
         if let Some(key) = &key {
@@ -177,15 +183,14 @@ impl Api {
 impl Api {
     /// Blocks. Runs on a thread and runtime of its own, so it works from
     /// anywhere, inside an async runtime too (where it blocks that thread).
-    fn exchange(&self, path: &str, body: Option<&str>) -> Result<HttpReply> {
+    fn exchange(&self, method: &str, path: &str, body: Option<&str>) -> Result<HttpReply> {
         let run = || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| format!("starting a runtime: {e}"))?
-                .block_on(self.ask(path, body))
+                .block_on(self.ask(method, path, body))
         };
-        let method = if body.is_some() { "POST" } else { "GET" };
         std::thread::scope(|scope| {
             scope
                 .spawn(run)
@@ -198,11 +203,15 @@ impl Api {
 
 impl HeadscaleApi for Api {
     fn get(&self, path: &str) -> Result<HttpReply> {
-        self.exchange(path, None)
+        self.exchange("GET", path, None)
     }
 
     fn post(&self, path: &str, body: &str) -> Result<HttpReply> {
-        self.exchange(path, Some(body))
+        self.exchange("POST", path, Some(body))
+    }
+
+    fn put(&self, path: &str, body: &str) -> Result<HttpReply> {
+        self.exchange("PUT", path, Some(body))
     }
 }
 
