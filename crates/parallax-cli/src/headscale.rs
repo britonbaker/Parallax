@@ -302,6 +302,32 @@ mod tests {
     }
 
     #[test]
+    fn a_conditional_post_sends_if_match() {
+        let dir = scratch("post-if-match");
+        let key_file = dir.join("headscale-api.key");
+        std::fs::write(&key_file, "hskey-api-test\n").unwrap();
+        let (url, request) = serve_once(
+            "HTTP/1.1 412 Precondition Failed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+        let reply = api(&url, key_file)
+            .post_if_match("/api/v2/tailnet/-/acl", "{}", "\"ts-default\"")
+            .unwrap();
+        let request = request.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(reply.status, 412);
+        assert!(
+            request.starts_with("POST /api/v2/tailnet/-/acl HTTP/1.1"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("if-match: \"ts-default\"\r\n"),
+            "{request}"
+        );
+    }
+
+    #[test]
     fn sends_the_key_and_returns_any_status() {
         let dir = scratch("key");
         let key_file = dir.join("headscale-api.key");

@@ -70,15 +70,28 @@ start() {
     child=$!
 }
 
-child=
-trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 0' TERM INT
+# Stopping: Headscale first, then this, whatever either answers. The sleep
+# between looks runs in the background, so a stop isn't held up by it.
+child= sleeper=
+stop() {
+    [ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null || true
+    if [ -n "$child" ]; then
+        kill -TERM "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+    fi
+    exit 0
+}
+trap stop TERM INT
 
 loaded=$(stamp)
 load || say "$env_file holds something other than Parallax's DNS settings; starting Headscale without them"
 while :; do
     start "$@"
     while kill -0 "$child" 2>/dev/null; do
-        sleep 2
+        sleep 2 &
+        sleeper=$!
+        wait "$sleeper" 2>/dev/null || true
+        sleeper=
         now=$(stamp)
         [ "$now" != "$loaded" ] || continue
         loaded=$now

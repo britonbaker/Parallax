@@ -1231,8 +1231,8 @@ pub(crate) fn keep_policy(
 /// beside it, then renamed over it, so a reader never sees half of it.
 /// True if it wrote.
 pub(crate) fn write_if_changed(path: &Path, contents: &str) -> std::io::Result<bool> {
-    match std::fs::read_to_string(path) {
-        Ok(now) if now == contents => return Ok(false),
+    match std::fs::read(path) {
+        Ok(now) if now == contents.as_bytes() => return Ok(false),
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -1782,6 +1782,14 @@ fn run() -> anyhow::Result<()> {
                 parallax_core::headscale::keep_policy(server, &api, &wanted, true)?
             } else {
                 let live = parallax_core::headscale::policy(server, &api)?;
+                if live.trim().is_empty() {
+                    eoutln!(
+                        "Headscale at {} has no policy yet, so every Tailscale device reaches every other; the daemon writes this one within {} seconds",
+                        server.server_url,
+                        parallax_core::headscale::POLL_SECONDS
+                    );
+                    return Ok(());
+                }
                 match (
                     live == wanted,
                     parallax_core::headscale::policy_is_ours(&live),
