@@ -654,7 +654,7 @@ async fn dispatch(
             public_ip: public_ip::effective(&view.config.server, view.public_ip),
             names: view.names,
             tailnet: view.tailnet.map(Arc::unwrap_or_clone),
-            host_tailnet: view.host_tailnet,
+            host_tailnet: Box::new(view.host_tailnet),
         },
         Request::Load => Reply::Configuration {
             configuration: Box::new((*view.config).clone()),
@@ -662,7 +662,7 @@ async fn dispatch(
             public_ip: view.public_ip,
             names: view.names,
             tailnet: view.tailnet.map(Arc::unwrap_or_clone),
-            host_tailnet: view.host_tailnet,
+            host_tailnet: Box::new(view.host_tailnet),
         },
         Request::Logs { query } => {
             let open = logs.read().ok().and_then(|l| l.clone());

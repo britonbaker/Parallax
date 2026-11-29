@@ -82,7 +82,7 @@ pub enum Reply {
         tailnet: Option<Tailnet>,
         /// In host mode, the host router's own tailnet addresses and its user's
         /// other untagged devices; empty in own-router mode or when unknown.
-        host_tailnet: HostTailnet,
+        host_tailnet: Box<HostTailnet>,
     },
     Configuration {
         configuration: Box<Config>,
@@ -94,7 +94,7 @@ pub enum Reply {
         names: Resolved,
         #[serde(with = "node_list")]
         tailnet: Option<Tailnet>,
-        host_tailnet: HostTailnet,
+        host_tailnet: Box<HostTailnet>,
     },
     /// A change was saved (or nothing was asked to change), then applied.
     /// `error` says why the apply failed; the change stays saved either way.
@@ -292,7 +292,7 @@ mod tests {
             public_ip: Some(Ipv4Addr::new(1, 2, 3, 4)),
             names: found.clone(),
             tailnet: Some(nodes.clone()),
-            host_tailnet: host.clone(),
+            host_tailnet: Box::new(host.clone()),
         })
         else {
             panic!("not a configuration");
@@ -301,7 +301,7 @@ mod tests {
         assert_eq!(public_ip, Some(Ipv4Addr::new(1, 2, 3, 4)));
         assert_eq!(names, found);
         assert_eq!(tailnet, Some(nodes));
-        assert_eq!(host_tailnet, host);
+        assert_eq!(*host_tailnet, host);
     }
 
     #[test]

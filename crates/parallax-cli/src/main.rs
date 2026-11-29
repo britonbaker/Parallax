@@ -998,7 +998,7 @@ impl Ctx {
                     public_ip,
                     names,
                     tailnet,
-                    host_tailnet,
+                    host_tailnet: *host_tailnet,
                 },
             )),
             Some(other) => Err(unexpected(other)),
