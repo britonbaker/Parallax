@@ -933,6 +933,7 @@ mod tests {
                     user: user.into(),
                     address: address.into(),
                     name: format!("node-{node}"),
+                    routes: Vec::new(),
                 };
                 (node, member)
             })

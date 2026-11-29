@@ -44,3 +44,8 @@ pub use validate::Model;
 /// Tailscale's carrier-grade NAT range; every Tailscale node has an address here.
 pub const TAILSCALE_CGNAT: ipnet::Ipv4Net =
     ipnet::Ipv4Net::new_assert(std::net::Ipv4Addr::new(100, 64, 0, 0), 10);
+/// Tailscale's IPv6 range, which Headscale gives its nodes addresses in.
+pub const TAILSCALE_ULA: ipnet::Ipv6Net = ipnet::Ipv6Net::new_assert(
+    std::net::Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0),
+    48,
+);

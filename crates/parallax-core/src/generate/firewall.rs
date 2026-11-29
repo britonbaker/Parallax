@@ -37,7 +37,8 @@
 //!   mix of one configuration's NAT and another's filter (iptables commits
 //!   the two tables one after the other) never reaches more than the live
 //!   filter allows (`check_layers`, issue #56).
-//! - Tunnel peers are IPv4-only: IPv6 from a tunnel interface is dropped.
+//! - Tunnel peers are IPv4-only: IPv6 from a tunnel interface is dropped,
+//!   except to this node's own tailnet address, which is Tailscale's (ADR 0018).
 //! - Activity logging ([`crate::logging`]): new flows of logged peers get
 //!   [`FLOW_MARK`] in their connection mark, so the collector keeps only
 //!   theirs; their blocked attempts go to nflog group [`LOG_GROUP`],
@@ -47,14 +48,14 @@
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 
 use super::{Artifact, ArtifactKind};
 use crate::model::{FirewallBackend, LogLevel, PortRange, Proto};
 use crate::tier::Tier;
-use crate::transport;
+use crate::transport::{self, Transport as _};
 use crate::validate::{Model, ReachKind};
-use crate::Result;
+use crate::{Result, TAILSCALE_CGNAT, TAILSCALE_ULA};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chain {
@@ -91,6 +92,10 @@ pub enum Ct {
 pub enum Action {
     Accept,
     Drop,
+    /// Leave the packet to the host's own rules: nftables accepts it in
+    /// Parallax's table (other tables still see it), iptables returns from
+    /// Parallax's chain (an ACCEPT there would skip the host's INPUT rules).
+    Pass,
     /// Rewrite the destination to one address and port.
     Dnat {
         to: SocketAddrV4,
@@ -131,6 +136,8 @@ pub struct Rule {
     pub ct: Option<Ct>,
     /// Match IPv6 packets only (all other matches here are IPv4).
     pub ipv6: bool,
+    /// With `ipv6`: the destination prefix.
+    pub dst6: Option<Ipv6Net>,
     pub icmp_echo: bool,
     pub l4: Option<L4>,
     pub action: Action,
@@ -147,6 +154,7 @@ impl Rule {
             dst: Match::Any,
             ct: None,
             ipv6: false,
+            dst6: None,
             icmp_echo: false,
             l4: None,
             action,
@@ -195,6 +203,11 @@ impl Rule {
     }
     fn ipv6(mut self) -> Self {
         self.ipv6 = true;
+        self
+    }
+    fn dst6(mut self, net: Ipv6Net) -> Self {
+        self.ipv6 = true;
+        self.dst6 = Some(net);
         self
     }
 }
@@ -512,15 +525,35 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
 
     // Input: the WireGuard port from anywhere; from tunnels only the shim,
     // ping, granted services on the gateway host and the proxy.
-    rs.rules.push(
-        Rule::new(Chain::Input, Action::Drop, "tunnel peers are IPv4-only")
-            .iifs(&ingress)
-            .ipv6(),
-    );
+    //
+    // And the node's own tailnet address. tailscaled hands the interface
+    // only packets for its own addresses and the routes it serves (IPv4,
+    // where only the shim and proxy are local), each already checked against
+    // Headscale's policy. So IPv6 to Tailscale's range, or IPv4 to
+    // 100.64.0.0/10, is Tailscale's own traffic to this node (SSH,
+    // `tailscale serve`, Taildrop, apps on the host's tailnet address when
+    // Parallax uses the host's Tailscale), which Parallax must not take away
+    // (ADR 0018). After the invalid-state drop and, for IPv4, the marking of
+    // logged peers' connections, as for everything else on the host.
+    let tailnet_iif = transport::TailscaleTransport.ingress_interface(server);
+    let own_tailnet = |r: Rule| r.iif(tailnet_iif.clone());
     rs.rules.push(
         Rule::new(Chain::Input, Action::Drop, "invalid state")
             .iifs(&ingress)
             .ct(Ct::Invalid),
+    );
+    rs.rules.push(own_tailnet(
+        Rule::new(
+            Chain::Input,
+            Action::Pass,
+            "this node's own tailnet address: Tailscale's policy decides",
+        )
+        .dst6(TAILSCALE_ULA),
+    ));
+    rs.rules.push(
+        Rule::new(Chain::Input, Action::Drop, "tunnel peers are IPv4-only")
+            .iifs(&ingress)
+            .ipv6(),
     );
     rs.rules
         .push(Rule::new(Chain::Input, Action::Accept, "replies").ct(Ct::Reply));
@@ -539,6 +572,14 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
     if !log_flows.is_empty() {
         rs.rules.push(mark_flows(Chain::Input));
     }
+    rs.rules.push(own_tailnet(
+        Rule::new(
+            Chain::Input,
+            Action::Pass,
+            "this node's own tailnet address: Tailscale's policy decides",
+        )
+        .dst(Match::Cidr(TAILSCALE_CGNAT)),
+    ));
     rs.rules.push(
         Rule::new(Chain::Input, Action::Accept, "wireguard listen port")
             .l4(Some((Proto::Udp, server.wireguard.listen_port))),
@@ -1128,6 +1169,9 @@ pub mod nft {
         if let Some(m) = matcher("daddr", &r.dst) {
             parts.push(m);
         }
+        if let Some(net) = r.dst6 {
+            parts.push(format!("ip6 daddr {net}"));
+        }
         if r.icmp_echo {
             parts.push("icmp type echo-request".into());
         }
@@ -1153,7 +1197,7 @@ pub mod nft {
             parts.push(format!("{} dport {ports}", l4.proto.as_str()));
         }
         parts.push(match &r.action {
-            Action::Accept => "accept".into(),
+            Action::Accept | Action::Pass => "accept".into(),
             Action::Drop => "drop".into(),
             Action::Dnat { to } => format!("dnat ip to {to}"),
             Action::Jump(i) => format!("jump {}", tier_chain(*i)),
@@ -1394,6 +1438,7 @@ pub mod iptables {
                         }
                         parts.push(match &r.action {
                             Action::Accept => "-j ACCEPT".into(),
+                            Action::Pass => "-j RETURN".into(),
                             Action::Drop => "-j DROP".into(),
                             Action::Dnat { to } => format!("-j DNAT --to-destination {to}"),
                             Action::Jump(i) => format!("-j {}", own_chain(Chain::Tier(*i))),

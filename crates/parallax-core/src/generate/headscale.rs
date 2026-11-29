@@ -7,14 +7,17 @@
 //! reach into, so a guest's devices send only those to the gateway. Within
 //! them the firewall stays the gate, hosts and ports, as for WireGuard, and
 //! logs what it drops; between devices, which never pass the gateway, the
-//! policy is the only one.
+//! policy is the only one. Tailscale SSH works between a user's own devices
+//! (ADR 0018).
 
-use ipnet::Ipv4Net;
+use std::collections::BTreeMap;
+
+use ipnet::{IpNet, Ipv4Net};
 
 use super::{Artifact, ArtifactKind};
 use crate::model::{DnsMode, TransportKind};
 use crate::validate::{Model, ReachKind};
-use crate::Result;
+use crate::{Result, TAILSCALE_CGNAT, TAILSCALE_ULA};
 
 pub const PATH: &str = "headscale/policy.hujson";
 
@@ -120,7 +123,74 @@ fn entries(model: &Model<'_>) -> Vec<Entry> {
             ip: vec!["*".into()],
         });
     }
+    for (user, routes) in own_routes(model).0 {
+        out.push(Entry {
+            comment: format!("{user}'s own subnet routers, for {user}'s devices only"),
+            src: vec![format!("{user}@")],
+            dst: routes.iter().map(ToString::to_string).collect(),
+            ip: vec!["*".into()],
+        });
+    }
     out
+}
+
+/// The subnet routes each active Tailscale peer's own nodes serve, which
+/// its devices may reach (ADR 0018), by user, and the routes left out, each
+/// with why.
+/// `autogroup:self` covers the nodes' own addresses, not their routes.
+///
+/// A route goes in only if it's safe to give that user: no exit route
+/// (Parallax is never an exit node, and Headscale can't keep a user to
+/// their own exit nodes without tags), nothing inside the tailnet's own
+/// ranges, nothing overlapping Parallax's routes (the gateway's own
+/// tailscaled serves those in host mode, and only Parallax's firewall may
+/// decide them). A route another user's node also serves is already gone:
+/// [`crate::headscale::tailnet`] leaves it out, judged against every node
+/// Headscale has, and [`crate::headscale::contested_routes`] says so.
+pub fn own_routes(model: &Model<'_>) -> (BTreeMap<String, Vec<IpNet>>, Vec<String>) {
+    let mut out: BTreeMap<String, Vec<IpNet>> = BTreeMap::new();
+    let mut problems = Vec::new();
+    let Some(tailnet) = model.tailnet() else {
+        return (out, problems);
+    };
+    let parallax: Vec<IpNet> = crate::subnet_router::routes(model)
+        .into_iter()
+        .map(IpNet::V4)
+        .collect();
+    let tailnet_ranges = [IpNet::V4(TAILSCALE_CGNAT), IpNet::V6(TAILSCALE_ULA)];
+    let overlaps = |a: &IpNet, b: &IpNet| a.contains(b) || b.contains(a);
+    for user in users(model.active_peers()) {
+        let user = user.trim_end_matches('@');
+        let mut mine: Vec<IpNet> = Vec::new();
+        for (_, node) in crate::headscale::nodes_of(tailnet, user) {
+            for route in &node.routes {
+                let why = if route.prefix_len() == 0 {
+                    // An exit node: not a problem, just not given.
+                    continue;
+                } else if parallax.contains(route) {
+                    // Parallax's own, served by the gateway's tailscaled.
+                    continue;
+                } else if parallax.iter().any(|p| overlaps(p, route)) {
+                    "overlaps Parallax's own routes".to_string()
+                } else if tailnet_ranges.iter().any(|t| overlaps(t, route)) {
+                    "overlaps the tailnet's own addresses".to_string()
+                } else {
+                    mine.push(*route);
+                    continue;
+                };
+                problems.push(format!(
+                    "user {user}'s node {:?} serves {route}, which {why}",
+                    node.name
+                ));
+            }
+        }
+        mine.sort();
+        mine.dedup();
+        if !mine.is_empty() {
+            out.insert(user.to_string(), mine);
+        }
+    }
+    (out, problems)
 }
 
 fn list(items: &[String]) -> String {
@@ -139,7 +209,8 @@ pub fn policy(model: &Model<'_>) -> String {
         "{MARKER}\n\
          // Each Tailscale peer is a Headscale user. Its devices may send into the routes\n\
          // its grants reach (Parallax's firewall checks hosts and ports there), to\n\
-         // Parallax's DNS server and proxy, and to each other. Nothing else is allowed.\n\
+         // Parallax's DNS server and proxy, and to each other (Tailscale SSH too).\n\
+         // Nothing else is allowed.\n\
          {{\n  \"grants\": ["
     );
     let entries = entries(model);
@@ -156,7 +227,20 @@ pub fn policy(model: &Model<'_>) -> String {
     if !entries.is_empty() {
         s.push_str("\n  ");
     }
-    s.push_str("]\n}\n");
+    s.push(']');
+    // Tailscale SSH as Tailscale's default policy has it between a user's
+    // own devices, but `accept`: `check` would hold every session until the
+    // user logs in again, and Headscale here has no OIDC to do it (ADR 0018).
+    let everyone = users(model.active_peers());
+    if !everyone.is_empty() {
+        s.push_str(&format!(
+            ",\n  // Tailscale SSH between a user's own devices, as any user or root\n  \
+             \"ssh\": [\n    {{\"action\": \"accept\", \"src\": {}, \"dst\": [\"autogroup:self\"], \
+             \"users\": [\"autogroup:nonroot\", \"root\"]}}\n  ]",
+            list(&everyone)
+        ));
+    }
+    s.push_str("\n}\n");
     s
 }
 
@@ -218,6 +302,7 @@ mod tests {
     use super::*;
     use crate::model::{Peer, TailscalePeer};
     use crate::testing::{canonical_config, today};
+    use std::net::Ipv4Addr;
 
     fn tailscale(name: &str, grants: &[&str]) -> Peer {
         Peer {
@@ -269,6 +354,100 @@ mod tests {
                 "{dst} in {routes:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_users_devices_reach_only_the_safe_routes_of_its_own_nodes() {
+        use crate::headscale::{Member, Tailnet};
+        let node = |user_id, user: &str, last, routes: &[&str]| Member {
+            user_id,
+            user: user.into(),
+            address: Ipv4Addr::new(100, 64, 0, last),
+            name: format!("{user}-{last}"),
+            routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
+        };
+        let mut config = canonical_config();
+        config.peers.push(tailscale("grandma", &["family"]));
+        config.peers.push(tailscale("sister", &["personal"]));
+        let tailnet = Tailnet::from([
+            (
+                1,
+                node(
+                    1,
+                    "grandma",
+                    1,
+                    &[
+                        "0.0.0.0/0",
+                        "::/0",
+                        "100.64.5.0/24",
+                        "192.168.50.0/24",
+                        "198.18.0.0/16",
+                        "198.18.1.0/24",
+                        "2001:db8::/48",
+                    ],
+                ),
+            ),
+            (2, node(1, "grandma", 2, &["192.168.50.0/24"])),
+            (3, node(2, "sister", 3, &["192.168.60.0/24"])),
+            // Not a peer: its exit route gives no one anything.
+            (4, node(3, "stranger", 4, &["0.0.0.0/0"])),
+        ]);
+        let model = Model::resolve(&config, today())
+            .unwrap()
+            .with_tailnet(Some(tailnet));
+        let (routes, problems) = own_routes(&model);
+        let shown: Vec<(String, Vec<String>)> = routes
+            .iter()
+            .map(|(u, r)| (u.clone(), r.iter().map(ToString::to_string).collect()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "grandma".to_string(),
+                    vec!["192.168.50.0/24".to_string(), "2001:db8::/48".to_string()]
+                ),
+                ("sister".to_string(), vec!["192.168.60.0/24".to_string()])
+            ]
+        );
+        assert_eq!(
+            problems,
+            [
+                "user grandma's node \"grandma-1\" serves 100.64.5.0/24, which overlaps the tailnet's own addresses",
+                "user grandma's node \"grandma-1\" serves 198.18.0.0/16, which overlaps Parallax's own routes",
+            ]
+        );
+        let text = policy(&model);
+        assert!(
+            text.contains(
+                r#"{"src": ["grandma@"], "dst": ["192.168.50.0/24", "2001:db8::/48"], "ip": ["*"]}"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"{"src": ["sister@"], "dst": ["192.168.60.0/24"], "ip": ["*"]}"#),
+            "{text}"
+        );
+        assert!(!text.contains("0.0.0.0/0"), "{text}");
+    }
+
+    #[test]
+    fn tailscale_ssh_only_between_a_users_own_devices() {
+        let text = policy_for(&canonical_config());
+        assert!(!text.contains("\"ssh\""), "{text}");
+
+        let mut config = canonical_config();
+        config.peers.push(tailscale("grandma", &["family"]));
+        config.peers.push(tailscale("sister", &["personal"]));
+        let text = policy_for(&config);
+        let ssh: Vec<&str> = text.lines().filter(|l| l.contains("\"action\"")).collect();
+        assert_eq!(
+            ssh,
+            [
+                r#"    {"action": "accept", "src": ["grandma@", "sister@"], "dst": ["autogroup:self"], "users": ["autogroup:nonroot", "root"]}"#
+            ],
+            "{text}"
+        );
     }
 
     #[test]

@@ -1788,10 +1788,23 @@ fn run() -> anyhow::Result<()> {
             let (config, learned) = ctx.load_for_generation()?;
             let model = model_for(&config, today(), &learned)?;
             print_warnings(&model.name_problems());
-            let wanted = generate::headscale::policy(&model);
-            out!("{wanted}")?;
             let api = headscale::Api::new(&config.server, ctx.config_files());
             let server = &config.server.headscale;
+            // With Headscale's nodes, also the routes a node outside the
+            // peers' serves too; without, what the model alone says.
+            let left_out = match parallax_core::headscale::users(server, &api)
+                .and_then(|users| Ok((parallax_core::headscale::nodes(server, &api)?, users)))
+            {
+                Ok((nodes, users)) => {
+                    parallax_core::headscale::left_out_routes(&model, &nodes, &users)
+                }
+                Err(_) => generate::headscale::own_routes(&model).1,
+            };
+            for p in left_out {
+                eoutln!("warning: left out of the policy: {p}");
+            }
+            let wanted = generate::headscale::policy(&model);
+            out!("{wanted}")?;
             let state = if take_over {
                 // The policy follows the firewall, never ahead of it: with a
                 // daemon, only while its last apply (of this configuration) worked.
@@ -1993,7 +2006,7 @@ fn doctor(ctx: &Ctx) -> anyhow::Result<()> {
         .map(|(config, _, _)| config)
         .map_err(Clone::clone);
     let mut checks = parallax_core::doctor::diagnose(config.clone(), sys);
-    if let Ok((config, _, learned)) = &loaded {
+    if let Ok((config, revision, learned)) = &loaded {
         let known = public_ip::effective(&config.server, learned.public_ip);
         checks.push(parallax_core::doctor::public_ip_check(config, known));
         let api = headscale::Api::new(&config.server, files);
@@ -2010,9 +2023,17 @@ fn doctor(ctx: &Ctx) -> anyhow::Result<()> {
             checks.push(parallax_core::subnet_router::check(&model, &ts, &api));
         }
         // With what names resolved to, as the daemon's policy has them.
-        if let Ok(model) = model_for(config, today(), learned) {
+        // Without a daemon, the nodes as Headscale has them now, as
+        // `parallax headscale policy` reads them: the policy gives users their
+        // nodes' routes (ADR 0018). A failed read is the checks' to report.
+        let mut learned = learned.clone();
+        if revision.is_none() && learned.tailnet.is_none() {
+            learned.tailnet = find_tailnet(config).ok().flatten();
+        }
+        if let Ok(model) = model_for(config, today(), &learned) {
             checks.push(parallax_core::headscale::check_policy(&model, &api));
             checks.push(parallax_core::headscale::check_dns(&model, &api));
+            checks.push(parallax_core::headscale::check_features(&model, &api));
         }
     }
     let mut failed = 0;

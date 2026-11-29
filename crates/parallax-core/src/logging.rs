@@ -1142,6 +1142,7 @@ mod tests {
             user: user.into(),
             address: Ipv4Addr::new(100, 64, 0, last),
             name: format!("{user}-{last}"),
+            routes: Vec::new(),
         };
         let tailnet = Tailnet::from([
             (1, member(4, "grandma", 1)),
@@ -1246,6 +1247,7 @@ mod tests {
                 user: "grandma".into(),
                 address: Ipv4Addr::new(100, 64, 0, 1),
                 name: format!("device-{node}"),
+                routes: Vec::new(),
             };
             Tailnet::from([(node, member)])
         };

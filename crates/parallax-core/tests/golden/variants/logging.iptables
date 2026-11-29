@@ -22,6 +22,7 @@
 -A PARALLAX_INPUT -i tailscale0 -d 10.8.0.1/32 -p tcp --dport 53 -m comment --comment "dns shim" -j ACCEPT
 -A PARALLAX_INPUT -i wg0 -m set --match-set log_flows_ee71b1dad50b949a src -m conntrack --ctstate NEW -m comment --comment "logged peers: mark new flows" -j CONNMARK --or-mark 0x20000000
 -A PARALLAX_INPUT -i tailscale0 -m set --match-set log_flows_ee71b1dad50b949a src -m conntrack --ctstate NEW -m comment --comment "logged peers: mark new flows" -j CONNMARK --or-mark 0x20000000
+-A PARALLAX_INPUT -i tailscale0 -d 100.64.0.0/10 -m comment --comment "this node's own tailnet address: Tailscale's policy decides" -j RETURN
 -A PARALLAX_INPUT -p udp --dport 51820 -m comment --comment "wireguard listen port" -j ACCEPT
 -A PARALLAX_INPUT -i wg0 -p icmp --icmp-type echo-request -m comment --comment "ping the gateway" -j ACCEPT
 -A PARALLAX_INPUT -i tailscale0 -p icmp --icmp-type echo-request -m comment --comment "ping the gateway" -j ACCEPT

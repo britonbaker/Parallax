@@ -524,6 +524,32 @@ or its socket can't be reached while `tailscale0` is still up), it leaves
 the firewall and `wg0` in place and says so in its log. The routes
 come back on the next start.
 
+### Tailscale's own features
+
+Parallax doesn't take any of Tailscale's features away (ADR 0018). Between
+a user's own devices, everything works as on any tailnet: they reach each
+other, send files with Taildrop, and use Tailscale SSH (Parallax's policy
+allows it as any user or root, without the periodic login check of
+Tailscale's default; a device serves SSH only once its owner runs
+`tailscale set --ssh`). A subnet router of the user's own, with its routes
+approved in Headscale, is reachable from that user's devices and nobody
+else's. Parallax never approves those routes, and leaves out one that
+overlaps its own routes, the tailnet's addresses, or a route another user's
+node or a tagged node serves (`parallax doctor` names it). Exit nodes stay off. MagicDNS
+names, certificates and Taildrop are Headscale's settings in `config.yaml`;
+`parallax doctor` shows them, and warns when a network's zone is your
+MagicDNS domain or inside it (on devices one would hide the other). A
+MagicDNS domain below a zone, as `ts.mydomain.com` under `mydomain.com`, is
+fine.
+
+When the gateway uses this machine's own Tailscale, your devices reach the
+gateway host itself on its tailnet address, as Tailscale allows them;
+Parallax's firewall still keeps WireGuard peers to their grants there.
+
+Not available with Headscale: Funnel, Tailscale Services and app
+connectors. Not offered by Parallax: Taildrive, and sharing a device with
+another user.
+
 ### Certificates for Tailscale devices
 
 For `tailscale cert` and HTTPS `tailscale serve`, `dns.base_domain` must be a

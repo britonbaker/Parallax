@@ -57,7 +57,11 @@
 # tell they're gone, (aa) after an unclean stop the router routes nothing until
 # the daemon is back, (ac) a host's own tailscaled is never logged in, and one
 # Parallax logged in loses its routes, (y) an operator's expired node, its tailscaled
-# restarted, stays theirs, (ab) the proxy follows a port change without a restart,
+# restarted, stays theirs, (ad) Tailscale works as it normally would: a user's own
+# devices reach each other, with Taildrop, Tailscale SSH and MagicDNS names, a gateway
+# host's own Tailscale stays reachable from them, a user's own subnet router serves
+# that user, and `tailscale cert` works (with PEBBLE), none of it for another user's
+# devices, (ab) the proxy follows a port change without a restart,
 # and without a CA bundle a change still applies, all but the proxied access it adds. Every change goes through
 # the daemon and takes effect without SIGHUP.
 set -euo pipefail
@@ -73,7 +77,7 @@ for t in nft wg ip dnsmasq dig curl openssl ping python3; do command -v $t >/dev
 PREFIX="${NETNS_PREFIX-pxit$$-}"
 [[ $PREFIX =~ ^[A-Za-z0-9_-]*$ ]] || { echo "NETNS_PREFIX may hold only letters, digits, _ and -"; exit 2; }
 NAMESPACES=""
-for ns in home gw client foreign net ctr tsc; do NAMESPACES+=" $PREFIX$ns"; done
+for ns in home gw client foreign net ctr tsc lab; do NAMESPACES+=" $PREFIX$ns"; done
 # Cleanup kills everything in these namespaces, so never adopt ones that already exist.
 for ns in $NAMESPACES; do
     ip netns list | grep >/dev/null "^$ns\( \|$\)" && { echo "namespace $ns already exists; delete it first"; exit 2; }
@@ -1353,6 +1357,11 @@ log:
 # As docker/headscale/config.yaml has it: Parallax writes the policy.
 policy:
   mode: database
+# MagicDNS names under a name of their own below the home zone, as
+# docker/headscale/config.yaml has it; (ad) turns certificates on.
+dns:
+  magic_dns: true
+  base_domain: ts.mydomain.com
 YAML
     # Under the image's entrypoint, which loads the DNS settings the daemon
     # writes and restarts Headscale when they change.
@@ -2021,6 +2030,342 @@ assert s["BackendState"] == "NeedsLogin", s["BackendState"]' || fail "(ac) Paral
     inns gw ip link del probe0
     pass "(ac) a host's own tailscaled is never logged in, and one Parallax logged in loses its routes, so it routes nothing after an unclean stop"
 
+    # (ad) Tailscale works as it normally would (ADR 0018): Parallax takes none
+    # of its features away. The phone's user gets a second device, which the
+    # phone reaches directly, with Taildrop, Tailscale SSH and MagicDNS names
+    # next to Parallax's split DNS; the gateway host's own Tailscale, logged in
+    # as that user, is reachable from the phone over IPv4 and IPv6 on a port no
+    # grant opens; a subnet router of that user serves that user; and with
+    # PEBBLE (an ACME test CA) `tailscale cert` gets a certificate through
+    # Headscale's DNS-01 provider. The family user's device, same grant, gets
+    # none of it.
+    ad_wait() { # tries (half seconds), command...
+        local n=$1; shift
+        for _ in $(seq "$n"); do "$@" && return 0; sleep 0.5; done
+        return 1
+    }
+    user_id() { # Headscale user name -> id
+        hs_api GET /api/v1/user | python3 -c '
+import json, sys
+print(next(u["id"] for u in json.load(sys.stdin)["users"] if u["name"] == sys.argv[1]))' "$1"
+    }
+    user_key() { # Headscale user id -> a single-use pre-auth key
+        hs_api POST /api/v1/preauthkey "{\"user\":\"$1\",\"reusable\":false,\"expiration\":\"2099-01-01T00:00:00Z\"}" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["preAuthKey"]["key"])'
+    }
+    PHONE_USER=$(user_id phone)
+    ACME="$WORK/acme"
+    ACME_ENV=()
+    if [ -n "${PEBBLE:-}" ]; then
+        # Pebble behind acme-fakes.py's proxy on the phone's side of the
+        # gateway, its test lookups answered by the fake acme-dns that
+        # Headscale's acmedns provider writes to. A throwaway CA for its HTTPS,
+        # which devices trust through SSL_CERT_FILE.
+        mkdir -p "$ACME"
+        FAKES="$(cd "$(dirname "$0")" && pwd)/acme-fakes.py"
+        (
+            cd "$ACME"
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+                -subj /CN=parallax-acme-test-ca -keyout ca.key -out ca.pem \
+                -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign
+            openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=pebble \
+                -keyout pebble.key -out pebble.csr
+            printf 'subjectAltName=IP:10.114.0.1,IP:127.0.0.1\n' > ext
+            openssl x509 -req -in pebble.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
+                -extfile ext -out pebble.pem
+        ) >/dev/null 2>&1 || fail "(ad) could not make the ACME test CA's certificate"
+        chmod -R a+rX "$ACME"
+        cat > "$ACME/pebble.json" <<JSON
+{"pebble": {"listenAddress": "127.0.0.1:14001", "managementListenAddress": "127.0.0.1:15000",
+ "certificate": "$ACME/pebble.pem", "privateKey": "$ACME/pebble.key", "httpPort": 5002, "tlsPort": 5001,
+ "ocspResponderURL": "", "externalAccountBindingRequired": false, "keyAlgorithm": "ecdsa",
+ "profiles": {"default": {"description": "netns test", "validityPeriod": 86400}}}}
+JSON
+        echo '{"sub-phone-laptop": {"username": "acme-user", "password": "acme-pass", "name": "phone-laptop.ts.mydomain.com"}}' \
+            > "$ACME/regs.json"
+        ip netns exec "${PREFIX}gw" python3 -I "$FAKES" acmedns "$ACME/regs.json" 127.0.0.1:18053 127.0.0.1:15353 \
+            >> "$ACME/acmedns.log" 2>&1 &
+        PIDS+=($!)
+        ip netns exec "${PREFIX}gw" python3 -I "$FAKES" pebble-proxy 10.114.0.1:14000 127.0.0.1:14001 \
+            "$ACME/pebble.pem" "$ACME/pebble.key" "$ACME/ca.pem" >> "$ACME/proxy.log" 2>&1 &
+        PIDS+=($!)
+        ip netns exec "${PREFIX}gw" env PEBBLE_VA_NOSLEEP=1 "$PEBBLE" -config "$ACME/pebble.json" \
+            -dnsserver 127.0.0.1:15353 >> "$ACME/pebble.log" 2>&1 &
+        PIDS+=($!)
+        ad_wait 60 inns tsc curl -sf -m 1 --cacert "$ACME/ca.pem" https://10.114.0.1:14000/dir -o /dev/null \
+            || { tail -5 "$ACME/pebble.log" "$ACME/proxy.log"; fail "(ad) Pebble did not answer behind its proxy"; }
+        ACME_ENV=(env TS_DEBUG_ACME_DIRECTORY_URL=https://10.114.0.1:14000/dir SSL_CERT_FILE="$ACME/ca.pem")
+    fi
+    ts_device() { # namespace, name, Headscale user id, login server, [tailscale up flags...]: a userspace device
+        local ns=$1 name=$2 user=$3 server=$4; shift 4
+        mkdir -p "$HS/$name"
+        no_host_dns "$ns" "${ACME_ENV[@]}" "$TAILSCALED" --tun=userspace-networking --state=mem: \
+            --socket="$HS/$name/sock" --statedir="$HS/$name" --port=0 >> "$HS/$name.log" 2>&1 &
+        PIDS+=($!)
+        for _ in $(seq 50); do [ -S "$HS/$name/sock" ] && break; sleep 0.1; done
+        user_key "$user" | inns "$ns" timeout 30 "$TAILSCALE" --socket="$HS/$name/sock" up --login-server="$server" \
+            --auth-key=file:/dev/stdin --hostname="$name" "$@" >/dev/null 2>&1 \
+            || { tail -20 "$HS/$name.log"; fail "(ad) $name did not log in"; }
+    }
+    # --accept-routes: its resolver reaches Parallax's DNS server through them.
+    ts_device tsc phone-laptop "$PHONE_USER" http://10.114.0.1:18080 --ssh --accept-routes
+    ts_device tsc outsider "$HS_USER" http://10.114.0.1:18080
+    read -r PL_NODE PL_IP < <(node_ip phone-laptop)
+    read -r OUT_NODE OUT_IP < <(node_ip outsider)
+    has_peer() { case " $(ts_peers "$1") " in *" $2 "*) return 0 ;; *) return 1 ;; esac; } # socket dir, host name
+    ad_wait 60 has_peer phone phone-laptop && ad_wait 20 has_peer phone-laptop phone \
+        || fail "(ad) the phone and its user's laptop don't see each other (phone: '$(ts_peers phone)', laptop: '$(ts_peers phone-laptop)')"
+    sleep 2
+    for p in phone phone-laptop; do
+        has_peer outsider "$p" && fail "(ad) the family user's device sees the phone's user's $p"
+        has_peer "$p" outsider && fail "(ad) the phone's user's $p sees the family user's device"
+    done
+    # Taildrop, from the phone to its user's laptop; not from someone else's.
+    echo taildrop-ok > "$WORK/drop.txt"
+    chmod a+r "$WORK/drop.txt"
+    inns tsc timeout 30 "$TAILSCALE" --socket="$HS/phone/sock" file cp "$WORK/drop.txt" phone-laptop: >/dev/null 2>&1 \
+        || fail "(ad) the phone could not send a file to its user's laptop (Taildrop)"
+    mkdir -p "$WORK/dropped"
+    inns tsc timeout 30 "$TAILSCALE" --socket="$HS/phone-laptop/sock" file get --wait "$WORK/dropped/" >/dev/null 2>&1 \
+        && [ "$(cat "$WORK/dropped/drop.txt" 2>/dev/null)" = taildrop-ok ] \
+        || fail "(ad) the laptop did not receive the phone's file (Taildrop)"
+    inns tsc timeout 15 "$TAILSCALE" --socket="$HS/outsider/sock" file cp "$WORK/drop.txt" "$PL_IP:" >/dev/null 2>&1 \
+        && fail "(ad) another user's device sent a file to the phone's user's laptop"
+    # Tailscale SSH: the laptop's SSH policy accepts the phone, not the outsider.
+    ssh_principals() { # socket dir -> node IPs its SSH policy accepts
+        { inns tsc "$TAILSCALE" --socket="$HS/$1/sock" debug netmap 2>/dev/null || true; } | python3 -c '
+import json, sys
+try:
+    rules = (json.load(sys.stdin).get("SSHPolicy") or {}).get("rules") or []
+except ValueError:
+    sys.exit(2)
+# Every form a principal takes: a node IP, any, a user login, a node.
+out = set()
+for r in rules:
+    if not (r.get("action") or {}).get("accept"):
+        continue
+    for p in r.get("principals") or []:
+        if p.get("any"):
+            out.add("ANY")
+        for k in ("nodeIP", "userLogin", "node"):
+            if p.get(k):
+                out.add(p[k])
+print(" ".join(sorted(out)))'
+    }
+    ssh_accepts() { case " $(ssh_principals "$1") " in *" $2 "*) return 0 ;; *) return 1 ;; esac; }
+    ad_wait 40 ssh_accepts phone-laptop "$PHONE_IP" \
+        || fail "(ad) the laptop's Tailscale SSH policy does not accept the phone ('$(ssh_principals phone-laptop)')"
+    # Read once, and only from a netmap that parsed (the phone is in it).
+    PRINCIPALS=$(ssh_principals phone-laptop) || fail "(ad) could not read the laptop's SSH policy"
+    case " $PRINCIPALS " in *" $PHONE_IP "*) ;; *) fail "(ad) the laptop's SSH policy lost the phone ('$PRINCIPALS')" ;; esac
+    case " $PRINCIPALS " in
+        *" $OUT_IP "* | *" ANY "* | *" family "*) fail "(ad) the laptop's Tailscale SSH policy accepts another user's device ('$PRINCIPALS')" ;;
+    esac
+    if command -v ssh >/dev/null; then
+        # Its own HOME: no ssh config of the machine's root applies.
+        mkdir -p "$WORK/ssh-home"
+        [ "$(inns tsc env HOME="$WORK/ssh-home" timeout 30 "$TAILSCALE" --socket="$HS/phone/sock" ssh root@phone-laptop echo ssh-ok </dev/null 2>/dev/null)" = ssh-ok ] \
+            || fail "(ad) the phone could not log in to its user's laptop with Tailscale SSH"
+    else
+        echo "SKIP: (ad) a Tailscale SSH session (no ssh client); its policy is checked above"
+    fi
+    # MagicDNS: each device's own resolver names its user's devices, next to
+    # Parallax's split DNS for the home zone; the outsider's names neither.
+    mdns() { # socket dir, name -> the A records its device's resolver gives
+        { inns tsc "$TAILSCALE" --socket="$HS/$1/sock" dns query "$2." A 2>/dev/null || true; } \
+            | awk '$4 == "TypeA" { print $5 }'
+    }
+    ad_wait 20 eval '[ "$(mdns phone-laptop phone.ts.mydomain.com)" = "$PHONE_IP" ]' \
+        || fail "(ad) the laptop does not resolve the phone's MagicDNS name ('$(mdns phone-laptop phone.ts.mydomain.com)')"
+    [ "$(mdns phone phone-laptop.ts.mydomain.com)" = "$PL_IP" ] \
+        || fail "(ad) the phone does not resolve the laptop's MagicDNS name ('$(mdns phone phone-laptop.ts.mydomain.com)')"
+    [ "$(inns tsc dig +short +time=2 +tries=1 @100.100.100.100 phone-laptop.ts.mydomain.com || true)" = "$PL_IP" ] \
+        || fail "(ad) the phone's 100.100.100.100 does not answer the laptop's MagicDNS name"
+    [ -z "$(mdns outsider phone-laptop.ts.mydomain.com)" ] \
+        || fail "(ad) another user's device resolves the phone's user's laptop by name"
+    HOME_ANS=$(inns tsc dig +short +time=2 +tries=1 @10.8.0.1 immich.mydomain.com || true)
+    [ -n "$HOME_ANS" ] || fail "(ad) the phone no longer resolves the home name through Parallax's DNS server"
+    # And through Tailscale's own resolver, which has MagicDNS and the split
+    # DNS Parallax gives Headscale side by side: the device is told both, and
+    # the laptop (which takes Headscale's DNS settings) gets the home name.
+    split_route() { # socket dir -> the resolvers its netmap gives mydomain.com
+        { inns tsc "$TAILSCALE" --socket="$HS/$1/sock" debug netmap 2>/dev/null || true; } | python3 -c '
+import json, sys
+try:
+    dns = json.load(sys.stdin).get("DNS") or {}
+except ValueError:
+    sys.exit(2)
+routes = dns.get("Routes") or {}
+print(" ".join(r.get("Addr", "") for r in routes.get("mydomain.com.") or routes.get("mydomain.com") or []))'
+    }
+    [ "$(split_route phone)" = 10.8.0.1 ] || fail "(ad) the phone's netmap lacks the split DNS route to Parallax's DNS server ('$(split_route phone)')"
+    ad_wait 30 eval '[ "$(mdns phone-laptop immich.mydomain.com)" = "$HOME_ANS" ]' \
+        || fail "(ad) the laptop's Tailscale resolver does not send the home name to Parallax's DNS server ('$(mdns phone-laptop immich.mydomain.com)')"
+    inns gw $P doctor > "$WORK/doctor-features" 2>&1 || true
+    grep -q "^ok    headscale features: .*MagicDNS names under ts.mydomain.com, certificates off.*, Taildrop on" "$WORK/doctor-features" \
+        || { cat "$WORK/doctor-features"; fail "(ad) doctor does not report Headscale's Tailscale features"; }
+    if [ -n "${PEBBLE:-}" ]; then
+        inns tsc timeout 60 "$TAILSCALE" --socket="$HS/phone-laptop/sock" cert --cert-file "$ACME/off.crt" \
+            --key-file "$ACME/off.key" phone-laptop.ts.mydomain.com > "$ACME/off.out" 2>&1 \
+            && fail "(ad) tailscale cert worked with Headscale's certificates off"
+        grep -q "does not support getting TLS certs" "$ACME/off.out" \
+            || { cat "$ACME/off.out"; fail "(ad) tailscale cert failed for another reason than certificates being off"; }
+    fi
+
+    # A subnet router of the phone's user, in a namespace of its own with a LAN
+    # at 192.168.77.0/24 (its one host on lo), and a route into Parallax's
+    # mapped network, both approved by the operator. The policy gives the user
+    # its own LAN, and leaves out the route into Parallax's, which doctor names.
+    ip link add lab0 netns "${PREFIX}gw" type veth peer name eth0 netns "${PREFIX}lab"
+    inns gw ip addr add 10.115.0.1/24 dev lab0; inns gw ip link set lab0 up
+    inns lab ip addr add 10.115.0.2/24 dev eth0; inns lab ip link set eth0 up
+    inns lab ip route add 10.114.0.0/24 via 10.115.0.1
+    inns tsc ip route add 10.115.0.0/24 via 10.114.0.1
+    inns lab ip addr add 192.168.77.5/32 dev lo
+    mkdir -p "$WORK/lab"
+    echo lab-lan > "$WORK/lab/index.html"
+    chmod -R a+rX "$WORK/lab"
+    ip netns exec "${PREFIX}lab" python3 -I -m http.server --bind 192.168.77.5 9077 --directory "$WORK/lab" >/dev/null 2>&1 &
+    PIDS+=($!)
+    ts_device lab phone-lab "$PHONE_USER" http://10.115.0.1:18080 --advertise-routes=192.168.77.0/24,198.18.1.0/25
+    read -r LAB_NODE _ < <(node_ip phone-lab)
+    hs_api POST "/api/v1/node/$LAB_NODE/approve_routes" '{"routes":["192.168.77.0/24","198.18.1.0/25"]}' >/dev/null \
+        || fail "(ad) could not approve the lab router's routes"
+    OWN='{"src": ["phone@"], "dst": ["192.168.77.0/24"], "ip": ["*"]}'
+    ad_wait 60 eval 'hs_policy | grep -F -- "$OWN" >/dev/null' \
+        || { hs_policy; fail "(ad) the policy does not give the phone's user its own subnet router's LAN"; }
+    hs_policy | grep -F 198.18.1.0/25 >/dev/null && { hs_policy; fail "(ad) the policy gives a route into Parallax's mapped network to the user's own router"; }
+    inns gw $P doctor > "$WORK/doctor-own" 2>&1 || true
+    grep -q "^warn  headscale policy: .*has a route Parallax leaves out of the policy: user phone's node \"phone-lab\" serves 198.18.1.0/25, which overlaps Parallax's own routes" "$WORK/doctor-own" \
+        || { cat "$WORK/doctor-own"; fail "(ad) doctor does not say the route into Parallax's was left out"; }
+    # Only the LAN from here: Headscale would offer the phone the other too.
+    hs_api POST "/api/v1/node/$LAB_NODE/approve_routes" '{"routes":["192.168.77.0/24"]}' >/dev/null \
+        || fail "(ad) could not take back the lab router's route into Parallax's"
+    ad_wait 60 eval 'inns tsc ip route show table 52 | grep >/dev/null "^192.168.77.0/24 dev tailscale0"' \
+        || { inns tsc ip route show table 52; fail "(ad) the phone has no route to its user's own LAN"; }
+    ad_wait 20 eval '[ "$(phone http://192.168.77.5:9077/)" = lab-lan ]' \
+        || fail "(ad) the phone did not reach a host behind its user's own subnet router"
+    offered() { # socket dir, route -> whether a peer serves it to that device
+        { inns tsc "$TAILSCALE" --socket="$HS/$1/sock" debug netmap 2>/dev/null || true; } | python3 -c '
+import json, sys
+try:
+    peers = json.load(sys.stdin).get("Peers") or []
+except ValueError:
+    sys.exit(2)
+sys.exit(0 if any(sys.argv[1] in (p.get("AllowedIPs") or []) for p in peers) else 1)' "$2"
+    }
+    sleep 2
+    # A control first: the outsider's netmap reads, and has its own grant's route.
+    offered outsider 198.18.1.0/24 || fail "(ad) the outsider's netmap does not read or lacks its grant's route (no control)"
+    rc=0; offered outsider 192.168.77.0/24 || rc=$?
+    [ "$rc" = 1 ] || fail "(ad) another user's device is offered the phone's user's own LAN (or its netmap didn't read: $rc)"
+    hs_api DELETE "/api/v1/node/$LAB_NODE" >/dev/null || fail "(ad) could not delete the lab router"
+    phone_back "(ad)"
+
+    # The gateway host's own Tailscale, logged in by the operator as the
+    # phone's user: Parallax's firewall leaves its own tailnet traffic to
+    # Tailscale's policy, IPv4 and IPv6, on a port no grant opens. Not for a
+    # WireGuard peer, nor another user's device.
+    stop_daemon "(ad)"
+    inns gw tailscale --socket="$TS_SOCK" logout >/dev/null 2>&1 || fail "(ad) could not log the router out"
+    stop_router
+    start_router host
+    user_key "$PHONE_USER" | inns gw timeout 30 tailscale --socket="$TS_SOCK" up --reset \
+        --login-server=http://127.0.0.1:18080 --auth-key=file:/dev/stdin --hostname=gateway-host \
+        --netfilter-mode=off --accept-dns=false --operator=nobody >/dev/null 2>&1 \
+        || { tail -20 "$HS/router.log"; fail "(ad) the host's tailscaled did not log in as the phone's user"; }
+    start_daemon 3600
+    GWH=$(hs_api GET /api/v1/node | python3 -c '
+import json, sys
+n = next(n for n in json.load(sys.stdin)["nodes"] if n["givenName"] == "gateway-host")
+print(n["id"], next(a for a in n["ipAddresses"] if "." in a), next(a for a in n["ipAddresses"] if ":" in a))')
+    read -r GWH_NODE GWH_IP GWH_IP6 <<<"$GWH"
+    mkdir -p "$WORK/gwts"
+    echo gw-tailnet > "$WORK/gwts/index.html"
+    chmod -R a+rX "$WORK/gwts"
+    ip netns exec "${PREFIX}gw" python3 -I -m http.server --bind :: 9097 --directory "$WORK/gwts" >/dev/null 2>&1 &
+    GWTS=$!
+    PIDS+=($GWTS)
+    ad_wait 30 eval '[ "$(inns gw curl -s -m 1 http://127.0.0.1:9097/ || true)" = gw-tailnet ]' || fail "(ad) the host's listener did not start"
+    ad_wait 40 eval '[ "$(phone "http://$GWH_IP:9097/")" = gw-tailnet ]' \
+        || fail "(ad) the phone did not reach the gateway host's own Tailscale address over IPv4"
+    [ "$(phone -g "http://[$GWH_IP6]:9097/")" = gw-tailnet ] \
+        || fail "(ad) the phone did not reach the gateway host's own Tailscale address over IPv6"
+    [ "$(curl_as $GUEST "http://$GWH_IP:9097/")" = BLOCKED ] \
+        || fail "(ad) a WireGuard peer reached the gateway host's Tailscale address"
+    # Only the tailnet address: the same listener on the host's other
+    # addresses stays the firewall's.
+    [ "$(phone http://10.8.0.1:9097/)" = BLOCKED ] \
+        || fail "(ad) the phone reached the gateway host's DNS address on a port no grant opens"
+    printf 'GET / HTTP/1.0\r\n\r\n' | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/outsider/sock" nc "$GWH_IP" 9097 2>/dev/null \
+        | grep >/dev/null gw-tailnet && fail "(ad) another user's device reached the gateway host's Tailscale address"
+    kill "$GWTS" 2>/dev/null || true
+    # Parallax's own router again, for what follows, as in (ac).
+    stop_daemon "(ad)"
+    inns gw tailscale --socket="$TS_SOCK" logout >/dev/null 2>&1 || fail "(ad) could not log the host's tailscaled out"
+    stop_router
+    start_router
+    start_daemon 3600
+    wait_router_back "(ad)"
+    phone_back "(ad)"
+    hs_api DELETE "/api/v1/node/$GWH_NODE" >/dev/null || fail "(ad) could not delete the host's node"
+
+    if [ -n "${PEBBLE:-}" ]; then
+        # Certificates on, through acmedns, with the laptop's registration;
+        # the propagation check off, as nothing here is public.
+        python3 - "$HS/config.yaml" <<'PY'
+import sys
+path = sys.argv[1]
+s = open(path).read()
+old = "  base_domain: ts.mydomain.com\n"
+assert old in s, "no base_domain line"
+s = s.replace(old, old + """  certificates:
+    enabled: true
+  challenge:
+    propagation_timeout: 0s
+    provider:
+      name: acmedns
+      config:
+        phone-laptop.ts.mydomain.com:
+          username: acme-user
+          password: acme-pass
+          subdomain: sub-phone-laptop
+          server_url: http://127.0.0.1:18053
+""")
+open(path, "w").write(s)
+PY
+        kill "$(cat "$HS/headscale.pid")"
+        wait "$HS_BG" || true
+        start_headscale
+        cert_domain() {
+            { inns tsc "$TAILSCALE" --socket="$HS/phone-laptop/sock" debug netmap 2>/dev/null || true; } | python3 -c '
+import json, sys
+try:
+    domains = (json.load(sys.stdin).get("DNS") or {}).get("CertDomains") or []
+except ValueError:
+    sys.exit(2)
+sys.exit(0 if "phone-laptop.ts.mydomain.com" in domains else 1)'
+        }
+        ad_wait 120 cert_domain || fail "(ad) the laptop was not given its certificate name after certificates were turned on"
+        inns tsc timeout 120 "$TAILSCALE" --socket="$HS/phone-laptop/sock" cert --cert-file "$ACME/laptop.crt" \
+            --key-file "$ACME/laptop.key" phone-laptop.ts.mydomain.com > "$ACME/cert.out" 2>&1 \
+            || { cat "$ACME/cert.out"; tail -20 "$ACME/pebble.log"; cat "$ACME/acmedns.log"; fail "(ad) tailscale cert failed"; }
+        openssl x509 -in "$ACME/laptop.crt" -noout -ext subjectAltName | grep >/dev/null 'DNS:phone-laptop.ts.mydomain.com$' \
+            && openssl x509 -in "$ACME/laptop.crt" -noout -issuer | grep >/dev/null Pebble \
+            || { openssl x509 -in "$ACME/laptop.crt" -noout -text; fail "(ad) tailscale cert did not get the laptop's name from the ACME test CA"; }
+        grep -q "update phone-laptop.ts.mydomain.com: " "$ACME/acmedns.log" || fail "(ad) Headscale did not answer the challenge through acmedns"
+        inns gw $P doctor > "$WORK/doctor-features" 2>&1 || true
+        grep -q "^ok    headscale features: .*certificates on" "$WORK/doctor-features" \
+            || { cat "$WORK/doctor-features"; fail "(ad) doctor does not report certificates on"; }
+        wait_router_back "(ad)"
+        phone_back "(ad)"
+    else
+        echo "SKIP: (ad) tailscale cert (set PEBBLE; see tests/integration/headscale-binaries.sh)"
+    fi
+    CERT_SAID=
+    [ -n "${PEBBLE:-}" ] && CERT_SAID="; tailscale cert works through Headscale's DNS-01 provider"
+    pass "(ad) Tailscale works as it normally would: a user's own devices reach each other, with Taildrop, Tailscale SSH and MagicDNS names; the gateway host's own Tailscale is reachable from them over IPv4 and IPv6; a user's own subnet router serves that user, and one into Parallax's routes is left out$CERT_SAID; another user's device, same grant, gets none of it"
+
     # (z) A stopping daemon that can't confirm its router stopped routing
     # keeps the firewall (#119): with the router's socket hidden (a stale bind
     # mount), and with the configuration moved to a Headscale that doesn't
@@ -2122,7 +2467,7 @@ assert p["Hostname"] == "operator-gw" and not p["AdvertiseRoutes"], p' \
         || fail "(y) Parallax changed the operator's expired node"
     pass "(y) an operator's expired node, its tailscaled restarted, stays theirs: no key minted, nothing changed, told to log it in again"
 else
-    echo "SKIP: (u), (w), (x), (z), (aa), (ac) and (y), Headscale (set HEADSCALE, TAILSCALED and TAILSCALE; see tests/integration/headscale-binaries.sh)"
+    echo "SKIP: (u), (w), (x), (z), (aa), (ac), (ad) and (y), Headscale (set HEADSCALE, TAILSCALED and TAILSCALE; see tests/integration/headscale-binaries.sh)"
 fi
 
 echo "ALL PASS"

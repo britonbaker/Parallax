@@ -72,6 +72,10 @@ pub struct Member {
     /// this, says which device it is: a new device may pick a familiar
     /// name.
     pub name: String,
+    /// The subnet routes it serves: advertised and approved, sorted. Its
+    /// user's devices may reach them (ADR 0018), the operator approves
+    /// them, Parallax never does.
+    pub routes: Vec<ipnet::IpNet>,
 }
 
 /// The nodes that can be peers, by node id: what generation needs.
@@ -494,38 +498,156 @@ pub fn keep_policy(
 /// of the same name (possible with OIDC logins) may have no nodes at all,
 /// so the node list alone can't tell.
 pub fn tailnet(nodes: &[Node], users: &[User]) -> Tailnet {
-    // The one user of the node's name must be the node's own: the users
-    // were listed before the nodes, and another of that name may have come
-    // since.
-    let unique = |n: &Node| {
-        let mut named = users.iter().filter(|u| u.name == n.user);
-        match (named.next(), named.next()) {
-            (Some(only), None) => n.user_id == Some(only.id),
-            _ => false,
-        }
-    };
     nodes
         .iter()
-        .filter(|n| n.tags.is_empty() && unique(n))
         .filter_map(|n| {
-            let member = Member {
-                user_id: n.user_id?,
-                user: n.user.clone(),
-                address: n.address?,
-                name: n.name.clone(),
-            };
+            let mut member = member_of(n, users)?;
+            // A route another user's node, or one outside the map, also
+            // serves isn't only this user's: Headscale sends a route to one
+            // node for everyone (ADR 0018). Judged here, against every node,
+            // before anything is left out.
+            let routes = std::mem::take(&mut member.routes);
+            member.routes = routes
+                .into_iter()
+                .filter(|r| contester(nodes, users, n, member.user_id, r).is_none())
+                .collect();
             Some((n.id, member))
         })
         .collect()
 }
 
+/// Another node serving a route that overlaps `route` of `node` (of user
+/// `user_id`): one not of the same user, or outside the map. Not
+/// Parallax's own router: it serves only Parallax's routes, which
+/// generation judges against the configuration, and says so.
+fn contester<'n>(
+    nodes: &'n [Node],
+    users: &[User],
+    node: &Node,
+    user_id: u64,
+    route: &ipnet::IpNet,
+) -> Option<&'n Node> {
+    nodes.iter().find(|o| {
+        let member = member_of(o, users);
+        o.id != node.id
+            && !member
+                .as_ref()
+                .is_some_and(|m| m.user == crate::subnet_router::USER)
+            && member.is_none_or(|m| m.user_id != user_id)
+            && serves_overlapping(o, route)
+    })
+}
+
+/// `n` as a [`Member`], if it can be a peer's: a user, no tags, an IPv4
+/// address, and a user's name no other user in `users` has. The one user
+/// of the node's name must be the node's own: the users were listed before
+/// the nodes, and another of that name may have come since.
+fn member_of(n: &Node, users: &[User]) -> Option<Member> {
+    let mut named = users.iter().filter(|u| u.name == n.user);
+    let unique = match (named.next(), named.next()) {
+        (Some(only), None) => n.user_id == Some(only.id),
+        _ => false,
+    };
+    if !n.tags.is_empty() || !unique {
+        return None;
+    }
+    Some(Member {
+        user_id: n.user_id?,
+        user: n.user.clone(),
+        address: n.address?,
+        name: n.name.clone(),
+        routes: served_routes(n),
+    })
+}
+
+/// Whether `node` serves a route, other than an exit route, that
+/// overlaps `route`.
+fn serves_overlapping(node: &Node, route: &ipnet::IpNet) -> bool {
+    // An exit route is never given (ADR 0018), so it's never contested.
+    if route.prefix_len() == 0 {
+        return false;
+    }
+    served_routes(node)
+        .iter()
+        .any(|o| o.prefix_len() > 0 && (o.contains(route) || route.contains(o)))
+}
+
+/// The routes of active Tailscale peers' own nodes the policy leaves out,
+/// each with why (ADR 0018): those [`contested_routes`] names, then those
+/// [`crate::generate::headscale::own_routes`] does. `parallax doctor` and
+/// `parallax headscale policy` show them.
+pub fn left_out_routes(model: &crate::Model<'_>, nodes: &[Node], users: &[User]) -> Vec<String> {
+    let peers: Vec<String> = model
+        .active_peers()
+        .filter(|p| p.transport == crate::model::TransportKind::Tailscale)
+        .filter_map(|p| p.tailscale.as_ref())
+        .filter(|t| !t.user.contains('@'))
+        .map(|t| format!("user {}'s ", t.user))
+        .collect();
+    contested_routes(nodes, users)
+        .into_iter()
+        .filter(|p| peers.iter().any(|u| p.starts_with(u)))
+        .chain(crate::generate::headscale::own_routes(model).1)
+        .collect()
+}
+
+/// The routes members serve that [`tailnet`] leaves out because another
+/// user's node, or one outside it (tagged, of a user whose name two users
+/// share, or without an IPv4 address), serves an overlapping one, as
+/// `parallax doctor` says.
+pub fn contested_routes(nodes: &[Node], users: &[User]) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in nodes {
+        let Some(member) = member_of(n, users) else {
+            continue;
+        };
+        for route in &member.routes {
+            let Some(o) = contester(nodes, users, n, member.user_id, route) else {
+                continue;
+            };
+            let whose = match member_of(o, users) {
+                Some(m) => format!("user {}'s node {:?}", m.user, m.name),
+                None => format!(
+                    "node {:?} (tagged, of an ambiguous user or without an IPv4 address)",
+                    o.name
+                ),
+            };
+            out.push(format!(
+                "user {}'s node {:?} serves {route}, which overlaps a route {whose} serves, and Headscale sends a route to one node for everyone",
+                member.user, member.name
+            ));
+        }
+    }
+    out
+}
+
+/// The routes `node` serves: advertised and approved, parsed, sorted. An
+/// approval alone serves nothing (Headscale keeps it for a route the node
+/// stopped advertising).
+fn served_routes(node: &Node) -> Vec<ipnet::IpNet> {
+    let mut out: Vec<ipnet::IpNet> = node
+        .approved_routes
+        .iter()
+        .filter(|r| node.available_routes.contains(r))
+        .filter_map(|r| r.parse::<ipnet::IpNet>().ok())
+        .map(|r| r.trunc())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Whether `a` and `b` give the same access: the same nodes, of the same
-/// users, at the same addresses. Names aside: a device renamed changes no
+/// users, at the same addresses, serving the same routes. Names aside: a device renamed changes no
 /// firewall, DNS or proxy rule, only what activity records call it.
 pub fn same_access(a: &Tailnet, b: &Tailnet) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|((i, m), (j, n))| {
-            i == j && m.user_id == n.user_id && m.user == n.user && m.address == n.address
+            i == j
+                && m.user_id == n.user_id
+                && m.user == n.user
+                && m.address == n.address
+                && m.routes == n.routes
         })
 }
 
@@ -559,10 +681,39 @@ pub fn changes(before: Option<&Tailnet>, after: &Tailnet) -> Vec<String> {
                 old.address
             )),
             Some(_) => {}
-            None => lines.push(format!(
+            None if m.routes.is_empty() => lines.push(format!(
                 "Headscale node {id} {:?} of user {user} is {address}",
                 m.name
             )),
+            None => lines.push(format!(
+                "Headscale node {id} {:?} of user {user} is {address}, serving routes {}",
+                m.name,
+                m.routes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+        if let Some(old) = before
+            .get(id)
+            .filter(|old| old.user_id == m.user_id && old.routes != m.routes)
+        {
+            let list = |r: &[ipnet::IpNet]| {
+                if r.is_empty() {
+                    "none".to_string()
+                } else {
+                    r.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            };
+            lines.push(format!(
+                "Headscale node {id} of user {user} serves routes {} (was {})",
+                list(&m.routes),
+                list(&old.routes)
+            ));
         }
         if let Some(old) = before
             .get(id)
@@ -706,9 +857,12 @@ pub fn check_policy(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
         Outcome::Ok("not asked: no peer is on Tailscale".into())
     } else {
         let wanted = crate::generate::headscale::policy(model);
-        match policy(server, api).and_then(|live| Ok((live, nodes(server, api)?))) {
+        match policy(server, api)
+            .and_then(|live| Ok((live, users(server, api)?)))
+            .and_then(|(live, users)| Ok((live, users, nodes(server, api)?)))
+        {
             Err(e) => Outcome::Warn(e.to_string()),
-            Ok((live, nodes)) => {
+            Ok((live, users, nodes)) => {
                 let mut problems = Vec::new();
                 if live != wanted {
                     problems.push(if live.trim().is_empty() {
@@ -733,6 +887,11 @@ pub fn check_policy(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
                     })
                     .map(|n| n.name.as_str())
                     .collect();
+                problems.extend(
+                    left_out_routes(model, &nodes, &users)
+                        .into_iter()
+                        .map(|p| format!("has a route Parallax leaves out of the policy: {p}")),
+                );
                 if serving.len() > 1 {
                     problems.push(format!(
                         "has nodes {} all with approved routes into Parallax's ({}): it may send Tailscale devices through one that isn't Parallax's router, where its firewall checks nothing. Leave those routes to Parallax's router",
@@ -890,6 +1049,137 @@ pub fn check_dns(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
     };
     Check {
         name: "headscale dns".into(),
+        outcome,
+    }
+}
+
+/// A scalar of the YAML `GET /api/v1/config` returns, at `path`
+/// (`["dns", "base_domain"]`), unquoted. Headscale's own rendering, two
+/// spaces an indent, as [`DnsSettings::from_config`] reads it.
+fn config_scalar(yaml: &str, path: &[&str]) -> Option<String> {
+    let mut above: Vec<(usize, String)> = Vec::new();
+    for line in yaml.lines() {
+        let text = line.trim_end();
+        let content = text.trim_start();
+        if content.is_empty() || content.starts_with('#') || content.starts_with("- ") {
+            continue;
+        }
+        let indent = text.len() - content.len();
+        while above.last().is_some_and(|(i, _)| *i >= indent) {
+            above.pop();
+        }
+        let Some((key, value)) = content.split_once(':') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if value.is_empty() {
+            above.push((indent, key.to_string()));
+            continue;
+        }
+        let here = above.iter().map(|(_, k)| k.as_str()).chain([key]);
+        if here.eq(path.iter().copied()) {
+            return Some(value.trim_matches('"').trim_matches('\'').to_string());
+        }
+    }
+    None
+}
+
+/// `parallax doctor`: the Tailscale features Headscale's own configuration
+/// turns on (ADR 0018): MagicDNS names, `tailscale cert` and HTTPS
+/// `tailscale serve`, Taildrop. Parallax takes none of them away; they're
+/// the operator's to turn on. Warns only when MagicDNS names would clash
+/// with a network's zone. Only asked while a peer is on Tailscale.
+pub fn check_features(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
+    let config = model.config();
+    let server = &config.server.headscale;
+    const PATH: &str = "/api/v1/config?docs=false";
+    let outcome = if !needed(config) {
+        Outcome::Ok("not asked: no peer is on Tailscale".into())
+    } else {
+        match get(server, api, PATH) {
+            Err(e) => Outcome::Warn(e.to_string()),
+            Ok(yaml) => {
+                // Each must read as true or false: anything else (a sign-in
+                // page from a proxy in between, a renamed key) is unknown,
+                // never off.
+                let flag = |path: &[&str]| match config_scalar(&yaml, path).as_deref() {
+                    Some("true") => Ok(true),
+                    Some("false") => Ok(false),
+                    _ => Err(path.join(".")),
+                };
+                let (magic, certificates, taildrop) = match (
+                    flag(&["dns", "magic_dns"]),
+                    flag(&["dns", "certificates", "enabled"]),
+                    flag(&["taildrop", "enabled"]),
+                ) {
+                    (Ok(m), Ok(c), Ok(t)) => (m, c, t),
+                    (m, c, t) => {
+                        let unread: Vec<String> =
+                            [m, c, t].into_iter().filter_map(|r| r.err()).collect();
+                        return Check {
+                            name: "headscale features".into(),
+                            outcome: Outcome::Warn(format!(
+                                "Headscale at {} answered {PATH} without a readable {}",
+                                server.server_url,
+                                unread.join(", ")
+                            )),
+                        };
+                    }
+                };
+                let base = config_scalar(&yaml, &["dns", "base_domain"])
+                    .unwrap_or_default()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                let mut said = vec![if magic {
+                    format!("MagicDNS names under {base}")
+                } else {
+                    "MagicDNS off".to_string()
+                }];
+                said.push(if certificates {
+                    "certificates on (tailscale cert, HTTPS tailscale serve)".to_string()
+                } else {
+                    "certificates off (dns.certificates in Headscale's configuration)".to_string()
+                });
+                said.push(if taildrop {
+                    "Taildrop on".to_string()
+                } else {
+                    "Taildrop off".to_string()
+                });
+                // A zone that is the MagicDNS domain, or inside it, takes
+                // names from MagicDNS on devices (the longer suffix wins).
+                // MagicDNS inside a zone is fine: its names win there.
+                let clashes: Vec<&str> = if magic && !base.is_empty() {
+                    model
+                        .zones()
+                        .into_iter()
+                        .map(|(z, _)| z)
+                        .filter(|z| {
+                            let z = z.trim_end_matches('.').to_ascii_lowercase();
+                            z == base || z.ends_with(&format!(".{base}"))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if clashes.is_empty() {
+                    Outcome::Ok(format!(
+                        "Headscale at {}: {}",
+                        server.server_url,
+                        said.join(", ")
+                    ))
+                } else {
+                    Outcome::Warn(format!(
+                        "Headscale at {} puts MagicDNS names under {base}, and network zones {} are that domain or inside it: on Tailscale devices one hides the other. Give dns.base_domain a name of its own (a subdomain of a zone is fine). It has {}",
+                        server.server_url,
+                        clashes.join(", "),
+                        said.join(", ")
+                    ))
+                }
+            }
+        }
+    };
+    Check {
+        name: "headscale features".into(),
         outcome,
     }
 }
@@ -1157,6 +1447,107 @@ mod tests {
     }
 
     /// The users in [`USERS`].
+    #[test]
+    fn a_route_a_node_outside_the_tailnet_also_serves_is_no_ones_own() {
+        let node = |id, user: &str, tags: &[&str], routes: &[&str]| Node {
+            id,
+            name: format!("node-{id}"),
+            user: user.into(),
+            user_id: Some(1),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            address: Some(Ipv4Addr::new(100, 64, 0, id as u8)),
+            online: true,
+            node_key: String::new(),
+            available_routes: routes.iter().map(|r| r.to_string()).collect(),
+            approved_routes: routes.iter().map(|r| r.to_string()).collect(),
+        };
+        let nodes = vec![
+            node(
+                1,
+                "sister",
+                &[],
+                &["0.0.0.0/0", "192.168.50.0/24", "192.168.60.0/24"],
+            ),
+            // Tagged, so not in the tailnet, but Headscale may pick it.
+            node(
+                2,
+                "sister",
+                &["tag:lab"],
+                &["192.168.50.128/25", "0.0.0.0/0"],
+            ),
+        ];
+        let net = tailnet(&nodes, &sister());
+        // An exit route is never contested: it's never given.
+        assert_eq!(
+            net[&1].routes,
+            vec![
+                "0.0.0.0/0".parse::<ipnet::IpNet>().unwrap(),
+                "192.168.60.0/24".parse().unwrap()
+            ]
+        );
+        assert_eq!(
+            contested_routes(&nodes, &sister()),
+            ["user sister's node \"node-1\" serves 192.168.50.0/24, which overlaps a route node \"node-2\" (tagged, of an ambiguous user or without an IPv4 address) serves, and Headscale sends a route to one node for everyone"]
+        );
+    }
+
+    #[test]
+    fn routes_are_judged_against_every_node_before_any_is_left_out() {
+        let node = |id, user: &str, user_id, tags: &[&str], routes: &[&str]| Node {
+            id,
+            name: format!("node-{id}"),
+            user: user.into(),
+            user_id: Some(user_id),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            address: Some(Ipv4Addr::new(100, 64, 0, id as u8)),
+            online: true,
+            node_key: String::new(),
+            available_routes: routes.iter().map(|r| r.to_string()).collect(),
+            approved_routes: routes.iter().map(|r| r.to_string()).collect(),
+        };
+        let users = vec![
+            User {
+                id: 1,
+                name: "sister".into(),
+            },
+            User {
+                id: 2,
+                name: "grandma".into(),
+            },
+            User {
+                id: 3,
+                name: "parallax".into(),
+            },
+        ];
+        // grandma's /24 covers sister's /25, and a tagged node takes the
+        // other half: neither user's route is only theirs.
+        let nodes = vec![
+            node(1, "sister", 1, &[], &["192.168.50.0/25"]),
+            node(2, "grandma", 2, &[], &["192.168.50.0/24"]),
+            node(3, "sister", 1, &["tag:lab"], &["192.168.50.128/25"]),
+            // The same user's other node: no contest.
+            node(4, "sister", 1, &[], &["192.168.50.0/25", "192.168.70.0/24"]),
+            // Parallax's router: generation judges its routes.
+            node(5, "parallax", 3, &[], &["192.168.70.0/24"]),
+        ];
+        let net = tailnet(&nodes, &users);
+        assert!(net[&1].routes.is_empty(), "{:?}", net[&1]);
+        assert!(net[&2].routes.is_empty(), "{:?}", net[&2]);
+        assert_eq!(
+            net[&4].routes,
+            vec!["192.168.70.0/24".parse::<ipnet::IpNet>().unwrap()]
+        );
+        let said = contested_routes(&nodes, &users);
+        assert!(
+            said.iter().any(|p| p.starts_with("user sister's node \"node-1\" serves 192.168.50.0/25, which overlaps a route user grandma's node \"node-2\" serves")),
+            "{said:?}"
+        );
+        assert!(
+            said.iter().any(|p| p.starts_with("user grandma's node \"node-2\" serves 192.168.50.0/24, which overlaps a route user sister's node")),
+            "{said:?}"
+        );
+    }
+
     fn sister() -> Vec<User> {
         vec![User {
             id: 1,
@@ -1182,6 +1573,7 @@ mod tests {
             user: user.into(),
             address,
             name: "device".into(),
+            routes: Vec::new(),
         }
     }
 
@@ -1287,6 +1679,15 @@ mod tests {
         assert!(same_access(&before, &Tailnet::from([(1, phone.clone())])));
         assert!(!same_access(&before, &renamed), "a user renamed");
         assert!(!same_access(&before, &Tailnet::new()));
+        // A route its user's devices may reach (ADR 0018).
+        let mut router = member(4, "grandma", a);
+        router.routes = vec!["192.168.50.0/24".parse().unwrap()];
+        let routed = Tailnet::from([(1, router)]);
+        assert!(!same_access(&before, &routed), "a route served");
+        assert_eq!(
+            changes(Some(&before), &routed),
+            vec!["Headscale node 1 of user grandma serves routes 192.168.50.0/24 (was none)"]
+        );
         assert_eq!(
             changes(
                 Some(&Tailnet::from([(1, member(4, "grandma", a))])),
@@ -1548,6 +1949,64 @@ mod tests {
     }
 
     #[test]
+    fn reads_scalars_of_the_running_config() {
+        let yaml = format!("{RUNNING}taildrop:\n  enabled: true\n");
+        assert_eq!(
+            config_scalar(&yaml, &["dns", "base_domain"]).as_deref(),
+            Some("ts.example.net")
+        );
+        assert_eq!(
+            config_scalar(&yaml, &["taildrop", "enabled"]).as_deref(),
+            Some("true")
+        );
+        assert_eq!(config_scalar(&yaml, &["log", "enabled"]), None);
+        // A key of the same name elsewhere isn't it.
+        assert_eq!(config_scalar(&yaml, &["level"]), None);
+    }
+
+    #[test]
+    fn doctor_names_the_tailscale_features_and_warns_on_a_magicdns_clash() {
+        let config = with_user("sister");
+        let model = crate::Model::resolve(&config, crate::testing::today()).unwrap();
+        let with = |yaml: &str| FakeHeadscale::new().reply("/api/v1/config?docs=false", 200, yaml);
+        let features = "dns:\n  magic_dns: true\n  base_domain: ts.mydomain.com\n  certificates:\n    enabled: true\n    zone: \"\"\ntaildrop:\n  enabled: true\n";
+        // Below the scenario's zone mydomain.com: MagicDNS wins there.
+        let Outcome::Ok(ok) = check_features(&model, &with(features)).outcome else {
+            panic!()
+        };
+        assert!(ok.contains("MagicDNS names under ts.mydomain.com"), "{ok}");
+        assert!(ok.contains("certificates on"), "{ok}");
+        assert!(ok.contains("Taildrop on"), "{ok}");
+        let same = features.replace("ts.mydomain.com", "mydomain.com");
+        let Outcome::Warn(w) = check_features(&model, &with(&same)).outcome else {
+            panic!()
+        };
+        assert!(w.contains("network zones mydomain.com"), "{w}");
+        let off = "dns:\n  magic_dns: false\n  base_domain: mydomain.com\n  certificates:\n    enabled: false\ntaildrop:\n  enabled: false\n";
+        let Outcome::Ok(ok) = check_features(&model, &with(off)).outcome else {
+            panic!()
+        };
+        assert!(
+            ok.contains("MagicDNS off")
+                && ok.contains("certificates off")
+                && ok.contains("Taildrop off"),
+            "{ok}"
+        );
+        let Outcome::Warn(w) = check_features(&model, &with("<html>sign in</html>")).outcome else {
+            panic!()
+        };
+        assert!(
+            w.contains("dns.magic_dns, dns.certificates.enabled, taildrop.enabled"),
+            "{w}"
+        );
+        let dotted = features.replace("ts.mydomain.com", "mydomain.com.");
+        assert!(matches!(
+            check_features(&model, &with(&dotted)).outcome,
+            Outcome::Warn(_)
+        ));
+    }
+
+    #[test]
     fn doctor_says_when_headscale_sends_lookups_elsewhere() {
         let config = with_user("sister");
         let model = crate::Model::resolve(&config, crate::testing::today()).unwrap();
@@ -1572,6 +2031,7 @@ mod tests {
         let with = |p: &str| {
             FakeHeadscale::new()
                 .reply("/api/v1/policy", 200, &reply(p))
+                .reply("/api/v1/user", 200, r#"{"users": []}"#)
                 .reply("/api/v1/node", 200, r#"{"nodes": []}"#)
         };
         assert!(matches!(
@@ -1615,6 +2075,7 @@ mod tests {
                 200,
                 &serde_json::json!({ "policy": wanted }).to_string(),
             )
+            .reply("/api/v1/user", 200, r#"{"users": []}"#)
             .reply("/api/v1/node", 200, &nodes.to_string());
         let Outcome::Warn(w) = check_policy(&model, &api).outcome else {
             panic!()

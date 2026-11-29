@@ -170,6 +170,7 @@ fn logging_rules_match_golden() {
         user: user.into(),
         address: address.parse().unwrap(),
         name: format!("{user}-{address}"),
+        routes: Vec::new(),
     };
     let tailnet = Tailnet::from([
         (1, member(4, "grandma", "100.64.0.1")),
@@ -356,10 +357,23 @@ fn tunnel_peers_are_checked_on_every_packet() {
             .skip_while(|l| !l.contains(chain))
             .take_while(|l| !l.trim().starts_with('}'))
             .collect();
-        assert!(
-            body[2].contains("meta nfproto ipv6 iifname { \"wg0\", \"tailscale0\" } drop"),
-            "{body:#?}"
-        );
+        let v6_drop = body
+            .iter()
+            .position(|l| l.contains("meta nfproto ipv6 iifname { \"wg0\", \"tailscale0\" } drop"))
+            .unwrap_or_else(|| panic!("{body:#?}"));
+        // Before it, only the invalid-state drop and, in input, IPv6 to the
+        // node's own tailnet address (ADR 0018).
+        let before: Vec<&str> = body[2..v6_drop].to_vec();
+        if chain == "chain input" {
+            assert_eq!(before.len(), 2, "{body:#?}");
+            assert!(before[0].contains("ct state invalid"), "{body:#?}");
+            assert!(
+                before[1].contains("iifname \"tailscale0\" ip6 daddr fd7a:115c:a1e0::/48 accept"),
+                "{body:#?}"
+            );
+        } else {
+            assert!(before.is_empty(), "{body:#?}");
+        }
         assert!(body.iter().any(|l| l.contains("ct direction reply accept")));
         assert!(body.iter().any(|l| l.contains("ct state related accept")));
     }
@@ -535,6 +549,7 @@ fn every_device_of_a_headscale_user_gets_its_peers_grants() {
         user: user.into(),
         address: address.parse().unwrap(),
         name: format!("{user}-{address}"),
+        routes: Vec::new(),
     };
     let tailnet = Tailnet::from([
         (1, member(4, "grandma", "100.64.0.1")),

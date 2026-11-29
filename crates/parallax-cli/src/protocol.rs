@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 /// gave its nodes. 8: DNS logging settings, and records of proxied
 /// requests and DNS queries. 9: Headscale's nodes carry their user.
 /// 10: and their name, and activity records the Tailscale device.
-pub const PROTOCOL: u64 = 10;
+/// 11: and the subnet routes they serve.
+pub const PROTOCOL: u64 = 11;
 /// The largest message either side accepts, newline included.
 pub const MAX_MESSAGE: usize = 16 << 20;
 
@@ -264,6 +265,7 @@ mod tests {
             user: "grandma".into(),
             address: Ipv4Addr::new(100, 64, 0, 1),
             name: "phone".into(),
+            routes: Vec::new(),
         };
         let nodes: Tailnet = [(1, member)].into();
         let Reply::Configuration {
