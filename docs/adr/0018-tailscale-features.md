@@ -29,17 +29,24 @@ Headscale:
 
 ## Decision
 
-- **The node's own tailnet address is Tailscale's.** In the input chain,
-  after the invalid-state drop (and, for IPv4, the marking of logged peers'
-  connections), the firewall accepts on the Tailscale interface IPv6 to
-  `fd7a:115c:a1e0::/48` and IPv4 to `100.64.0.0/10` (under `iptables-nft`,
-  it returns from Parallax's chain instead, so the host's own INPUT rules
-  still decide, as other tables do under nftables). `tailscaled` hands that interface only packets
-  for its own addresses and the routes it serves (IPv4, where only the DNS
-  and proxy addresses are local to the gateway), each already checked
-  against Headscale's policy. So what these rules accept is traffic to the
-  node itself, which the policy allows only from that node's own user's
-  devices. Everything else to the gateway host stays as before.
+- **The host's own tailnet address in host mode.** In the input chain, when
+  Parallax uses the host's own `tailscaled` (not Parallax's own `parallax`
+  subnet router) and Headscale identifies its user, the firewall allows
+  packets on the Tailscale interface to this host's own tailnet IPv6 address
+  (after the invalid-state drop, before the IPv6 drop) and tailnet IPv4
+  address (after the marking of logged peers' connections) **from that user's
+  other untagged devices only** (under `iptables-nft`, it returns from
+  Parallax's chain instead, so the host's own INPUT rules still decide, as
+  other tables do under nftables; `iptables-nft` renders IPv4 tables only, so
+  host IPv6 filtering stays with the host firewall on that backend). When
+  Parallax runs its own subnet router (`user = parallax`), or while the host
+  router's user is unknown, no exception is emitted at all. Limiting sources
+  in the firewall keeps the gateway fail-closed even when Headscale is not
+  enforcing Parallax's policy (before the first write, under an operator policy
+  before `--take-over`, under `policy.mode: file`, or while policy writes fail;
+  issue #155). Replies and related packets to flows the host itself initiated
+  sit ahead of the IPv6 drop in `input` so outbound tailnet IPv6 still works.
+  Everything else to the gateway host stays as before.
 - **Tailscale SSH between a user's own devices**: one `ssh` rule,
   `accept`, from every active Tailscale peer's user to `autogroup:self`, as
   any user or root. Tailscale's own default is `check`, which holds a

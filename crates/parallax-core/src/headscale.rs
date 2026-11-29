@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +24,7 @@ use crate::doctor::{Check, Outcome};
 use crate::io::{HeadscaleApi, HttpReply};
 use crate::model::{Config, HeadscaleServer, TransportKind};
 use crate::secret::Secret;
-use crate::{Error, Result, TAILSCALE_CGNAT};
+use crate::{Error, Result, TAILSCALE_CGNAT, TAILSCALE_ULA};
 
 /// How often the daemon asks Headscale for its nodes. A new node gets its
 /// access within this long of logging in.
@@ -54,6 +54,9 @@ pub struct Node {
     pub tags: Vec<String>,
     /// Its tailnet IPv4 address; `None` when Headscale gave it only IPv6.
     pub address: Option<Ipv4Addr>,
+    /// Its tailnet IPv6 address (in [`TAILSCALE_ULA`]); `None` when Headscale
+    /// gave it only IPv4.
+    pub address6: Option<Ipv6Addr>,
     pub online: bool,
     /// `nodekey:...`, as its client reports it.
     pub node_key: String,
@@ -80,6 +83,117 @@ pub struct Member {
 
 /// The nodes that can be peers, by node id: what generation needs.
 pub type Tailnet = BTreeMap<u64, Member>;
+
+/// The gateway host's own Tailscale node in host mode (not Parallax's own
+/// router) and the other untagged devices of its Headscale user, for the
+/// `tailscale0` input exception (issue #155). Empty in own-router mode or when
+/// unknown: the firewall then emits no exception and fails closed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostTailnet {
+    /// This host's own tailnet IPv4 address (in `100.64.0.0/10`), when it has
+    /// one and its user has at least one other IPv4 device.
+    pub v4: Option<Ipv4Addr>,
+    /// This host's own tailnet IPv6 address (in `fd7a:115c:a1e0::/48`), when
+    /// it has one and its user has at least one other IPv6 device.
+    pub v6: Option<Ipv6Addr>,
+    /// Tailnet IPv4 addresses of the host router's user's other untagged
+    /// devices, sorted.
+    pub sources_v4: Vec<Ipv4Addr>,
+    /// Tailnet IPv6 addresses of the host router's user's other untagged
+    /// devices, sorted.
+    pub sources_v6: Vec<Ipv6Addr>,
+}
+
+impl HostTailnet {
+    /// Keep only tailnet-range addresses, sort and dedup sources, and drop a
+    /// family whose host address or source list is missing so an empty family
+    /// always equals `None`/`[]`.
+    pub fn normalized(mut self) -> Self {
+        self.v4 = self.v4.filter(|a| TAILSCALE_CGNAT.contains(a));
+        self.v6 = self.v6.filter(|a| TAILSCALE_ULA.contains(a));
+        self.sources_v4.retain(|a| TAILSCALE_CGNAT.contains(a));
+        self.sources_v4.sort();
+        self.sources_v4.dedup();
+        self.sources_v6.retain(|a| TAILSCALE_ULA.contains(a));
+        self.sources_v6.sort();
+        self.sources_v6.dedup();
+        if self.v4.is_none() || self.sources_v4.is_empty() {
+            self.v4 = None;
+            self.sources_v4.clear();
+        }
+        if self.v6.is_none() || self.sources_v6.is_empty() {
+            self.v6 = None;
+            self.sources_v6.clear();
+        }
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_none() && self.v6.is_none()
+    }
+}
+
+/// The gateway host's own Tailscale node and its user's other untagged
+/// devices, for the `tailscale0` input exception in host mode (issue #155).
+/// Empty in own-router mode (`client.own`, or the node belongs to
+/// [`crate::subnet_router::USER`]), while the client isn't running, or when
+/// the node is tagged or has no user: the firewall then emits no exception
+/// and fails closed.
+pub fn host_tailnet(client: &crate::subnet_router::Client, nodes: &[Node]) -> HostTailnet {
+    if client.own || client.state != "Running" {
+        return HostTailnet::default();
+    }
+    let Some(host) = client.node(nodes) else {
+        return HostTailnet::default();
+    };
+    if host.user == crate::subnet_router::USER || !host.tags.is_empty() {
+        return HostTailnet::default();
+    }
+    let Some(user_id) = host.user_id else {
+        return HostTailnet::default();
+    };
+    let sources_v4 = nodes
+        .iter()
+        .filter(|n| n.id != host.id && n.tags.is_empty() && n.user_id == Some(user_id))
+        .filter_map(|n| n.address)
+        .collect();
+    let sources_v6 = nodes
+        .iter()
+        .filter(|n| n.id != host.id && n.tags.is_empty() && n.user_id == Some(user_id))
+        .filter_map(|n| n.address6)
+        .collect();
+    HostTailnet {
+        v4: host.address,
+        v6: host.address6,
+        sources_v4,
+        sources_v6,
+    }
+    .normalized()
+}
+
+/// What changed in the host-mode Tailscale input exception, for the log.
+pub fn host_tailnet_changes(before: &HostTailnet, after: &HostTailnet) -> Option<String> {
+    if before == after {
+        return None;
+    }
+    if after.is_empty() {
+        return Some("host Tailscale input exception: off".into());
+    }
+    let mut parts = Vec::new();
+    if let Some(v4) = after.v4 {
+        let srcs: Vec<String> = after.sources_v4.iter().map(ToString::to_string).collect();
+        parts.push(format!("{v4} from {}", srcs.join(", ")));
+    }
+    if let Some(v6) = after.v6 {
+        let srcs: Vec<String> = after.sources_v6.iter().map(ToString::to_string).collect();
+        parts.push(format!("{v6} from {}", srcs.join(", ")));
+    }
+    Some(format!(
+        "host Tailscale input exception: allowing {}",
+        parts.join("; ")
+    ))
+}
 
 /// The nodes of `user`, by id. None when two Headscale users share the
 /// name (possible with OIDC logins): the grants can't tell them apart, so
@@ -1216,13 +1330,18 @@ impl WireNode {
             .as_ref()
             .map(|u| id(server, path, &u.id))
             .transpose()?;
-        // Headscale's IPv4 prefix is configurable; the firewall only takes
-        // Tailscale traffic from the Tailscale range.
+        // Headscale's IPv4 and IPv6 prefixes are configurable; the firewall
+        // only takes Tailscale traffic from the Tailscale ranges.
         let address = self
             .ip_addresses
             .iter()
             .filter_map(|a| a.parse::<Ipv4Addr>().ok())
             .find(|a| TAILSCALE_CGNAT.contains(a));
+        let address6 = self
+            .ip_addresses
+            .iter()
+            .filter_map(|a| a.parse::<Ipv6Addr>().ok())
+            .find(|a| TAILSCALE_ULA.contains(a));
         Ok(Node {
             id: id(server, path, &self.id)?,
             name: self.given_name,
@@ -1230,6 +1349,7 @@ impl WireNode {
             user_id,
             tags: self.tags,
             address,
+            address6,
             online: self.online,
             node_key: self.node_key,
             available_routes: self.available_routes,
@@ -1381,6 +1501,7 @@ mod tests {
                 user_id: Some(1),
                 tags: vec![],
                 address: Some(Ipv4Addr::new(100, 64, 0, 1)),
+                address6: Some("fd7a:115c:a1e0::1".parse().unwrap()),
                 online: true,
                 node_key:
                     "nodekey:a93ccc9b8648498b9e074dd63e438110f9dcdb4778f43c14e296a4793a4b4d3f"
@@ -1456,6 +1577,7 @@ mod tests {
             user_id: Some(1),
             tags: tags.iter().map(|t| t.to_string()).collect(),
             address: Some(Ipv4Addr::new(100, 64, 0, id as u8)),
+            address6: None,
             online: true,
             node_key: String::new(),
             available_routes: routes.iter().map(|r| r.to_string()).collect(),
@@ -1500,6 +1622,7 @@ mod tests {
             user_id: Some(user_id),
             tags: tags.iter().map(|t| t.to_string()).collect(),
             address: Some(Ipv4Addr::new(100, 64, 0, id as u8)),
+            address6: None,
             online: true,
             node_key: String::new(),
             available_routes: routes.iter().map(|r| r.to_string()).collect(),
@@ -2132,5 +2255,147 @@ mod tests {
         )));
         assert!(!policy_is_ours("{}"));
         assert!(policy_is_ours(""));
+    }
+
+    #[test]
+    fn host_tailnet_limits_host_mode_to_the_routers_own_users_devices() {
+        use crate::subnet_router::Client;
+
+        let mk =
+            |id, user: &str, user_id, tags: &[&str], v4: Option<&str>, v6: Option<&str>| Node {
+                id,
+                name: format!("node-{id}"),
+                user: user.into(),
+                user_id,
+                tags: tags.iter().map(|t| t.to_string()).collect(),
+                address: v4.map(|a| a.parse().unwrap()),
+                address6: v6.map(|a| a.parse().unwrap()),
+                online: true,
+                node_key: format!("nodekey:{id:064x}"),
+                available_routes: Vec::new(),
+                approved_routes: Vec::new(),
+            };
+        let host = mk(
+            10,
+            "alice",
+            Some(1),
+            &[],
+            Some("100.64.0.10"),
+            Some("fd7a:115c:a1e0::10"),
+        );
+        let nodes = vec![
+            host.clone(),
+            // Same user (id 1): included (v4 + v6, v6-only, v4-only).
+            mk(
+                11,
+                "alice",
+                Some(1),
+                &[],
+                Some("100.64.0.12"),
+                Some("fd7a:115c:a1e0::12"),
+            ),
+            mk(12, "alice", Some(1), &[], None, Some("fd7a:115c:a1e0::11")),
+            mk(13, "alice", Some(1), &[], Some("100.64.0.11"), None),
+            // Tagged node of same user: excluded.
+            mk(
+                14,
+                "alice",
+                Some(1),
+                &["tag:server"],
+                Some("100.64.0.14"),
+                Some("fd7a:115c:a1e0::14"),
+            ),
+            // Different user with the same OIDC username (id 2): excluded.
+            mk(
+                15,
+                "alice",
+                Some(2),
+                &[],
+                Some("100.64.0.15"),
+                Some("fd7a:115c:a1e0::15"),
+            ),
+            // Another user (sister, id 3): excluded.
+            mk(
+                16,
+                "sister",
+                Some(3),
+                &[],
+                Some("100.64.0.16"),
+                Some("fd7a:115c:a1e0::16"),
+            ),
+            // Parallax's own router user: excluded even if host mode somehow runs it.
+            mk(
+                20,
+                crate::subnet_router::USER,
+                Some(9),
+                &[],
+                Some("100.64.0.20"),
+                Some("fd7a:115c:a1e0::20"),
+            ),
+            mk(
+                21,
+                crate::subnet_router::USER,
+                Some(9),
+                &[],
+                Some("100.64.0.21"),
+                Some("fd7a:115c:a1e0::21"),
+            ),
+        ];
+
+        let client_for = |n: &Node, own: bool, state: &str| Client {
+            state: state.into(),
+            node_key: Some(n.node_key.clone()),
+            id: Some(n.id.to_string()),
+            own,
+        };
+
+        // Host mode running as alice: only alice (id 1)'s other untagged devices, sorted.
+        assert_eq!(
+            host_tailnet(&client_for(&host, false, "Running"), &nodes),
+            HostTailnet {
+                v4: Some("100.64.0.10".parse().unwrap()),
+                v6: Some("fd7a:115c:a1e0::10".parse().unwrap()),
+                sources_v4: vec![
+                    "100.64.0.11".parse().unwrap(),
+                    "100.64.0.12".parse().unwrap(),
+                ],
+                sources_v6: vec![
+                    "fd7a:115c:a1e0::11".parse().unwrap(),
+                    "fd7a:115c:a1e0::12".parse().unwrap(),
+                ],
+            }
+        );
+
+        // Own-router mode (`own: true`) always fails closed, even if logged in as alice.
+        assert!(host_tailnet(&client_for(&host, true, "Running"), &nodes).is_empty());
+
+        // Stray `parallax` user node in host mode fails closed.
+        assert!(host_tailnet(&client_for(&nodes[7], false, "Running"), &nodes).is_empty());
+
+        // Tagged host node fails closed.
+        assert!(host_tailnet(&client_for(&nodes[4], false, "Running"), &nodes).is_empty());
+
+        // Stopped / NeedsLogin / unknown node fail closed.
+        assert!(host_tailnet(&client_for(&host, false, "Stopped"), &nodes).is_empty());
+        assert!(host_tailnet(&client_for(&host, false, "NeedsLogin"), &nodes).is_empty());
+        let unknown = Client {
+            state: "Running".into(),
+            node_key: Some("nodekey:deadbeef".into()),
+            id: Some("999".into()),
+            own: false,
+        };
+        assert!(host_tailnet(&unknown, &nodes).is_empty());
+
+        // Host user with no other devices: empty (no rules emitted).
+        assert!(host_tailnet(&client_for(&host, false, "Running"), &[host]).is_empty());
+
+        // Non-tailnet IPv6 addresses are ignored when reading Headscale's reply.
+        let body = NODES.replace("fd7a:115c:a1e0::1", "2001:db8::1");
+        let api = FakeHeadscale::new().reply("/api/v1/node", 200, &body);
+        assert_eq!(nodes_from_api(&api)[0].address6, None);
+    }
+
+    fn nodes_from_api(api: &FakeHeadscale) -> Vec<Node> {
+        nodes(&server(), api).unwrap()
     }
 }

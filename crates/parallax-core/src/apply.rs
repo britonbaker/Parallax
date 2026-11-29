@@ -467,8 +467,16 @@ fn stale_sets<'a>(
     listing: &'a str,
     keep: &[crate::generate::firewall::AddressSet],
 ) -> Vec<&'a str> {
-    use crate::generate::firewall::{LAN_SET, LOG_DENIED_SET, LOG_FLOWS_SET, NOT_PUBLIC_SET};
-    let shared = [LAN_SET, NOT_PUBLIC_SET, LOG_FLOWS_SET, LOG_DENIED_SET];
+    use crate::generate::firewall::{
+        HOST_TAILNET_SET, LAN_SET, LOG_DENIED_SET, LOG_FLOWS_SET, NOT_PUBLIC_SET,
+    };
+    let shared = [
+        LAN_SET,
+        NOT_PUBLIC_SET,
+        LOG_FLOWS_SET,
+        LOG_DENIED_SET,
+        HOST_TAILNET_SET,
+    ];
     // Logging came in shortly before hashed names, under these names.
     let plain = [LOG_FLOWS_SET, LOG_DENIED_SET];
     let transports = crate::transport::all();
@@ -1041,7 +1049,8 @@ mod tests {
                        wg_0123456789abcdeg\nwg0123456789abcdef\nxx_0123456789abcdef\n\
                        not_public\nlan_real\nparallax-swap\nlog_flows\nlog_denied_x\n\
                        not_public_00000000000000bb\nlan_real_00000000000000cc\n\
-                       log_denied_00000000000000dd\nnot_public_x\nlan_real_0123\n\n";
+                       log_denied_00000000000000dd\nts_host_00000000000000ee\n\
+                       ts_host\nnot_public_x\nlan_real_0123\n\n";
         assert_eq!(
             stale_sets(listing, &keep),
             [
@@ -1051,7 +1060,8 @@ mod tests {
                 "log_flows",
                 "not_public_00000000000000bb",
                 "lan_real_00000000000000cc",
-                "log_denied_00000000000000dd"
+                "log_denied_00000000000000dd",
+                "ts_host_00000000000000ee"
             ]
         );
     }

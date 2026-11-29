@@ -38,7 +38,8 @@
 //!   the two tables one after the other) never reaches more than the live
 //!   filter allows (`check_layers`, issue #56).
 //! - Tunnel peers are IPv4-only: IPv6 from a tunnel interface is dropped,
-//!   except to this node's own tailnet address, which is Tailscale's (ADR 0018).
+//!   except in host mode to this host's own tailnet IPv6 address from its
+//!   user's other untagged devices (ADR 0018, issue #155).
 //! - Activity logging ([`crate::logging`]): new flows of logged peers get
 //!   [`FLOW_MARK`] in their connection mark, so the collector keeps only
 //!   theirs; their blocked attempts go to nflog group [`LOG_GROUP`],
@@ -55,7 +56,7 @@ use crate::model::{FirewallBackend, LogLevel, PortRange, Proto};
 use crate::tier::Tier;
 use crate::transport::{self, Transport as _};
 use crate::validate::{Model, ReachKind};
-use crate::{Result, TAILSCALE_CGNAT, TAILSCALE_ULA};
+use crate::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chain {
@@ -136,6 +137,8 @@ pub struct Rule {
     pub ct: Option<Ct>,
     /// Match IPv6 packets only (all other matches here are IPv4).
     pub ipv6: bool,
+    /// With `ipv6`: allowed source prefixes (empty: any).
+    pub src6: Vec<Ipv6Net>,
     /// With `ipv6`: the destination prefix.
     pub dst6: Option<Ipv6Net>,
     pub icmp_echo: bool,
@@ -154,6 +157,7 @@ impl Rule {
             dst: Match::Any,
             ct: None,
             ipv6: false,
+            src6: Vec::new(),
             dst6: None,
             icmp_echo: false,
             l4: None,
@@ -203,6 +207,11 @@ impl Rule {
     }
     fn ipv6(mut self) -> Self {
         self.ipv6 = true;
+        self
+    }
+    fn src6(mut self, nets: Vec<Ipv6Net>) -> Self {
+        self.ipv6 = true;
+        self.src6 = nets;
         self
     }
     fn dst6(mut self, net: Ipv6Net) -> Self {
@@ -300,6 +309,8 @@ pub const NOT_PUBLIC_SET: &str = "not_public";
 pub const LOG_FLOWS_SET: &str = "log_flows";
 /// Peers whose blocked attempts are logged.
 pub const LOG_DENIED_SET: &str = "log_denied";
+/// The host router's own user's other untagged devices, in host mode (#155).
+pub const HOST_TAILNET_SET: &str = "ts_host";
 /// The connection-mark bit of a logged flow. A high bit, clear of the low
 /// bits and the 0xff0000 range other tools (Tailscale, Kubernetes) use.
 pub const FLOW_MARK: u32 = 0x2000_0000;
@@ -526,15 +537,21 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
     // Input: the WireGuard port from anywhere; from tunnels only the shim,
     // ping, granted services on the gateway host and the proxy.
     //
-    // And the node's own tailnet address. tailscaled hands the interface
-    // only packets for its own addresses and the routes it serves (IPv4,
-    // where only the shim and proxy are local), each already checked against
-    // Headscale's policy. So IPv6 to Tailscale's range, or IPv4 to
-    // 100.64.0.0/10, is Tailscale's own traffic to this node (SSH,
-    // `tailscale serve`, Taildrop, apps on the host's tailnet address when
-    // Parallax uses the host's Tailscale), which Parallax must not take away
-    // (ADR 0018). After the invalid-state drop and, for IPv4, the marking of
-    // logged peers' connections, as for everything else on the host.
+    // Replies and related packets (such as ICMPv6 Packet Too Big) to flows
+    // this host itself opened come ahead of the IPv6 drop so outbound IPv6
+    // connections over `tailscale0` still receive replies; inbound flows from
+    // tunnel peers are always in the original direction and never match them.
+    //
+    // In host mode (when Parallax uses the host's own `tailscaled`, not its
+    // own `parallax` router), also allow the host router's own user's other
+    // untagged devices to reach this host's tailnet IPv4 and IPv6 addresses
+    // (SSH, `tailscale serve`, Taildrop, apps on the host's tailnet address;
+    // ADR 0018). Filtering sources here keeps the firewall fail-closed even
+    // when Headscale does not enforce Parallax's policy (issue #155). In
+    // own-router mode, or while the host router's user is unknown, no
+    // exception is emitted. After the invalid-state drop and, for IPv4, the
+    // marking of logged peers' connections, as for everything else on the host.
+    let host_tailnet = model.host_tailnet();
     let tailnet_iif = transport::TailscaleTransport.ingress_interface(server);
     let own_tailnet = |r: Rule| r.iif(tailnet_iif.clone());
     rs.rules.push(
@@ -542,23 +559,33 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
             .iifs(&ingress)
             .ct(Ct::Invalid),
     );
-    rs.rules.push(own_tailnet(
-        Rule::new(
-            Chain::Input,
-            Action::Pass,
-            "this node's own tailnet address: Tailscale's policy decides",
-        )
-        .dst6(TAILSCALE_ULA),
-    ));
+    rs.rules
+        .push(Rule::new(Chain::Input, Action::Accept, "replies").ct(Ct::Reply));
+    rs.rules
+        .push(Rule::new(Chain::Input, Action::Accept, "related (ICMP errors)").ct(Ct::Related));
+    if let Some(dst6) = host_tailnet.v6 {
+        rs.rules.push(own_tailnet(
+            Rule::new(
+                Chain::Input,
+                Action::Pass,
+                "this node's own tailnet address: own user's devices",
+            )
+            .src6(
+                host_tailnet
+                    .sources_v6
+                    .iter()
+                    .copied()
+                    .map(Ipv6Net::from)
+                    .collect(),
+            )
+            .dst6(Ipv6Net::from(dst6)),
+        ));
+    }
     rs.rules.push(
         Rule::new(Chain::Input, Action::Drop, "tunnel peers are IPv4-only")
             .iifs(&ingress)
             .ipv6(),
     );
-    rs.rules
-        .push(Rule::new(Chain::Input, Action::Accept, "replies").ct(Ct::Reply));
-    rs.rules
-        .push(Rule::new(Chain::Input, Action::Accept, "related (ICMP errors)").ct(Ct::Related));
     for proto in [Proto::Udp, Proto::Tcp] {
         rs.rules.push(
             Rule::new(Chain::Input, Action::Accept, "dns shim")
@@ -572,14 +599,27 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
     if !log_flows.is_empty() {
         rs.rules.push(mark_flows(Chain::Input));
     }
-    rs.rules.push(own_tailnet(
-        Rule::new(
-            Chain::Input,
-            Action::Pass,
-            "this node's own tailnet address: Tailscale's policy decides",
-        )
-        .dst(Match::Cidr(TAILSCALE_CGNAT)),
-    ));
+    if let Some(dst4) = host_tailnet.v4 {
+        rs.sets.push(AddressSet {
+            name: HOST_TAILNET_SET.into(),
+            elements: host_tailnet
+                .sources_v4
+                .iter()
+                .copied()
+                .map(Ipv4Net::from)
+                .collect(),
+            comment: "the host router's own user's devices (synced from Headscale)".into(),
+        });
+        rs.rules.push(own_tailnet(
+            Rule::new(
+                Chain::Input,
+                Action::Pass,
+                "this node's own tailnet address: own user's devices",
+            )
+            .src(Match::Set(HOST_TAILNET_SET.into()))
+            .dst(Match::Cidr(Ipv4Net::from(dst4))),
+        ));
+    }
     rs.rules.push(
         Rule::new(Chain::Input, Action::Accept, "wireguard listen port")
             .l4(Some((Proto::Udp, server.wireguard.listen_port))),
@@ -1123,6 +1163,14 @@ pub mod nft {
         }
     }
 
+    fn cidr6(n: &Ipv6Net) -> String {
+        if n.prefix_len() == 128 {
+            n.addr().to_string()
+        } else {
+            n.to_string()
+        }
+    }
+
     fn matcher(field: &str, m: &Match) -> Option<String> {
         match m {
             Match::Any => None,
@@ -1166,8 +1214,16 @@ pub mod nft {
         if let Some(m) = matcher("daddr", &r.dst) {
             parts.push(m);
         }
+        match r.src6.as_slice() {
+            [] => {}
+            [one] => parts.push(format!("ip6 saddr {}", cidr6(one))),
+            many => parts.push(format!(
+                "ip6 saddr {{ {} }}",
+                many.iter().map(cidr6).collect::<Vec<_>>().join(", ")
+            )),
+        }
         if let Some(net) = r.dst6 {
-            parts.push(format!("ip6 daddr {net}"));
+            parts.push(format!("ip6 daddr {}", cidr6(&net)));
         }
         if r.icmp_echo {
             parts.push("icmp type echo-request".into());
@@ -1755,5 +1811,140 @@ mod tests {
             .collect();
         assert_eq!(sizes, [(Proto::Tcp, 14), (Proto::Tcp, 1), (Proto::Udp, 1)]);
         assert_eq!(port_matches(None), [None]);
+    }
+
+    /// Issue #155: without a host-mode Tailscale router (own-router mode or
+    /// unknown), no `tailscale0` tailnet-address input exception is emitted:
+    /// the firewall fails closed even when Headscale lacks Parallax's policy.
+    #[test]
+    fn own_router_mode_emits_no_tailscale_input_exception() {
+        for backend in [FirewallBackend::Nftables, FirewallBackend::IptablesNft] {
+            let mut cfg = crate::testing::canonical_config();
+            cfg.server.firewall.backend = backend;
+            let model = Model::resolve(&cfg, crate::testing::today()).unwrap();
+            let rs = build(&model).unwrap();
+            let pass: Vec<&Rule> = rs
+                .rules
+                .iter()
+                .filter(|r| r.chain == Chain::Input && r.action == Action::Pass)
+                .collect();
+            assert!(
+                pass.is_empty(),
+                "unexpected input pass rules for {backend:?}: {pass:#?}"
+            );
+            assert!(
+                !rs.sets.iter().any(|s| s.name.starts_with(HOST_TAILNET_SET)),
+                "unexpected host tailnet set for {backend:?}"
+            );
+        }
+    }
+
+    /// Issue #155: in host mode, the `tailscale0` input exception allows only
+    /// the host router's own user's other untagged devices to reach this host's
+    /// tailnet IPv4 and IPv6 addresses, in both nftables and iptables-nft.
+    #[test]
+    fn host_mode_tailscale_input_exception_restricts_sources_and_destination() {
+        use crate::headscale::HostTailnet;
+
+        let host = HostTailnet {
+            v4: Some("100.64.0.5".parse().unwrap()),
+            v6: Some("fd7a:115c:a1e0::5".parse().unwrap()),
+            sources_v4: vec!["100.64.0.2".parse().unwrap(), "100.64.0.3".parse().unwrap()],
+            sources_v6: vec![
+                "fd7a:115c:a1e0::2".parse().unwrap(),
+                "fd7a:115c:a1e0::3".parse().unwrap(),
+            ],
+        };
+
+        // nftables: both IPv6 (with source set, before IPv6 drop) and IPv4
+        // (via hashed `ts_host_` set, after flow marking).
+        let cfg = crate::testing::canonical_config();
+        let model = Model::resolve(&cfg, crate::testing::today())
+            .unwrap()
+            .with_host_tailnet(host.clone());
+        let rs = build(&model).unwrap();
+        let set = rs
+            .sets
+            .iter()
+            .find(|s| s.name.starts_with("ts_host_"))
+            .expect("host tailnet set");
+        assert_eq!(set.name.len(), HOST_TAILNET_SET.len() + 1 + 16);
+        assert_eq!(
+            set.elements,
+            vec![
+                "100.64.0.2/32".parse::<Ipv4Net>().unwrap(),
+                "100.64.0.3/32".parse::<Ipv4Net>().unwrap(),
+            ]
+        );
+        let rendered = nft::render(&rs);
+        assert!(
+            rendered.contains(
+                "meta nfproto ipv6 iifname \"tailscale0\" ip6 saddr { fd7a:115c:a1e0::2, fd7a:115c:a1e0::3 } ip6 daddr fd7a:115c:a1e0::5 accept comment \"this node's own tailnet address: own user's devices\""
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "iifname \"tailscale0\" ip saddr @{} ip daddr 100.64.0.5 accept comment \"this node's own tailnet address: own user's devices\"",
+                set.name
+            )),
+            "{rendered}"
+        );
+        // Single IPv6 source renders without braces.
+        let one_v6 = HostTailnet {
+            v4: None,
+            v6: Some("fd7a:115c:a1e0::5".parse().unwrap()),
+            sources_v4: Vec::new(),
+            sources_v6: vec!["fd7a:115c:a1e0::2".parse().unwrap()],
+        };
+        let one_rs = build(
+            &Model::resolve(&cfg, crate::testing::today())
+                .unwrap()
+                .with_host_tailnet(one_v6),
+        )
+        .unwrap();
+        assert!(!one_rs
+            .sets
+            .iter()
+            .any(|s| s.name.starts_with(HOST_TAILNET_SET)));
+        let one_nft = nft::render(&one_rs);
+        assert!(
+            one_nft.contains(
+                "meta nfproto ipv6 iifname \"tailscale0\" ip6 saddr fd7a:115c:a1e0::2 ip6 daddr fd7a:115c:a1e0::5 accept"
+            ),
+            "{one_nft}"
+        );
+
+        // Changing members or host IP renames the `ts_host_` set (issue #35).
+        let mut changed = host.clone();
+        changed.sources_v4.pop();
+        let changed_set = build(
+            &Model::resolve(&cfg, crate::testing::today())
+                .unwrap()
+                .with_host_tailnet(changed),
+        )
+        .unwrap()
+        .sets
+        .into_iter()
+        .find(|s| s.name.starts_with("ts_host_"))
+        .unwrap()
+        .name;
+        assert_ne!(changed_set, set.name);
+
+        // iptables-nft: `-m set --match-set ts_host_<hash> src -d 100.64.0.5/32 ... -j RETURN`.
+        let mut ipt_cfg = cfg.clone();
+        ipt_cfg.server.firewall.backend = FirewallBackend::IptablesNft;
+        let ipt_model = Model::resolve(&ipt_cfg, crate::testing::today())
+            .unwrap()
+            .with_host_tailnet(host);
+        let ipt_rs = build(&ipt_model).unwrap();
+        let ipt_rendered = iptables::render(&ipt_rs);
+        assert!(
+            ipt_rendered.contains(&format!(
+                "-A PARALLAX_INPUT -i tailscale0 -m set --match-set {} src -d 100.64.0.5/32 -m comment --comment \"this node's own tailnet address: own user's devices\" -j RETURN",
+                set.name
+            )),
+            "{ipt_rendered}"
+        );
     }
 }

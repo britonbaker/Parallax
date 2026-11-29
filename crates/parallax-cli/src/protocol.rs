@@ -12,7 +12,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
-use parallax_core::headscale::Tailnet;
+use parallax_core::headscale::{HostTailnet, Tailnet};
 use parallax_core::logging::Record;
 use parallax_core::names::Resolved;
 use parallax_core::secret::Secret;
@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 /// requests and DNS queries. 9: Headscale's nodes carry their user.
 /// 10: and their name, and activity records the Tailscale device.
 /// 11: and the subnet routes they serve.
-pub const PROTOCOL: u64 = 11;
+/// 12: host-mode Tailscale input sources.
+pub const PROTOCOL: u64 = 12;
 /// The largest message either side accepts, newline included.
 pub const MAX_MESSAGE: usize = 16 << 20;
 
@@ -79,6 +80,9 @@ pub enum Reply {
         /// first answered.
         #[serde(with = "node_list")]
         tailnet: Option<Tailnet>,
+        /// In host mode, the host router's own tailnet addresses and its user's
+        /// other untagged devices; empty in own-router mode or when unknown.
+        host_tailnet: Box<HostTailnet>,
     },
     Configuration {
         configuration: Box<Config>,
@@ -90,6 +94,7 @@ pub enum Reply {
         names: Resolved,
         #[serde(with = "node_list")]
         tailnet: Option<Tailnet>,
+        host_tailnet: Box<HostTailnet>,
     },
     /// A change was saved (or nothing was asked to change), then applied.
     /// `error` says why the apply failed; the change stays saved either way.
@@ -268,11 +273,18 @@ mod tests {
             routes: Vec::new(),
         };
         let nodes: Tailnet = [(1, member)].into();
+        let host = HostTailnet {
+            v4: Some(Ipv4Addr::new(100, 64, 0, 5)),
+            v6: Some("fd7a:115c:a1e0::5".parse().unwrap()),
+            sources_v4: vec![Ipv4Addr::new(100, 64, 0, 1)],
+            sources_v6: vec!["fd7a:115c:a1e0::1".parse().unwrap()],
+        };
         let Reply::Configuration {
             configuration,
             public_ip,
             names,
             tailnet,
+            host_tailnet,
             ..
         } = round_trip(&Reply::Configuration {
             configuration: Box::new(config.clone()),
@@ -280,6 +292,7 @@ mod tests {
             public_ip: Some(Ipv4Addr::new(1, 2, 3, 4)),
             names: found.clone(),
             tailnet: Some(nodes.clone()),
+            host_tailnet: Box::new(host.clone()),
         })
         else {
             panic!("not a configuration");
@@ -288,6 +301,7 @@ mod tests {
         assert_eq!(public_ip, Some(Ipv4Addr::new(1, 2, 3, 4)));
         assert_eq!(names, found);
         assert_eq!(tailnet, Some(nodes));
+        assert_eq!(*host_tailnet, host);
     }
 
     #[test]

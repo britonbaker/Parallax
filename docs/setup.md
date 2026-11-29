@@ -773,9 +773,13 @@ MagicDNS domain or inside it (on devices one would hide the other). A
 MagicDNS domain below a zone, as `ts.mydomain.com` under `mydomain.com`, is
 fine.
 
-When the gateway uses this machine's own Tailscale, your devices reach the
-gateway host itself on its tailnet address, as Tailscale allows them;
-Parallax's firewall still keeps WireGuard peers to their grants there.
+When the gateway uses this machine's own Tailscale, your own user's devices
+reach the gateway host itself on its tailnet address, as Tailscale allows
+them; Parallax's firewall restricts that exception to the host router's own
+user's untagged devices (and omits it altogether in own-router mode), keeping
+WireGuard peers and other tailnet users to their grants even if Headscale has
+not taken Parallax's policy. Under the `iptables-nft` fallback backend
+(IPv4-only), IPv6 filtering stays with the host's own firewall.
 
 Not available with Headscale: Funnel, Tailscale Services and app
 connectors. Not offered by Parallax: Taildrive, and sharing a device with
