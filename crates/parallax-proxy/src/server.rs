@@ -5,7 +5,9 @@
 //! The routes live in a `watch` channel. New routes ([`Reload`]) become a
 //! new state; every request looks its site up in the current one, and open
 //! connections and WebSocket relays re-check theirs on every change, so
-//! revoking a grant cuts off connections that were already open.
+//! revoking a grant cuts off connections that were already open. The state
+//! also holds the listeners its routes name, so new routes that move the
+//! listener open the new one and close the old (#116).
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -13,7 +15,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -110,7 +112,13 @@ struct State {
     routes: ProxyRoutes,
     sites: HashMap<String, Arc<Site>>,
     certs_fingerprint: u64,
+    /// One per address in `routes.listens()`, by the address it was opened
+    /// for. A listener the current routes no longer name closes once no
+    /// state holding it is left.
+    listeners: Listeners,
 }
+
+type Listeners = Vec<(SocketAddrV4, Arc<TcpListener>)>;
 
 impl State {
     /// The site for `hostname`, if `client` may use it right now.
@@ -191,7 +199,7 @@ impl Reload {
 
 /// A loaded proxy, ready to run on a listener.
 pub struct Proxy {
-    state: Arc<State>,
+    state: State,
     refresh: Duration,
     reload: Reload,
     reloads: mpsc::UnboundedReceiver<Handover>,
@@ -203,7 +211,7 @@ impl Proxy {
     pub fn new(routes: ProxyRoutes) -> Result<Proxy> {
         let (reload, reloads) = mpsc::unbounded_channel();
         Ok(Proxy {
-            state: Arc::new(load_state(routes)?),
+            state: load_state(routes)?,
             refresh: CERT_REFRESH,
             reload: Reload(reload),
             reloads,
@@ -234,8 +242,10 @@ impl Proxy {
         self.reload.clone()
     }
 
-    /// Serve on `listener` until the task is dropped.
-    pub async fn run(self, listener: TcpListener) -> Result<()> {
+    /// Serve on `listener`, opened for [`Proxy::listen`], until the task is
+    /// dropped. Routes that move the listener open the new one here, and
+    /// close this one.
+    pub async fn run(mut self, listener: TcpListener) -> Result<()> {
         let local = listener
             .local_addr()
             .map_err(|e| Error::io("reading the listening address", e))?;
@@ -243,17 +253,26 @@ impl Proxy {
             "listening on {local}, {} site(s)",
             self.state.sites.len()
         ));
-        let (tx, rx) = watch::channel(self.state);
+        self.state.listeners = vec![(self.state.routes.listen, Arc::new(listener))];
+        let (tx, rx) = watch::channel(Arc::new(self.state));
         // Part of this future, not a task of its own: once it's dropped, no
         // routes are confirmed.
         let reloading = reloader(tx, self.refresh, self.reloads);
         tokio::pin!(reloading);
         let counts: Arc<Mutex<HashMap<Ipv4Addr, usize>>> = Arc::default();
+        let mut current = rx.clone();
         loop {
+            // Accepting on the current routes' listeners only. Holding
+            // their state like a connection does: a reload is confirmed
+            // only once this has moved on, so a listener they drop is
+            // closed by then.
+            let state = Arc::clone(&current.borrow_and_update());
             let accepted = tokio::select! {
                 () = &mut reloading => return Ok(()),
-                accepted = listener.accept() => accepted,
+                Ok(()) = current.changed() => continue,
+                accepted = accept_any(&state.listeners) => accepted,
             };
+            drop(state);
             match accepted {
                 Ok((stream, peer)) => {
                     let Some(client) = ipv4(peer.ip()) else {
@@ -282,6 +301,48 @@ impl Proxy {
                 }
             }
         }
+    }
+}
+
+/// The next connection on any of `listeners`.
+async fn accept_any(listeners: &Listeners) -> std::io::Result<(TcpStream, SocketAddr)> {
+    std::future::poll_fn(|cx| {
+        for (_, l) in listeners {
+            if let Poll::Ready(accepted) = l.poll_accept(cx) {
+                return Poll::Ready(accepted);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// The listeners `routes` need: those of `held` they still name, and new
+/// ones for the rest. Fails if one can't be opened.
+async fn listeners_for(routes: &ProxyRoutes, held: &Listeners) -> Result<Listeners> {
+    let mut out = Vec::new();
+    for addr in routes.listens() {
+        let listener = match held.iter().find(|(a, _)| *a == addr) {
+            Some((_, l)) => Arc::clone(l),
+            None => Arc::new(
+                TcpListener::bind(addr)
+                    .await
+                    .map_err(|e| Error::io(format!("listening on {addr}"), e))?,
+            ),
+        };
+        out.push((addr, listener));
+    }
+    Ok(out)
+}
+
+/// Where `new` listens that `old` didn't, and the other way round.
+fn log_moves(old: &Listeners, new: &Listeners) {
+    let has = |list: &Listeners, addr: &SocketAddrV4| list.iter().any(|(a, _)| a == addr);
+    for (addr, _) in new.iter().filter(|(a, _)| !has(old, a)) {
+        log(format!("listening on {addr}"));
+    }
+    for (addr, _) in old.iter().filter(|(a, _)| !has(new, a)) {
+        log(format!("no longer listening on {addr}"));
     }
 }
 
@@ -348,6 +409,8 @@ fn load_state(routes: ProxyRoutes) -> Result<State> {
         routes,
         sites,
         certs_fingerprint,
+        // Opened by whoever runs it.
+        listeners: Vec::new(),
     })
 }
 
@@ -407,8 +470,9 @@ async fn reloader(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
     // Every state replaced that an open connection may still answer to, by
-    // reloads and certificate renewals alike.
-    let mut replaced: Vec<Arc<State>> = Vec::new();
+    // reloads and certificate renewals alike. Weak, so each goes, and with
+    // it any listener the current routes don't name, once nothing holds it.
+    let mut replaced: Vec<Weak<State>> = Vec::new();
     let mut open = true;
     loop {
         tokio::select! {
@@ -421,8 +485,9 @@ async fn reloader(
                 };
                 // Put in force even when nobody waits any more: the daemon
                 // counts on routes being taken in the order sent (#103).
-                let (old, outcome) = reload(routes, &tx);
-                replaced.push(old);
+                let (old, outcome) = reload(routes, &tx).await;
+                replaced.push(Arc::downgrade(&old));
+                drop(old);
                 let _ = loaded.send(outcome);
                 // Not confirmed until then: the daemon changes the firewall
                 // next. Nobody waiting: the next confirmation waits for
@@ -436,27 +501,26 @@ async fn reloader(
                 let before = Arc::clone(&tx.borrow());
                 refresh_certificates(&tx);
                 if !Arc::ptr_eq(&before, &tx.borrow()) {
-                    replaced.push(before);
+                    replaced.push(Arc::downgrade(&before));
                 }
             }
         }
-        replaced.retain(|s| Arc::strong_count(s) > 1);
+        replaced.retain(|s| s.strong_count() > 0);
     }
 }
 
 /// Wait until no open connection answers to any state in `replaced` any
 /// more: each has checked the current routes, or closed. False if some
 /// still do after [`DRAIN`].
-async fn drained(replaced: &mut Vec<Arc<State>>) -> bool {
+async fn drained(replaced: &mut Vec<Weak<State>>) -> bool {
     let start = tokio::time::Instant::now();
     loop {
-        // Ours is the last reference once every connection has moved on.
-        replaced.retain(|s| Arc::strong_count(s) > 1);
+        replaced.retain(|s| s.strong_count() > 0);
         if replaced.is_empty() {
             return true;
         }
         if start.elapsed() > DRAIN {
-            let held: usize = replaced.iter().map(|s| Arc::strong_count(s) - 1).sum();
+            let held: usize = replaced.iter().map(Weak::strong_count).sum();
             log(format!(
                 "{held} connection(s) still on older routes after {} s",
                 DRAIN.as_secs()
@@ -467,22 +531,27 @@ async fn drained(replaced: &mut Vec<Arc<State>>) -> bool {
     }
 }
 
-/// Serve `routes`. When they don't load, refuse everything until some do:
-/// the old routes may grant what the new configuration takes away. Returns
-/// the routes they replaced, and why they didn't load.
-fn reload(
+/// Serve `routes`, on the listeners they name. When they don't load, or a
+/// listener can't be opened, refuse everything until some do: the old
+/// routes may grant what the new configuration takes away. Returns the
+/// routes they replaced, and why they didn't load.
+async fn reload(
     routes: ProxyRoutes,
     tx: &watch::Sender<Arc<State>>,
 ) -> (Arc<State>, std::result::Result<(), String>) {
     let old = Arc::clone(&tx.borrow());
-    match load_state(routes) {
+    let loaded = match load_state(routes) {
+        Ok(mut state) => listeners_for(&state.routes, &old.listeners)
+            .await
+            .map(|listeners| {
+                state.listeners = listeners;
+                state
+            }),
+        Err(e) => Err(e),
+    };
+    match loaded {
         Ok(state) => {
-            if state.routes.listen != old.routes.listen {
-                log(format!(
-                    "the listen address changed to {}; restart Parallax to use it",
-                    state.routes.listen
-                ));
-            }
+            log_moves(&old.listeners, &state.listeners);
             log(format!("routes reloaded, {} site(s)", state.sites.len()));
             tx.send_replace(Arc::new(state));
             (old, Ok(()))
@@ -495,6 +564,7 @@ fn reload(
                 routes: old.routes.clone(),
                 sites: HashMap::new(),
                 certs_fingerprint: old.certs_fingerprint,
+                listeners: old.listeners.clone(),
             }));
             (old, Err(e.to_string()))
         }
@@ -549,6 +619,7 @@ fn refresh_certificates(tx: &watch::Sender<Arc<State>>) {
         } else {
             old.certs_fingerprint
         },
+        listeners: old.listeners.clone(),
     }));
 }
 

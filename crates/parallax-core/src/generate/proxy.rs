@@ -34,6 +34,12 @@ pub const PATH: &str = "proxy/routes.toml";
 #[serde(deny_unknown_fields)]
 pub struct ProxyRoutes {
     pub listen: SocketAddrV4,
+    /// Where the proxy listens as well, while an apply moves the listener:
+    /// until it has worked, the firewall may send connections to either
+    /// address ([`overlap`], #116). Only the daemon sets it; never in the
+    /// routes file.
+    #[serde(skip)]
+    pub also_listen: Vec<SocketAddrV4>,
     /// Folder of PEM certificates (see [`crate::model::ProxyServer`]).
     pub certificates: PathBuf,
     /// CA bundle upstream certificates are verified against.
@@ -76,8 +82,43 @@ impl ProxyRoutes {
         self.sorted() == other.sorted()
     }
 
+    /// Every address the proxy listens on for these routes, `listen` first.
+    pub fn listens(&self) -> Vec<SocketAddrV4> {
+        let mut all = vec![self.listen];
+        for a in &self.also_listen {
+            if !all.contains(a) {
+                all.push(*a);
+            }
+        }
+        all
+    }
+
+    /// Whether `self` grants nothing `other` doesn't: each site is one
+    /// `other` has alike (hostname, service, upstream), for addresses it
+    /// allows too, with the same certificate folder and CA bundle. Where
+    /// it listens doesn't count. With the CA bundle or a certificate
+    /// missing, such a change still goes through: the proxy refuses what
+    /// it can't serve, and the change only takes access away (#116).
+    pub fn grants_no_more_than(&self, other: &ProxyRoutes) -> bool {
+        self.certificates == other.certificates
+            && self.upstream_ca == other.upstream_ca
+            && self.sites.iter().all(|site| {
+                other.sites.iter().any(|o| {
+                    o.hostname == site.hostname
+                        && o.service == site.service
+                        && o.upstream == site.upstream
+                        && site
+                            .allowed
+                            .iter()
+                            .all(|b| o.allowed.iter().any(|a| a.contains(b)))
+                })
+            })
+    }
+
     fn sorted(&self) -> ProxyRoutes {
         let mut routes = self.clone();
+        routes.also_listen = self.listens().split_off(1);
+        routes.also_listen.sort();
         for site in &mut routes.sites {
             site.allowed.sort();
             site.allowed.dedup();
@@ -142,6 +183,7 @@ pub fn build(model: &Model<'_>) -> ProxyRoutes {
     }
     ProxyRoutes {
         listen: SocketAddrV4::new(model.proxy_address(), proxy.port),
+        also_listen: Vec::new(),
         certificates: proxy.certificates.clone(),
         upstream_ca: proxy.upstream_ca.clone(),
         sites,
@@ -207,9 +249,10 @@ pub fn render(model: &Model<'_>) -> Result<Artifact> {
 /// from who may use them), each for the addresses both allow. While an
 /// apply is under way, or after it failed partway, the live firewall may be
 /// the old one, the new one, or (iptables) a mix (issue #71), so the proxy
-/// serves only this. The listener, certificates and upstream CA bundle stay
+/// serves only this. The certificates and upstream CA bundle stay
 /// `served`'s: a new bundle may trust more upstreams, and isn't in force
-/// until the apply has worked (#104).
+/// until the apply has worked (#104). It listens where both do, since
+/// either firewall may send connections there (#116).
 ///
 /// Addresses in `moved` ([`Holders::moved`]) are allowed nothing: an
 /// address says nothing about who sends from it, and until WireGuard has
@@ -252,8 +295,15 @@ pub fn overlap(served: &ProxyRoutes, new: &ProxyRoutes, moved: &[Ipv4Addr]) -> P
             })
         })
         .collect();
+    let mut also_listen = served.listens().split_off(1);
+    for a in new.listens() {
+        if a != served.listen && !also_listen.contains(&a) {
+            also_listen.push(a);
+        }
+    }
     ProxyRoutes {
         listen: served.listen,
+        also_listen,
         certificates: served.certificates.clone(),
         upstream_ca: served.upstream_ca.clone(),
         sites,
@@ -437,6 +487,7 @@ mod tests {
     fn routes(listen: &str, sites: Vec<ProxySite>) -> ProxyRoutes {
         ProxyRoutes {
             listen: listen.parse().unwrap(),
+            also_listen: Vec::new(),
             certificates: "/etc/parallax/certs".into(),
             upstream_ca: "/etc/ssl/certs/ca-certificates.crt".into(),
             sites,
@@ -444,8 +495,8 @@ mod tests {
     }
 
     /// #71: a site stays only if both have it alike, for the addresses
-    /// both allow; the listener, certificates and CA bundle are the served
-    /// ones (#104).
+    /// both allow; the certificates and CA bundle are the served ones
+    /// (#104), and it listens on both listeners (#116).
     #[test]
     fn the_overlap_is_what_both_grant() {
         let served = routes(
@@ -479,17 +530,19 @@ mod tests {
         new.upstream_ca = "/etc/ssl/certs/everything.crt".into();
         new.certificates = "/srv/other-certs".into();
         let both = overlap(&served, &new, &[]);
-        assert_eq!(
-            both,
-            routes(
-                "10.8.0.1:8443",
-                vec![site(
-                    "immich.mydomain.com",
-                    "192.168.1.5:443",
-                    &["10.8.3.4/32"]
-                )]
-            )
+        let mut expected = routes(
+            "10.8.0.1:8443",
+            vec![site(
+                "immich.mydomain.com",
+                "192.168.1.5:443",
+                &["10.8.3.4/32"],
+            )],
         );
+        // Listening on both ports while the port moves (#116).
+        expected.also_listen = vec!["10.8.0.1:9443".parse().unwrap()];
+        assert_eq!(both, expected);
+        // A retry after a failed apply still listens on both.
+        assert_eq!(overlap(&both, &new, &[]).listens(), both.listens());
         // The other way round, the /24 inside the new one's /16 is kept.
         let wide = routes(
             "10.8.0.1:8443",
@@ -505,6 +558,40 @@ mod tests {
         );
         // Same routes: nothing changes.
         assert_eq!(overlap(&new, &new, &[]), new);
+    }
+
+    /// #116: taking a site or an address away grants no more; adding one,
+    /// widening a prefix, moving an upstream or another CA bundle does.
+    #[test]
+    fn grants_no_more_than_takes_only_removals() {
+        let applied = routes(
+            "10.8.0.1:8443",
+            vec![
+                site("immich.mydomain.com", "192.168.1.5:443", &["10.8.3.0/24"]),
+                site("photos.mydomain.com", "192.168.1.6:443", &["10.8.2.1/32"]),
+            ],
+        );
+        assert!(applied.grants_no_more_than(&applied));
+        let mut fewer = routes(
+            "10.8.0.1:9443",
+            vec![site(
+                "immich.mydomain.com",
+                "192.168.1.5:443",
+                &["10.8.3.4/32"],
+            )],
+        );
+        assert!(fewer.grants_no_more_than(&applied));
+        assert!(!applied.grants_no_more_than(&fewer));
+        fewer.sites[0].allowed = vec!["10.8.0.0/16".parse().unwrap()];
+        assert!(!fewer.grants_no_more_than(&applied));
+        fewer.sites[0] = site("immich.mydomain.com", "192.168.1.9:443", &["10.8.3.4/32"]);
+        assert!(!fewer.grants_no_more_than(&applied));
+        let mut other_ca = applied.clone();
+        other_ca.upstream_ca = "/etc/ssl/certs/everything.crt".into();
+        assert!(!other_ca.grants_no_more_than(&applied));
+        let mut other_certs = applied.clone();
+        other_certs.certificates = "/srv/other-certs".into();
+        assert!(!other_certs.grants_no_more_than(&applied));
     }
 
     /// #115: an address that changes hands is allowed nothing while the

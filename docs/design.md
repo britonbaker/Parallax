@@ -288,8 +288,10 @@ An apply that fails partway can leave the old firewall live, the new one,
 or (iptables) a mix (issue #71). So before anything live changes, the daemon
 hands the proxy only what its current routes and the new ones both grant:
 the sites both have alike (hostname, service, upstream), each for the
-addresses both allow, with the current listener, certificates and upstream
-CA bundle (a new bundle may trust more upstreams; issue #104). An address
+addresses both allow, with the current certificates and upstream CA bundle
+(a new bundle may trust more upstreams; issue #104). It listens on both
+the current and the new listener, since either firewall may send
+connections to it (issue #116). An address
 that changes hands (a WireGuard key or Tailscale node gives way to another)
 is allowed nothing meanwhile, whatever both grant it: until WireGuard has
 changed, the old device may still send from it. The daemon remembers every
@@ -354,8 +356,12 @@ one tunnel address may hold at most 64 connections.
 Reloads swap the routes whole. Every request looks its site up in
 the current routes, and open connections and WebSocket relays are closed
 when a reload takes their hostname away from their address (a WebSocket
-also when the hostname moves to another upstream). A reload that fails (an
-unreadable CA bundle) refuses everything until one succeeds: the old routes may grant what the new configuration took away. When the proxy itself stops, its open connections and relays close too: nothing could revoke what they were granted any more (issue #102).
+also when the hostname moves to another upstream). The routes also say
+where to listen: a reload opens a listener they name that isn't open yet
+and closes one they no longer name, so a `server.proxy.port` change needs
+no restart. Connections already open on the old port go on, re-checked
+like any other (issue #116). A reload that fails (an unreadable CA bundle,
+a port that can't be opened) refuses everything until one succeeds: the old routes may grant what the new configuration took away. When the proxy itself stops, its open connections and relays close too: nothing could revoke what they were granted any more (issue #102).
 
 Certificates: every directory under the folder holding `fullchain.pem` and
 `privkey.pem` is one certificate. An exact name beats a wildcard; ties go to
@@ -363,7 +369,12 @@ path order. The folder is re-checked every minute, so renewals need no
 restart. A certificate whose key is missing or doesn't match is skipped.
 `plan` and `apply` make the same choice and fail, naming the hostname, when
 a site has no usable certificate or the upstream CA bundle doesn't load, so
-the proxy isn't handed routes it would refuse. In Docker, the container
+the proxy isn't handed routes it would refuse. Through the daemon, a change
+that grants no proxied access the last apply didn't (same CA bundle and
+certificate folder) goes through anyway, with a warning: it only takes
+access away, and the proxy refuses what it can't serve (no site at all
+without the CA bundle, no handshake for a hostname without a certificate)
+until the file is back (issue #116). In Docker, the container
 stops if the proxy does, and the restart policy takes over.
 
 Docker note: a Docker-published port on the gateway host is reached through

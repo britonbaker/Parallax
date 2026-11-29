@@ -261,6 +261,7 @@ impl Env {
         };
         let routes = ProxyRoutes {
             listen: "127.0.0.1:1".parse().unwrap(),
+            also_listen: Vec::new(),
             certificates: dir.join("certs"),
             upstream_ca: dir.join("ca.pem"),
             sites: vec![
@@ -308,13 +309,23 @@ impl Env {
     }
 
     async fn connect(&self, sni: &str, alpn: &[u8]) -> std::io::Result<TlsStream<TcpStream>> {
+        self.connect_at(self.proxy, sni, alpn).await
+    }
+
+    /// [`Env::connect`] to the proxy at `addr`.
+    async fn connect_at(
+        &self,
+        addr: SocketAddr,
+        sni: &str,
+        alpn: &[u8],
+    ) -> std::io::Result<TlsStream<TcpStream>> {
         let mut config = ClientConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(self.roots.clone())
             .with_no_client_auth();
         config.alpn_protocols = vec![alpn.to_vec()];
-        let tcp = TcpStream::connect(self.proxy).await?;
+        let tcp = TcpStream::connect(addr).await?;
         TlsConnector::from(Arc::new(config))
             .connect(ServerName::try_from(sni.to_string()).unwrap(), tcp)
             .await
@@ -688,6 +699,81 @@ async fn a_failed_reload_refuses_everything() {
     // The daemon is told, so it can count the apply as failed (#103).
     let why = env.reload_with(broken).await.unwrap_err();
     assert!(why.contains("missing.pem"), "{why}");
+    assert!(env.connect(IMMICH, b"http/1.1").await.is_err());
+    env.reload_with(env.routes.clone()).await.unwrap();
+    assert!(env.connect(IMMICH, b"http/1.1").await.is_ok());
+}
+
+/// A free port on localhost, for the proxy to move to.
+async fn free_port() -> SocketAddrV4 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(addr) = l.local_addr().unwrap() else {
+        unreachable!("bound on IPv4")
+    };
+    addr
+}
+
+/// #116: a port change opens the new listener without a restart. While an
+/// apply moves it, both listen; once the move is done, the old one closes,
+/// and connections already open on it go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_the_listener_opens_the_new_one_and_closes_the_old() {
+    let env = Env::start().await;
+    let tls = env.connect(IMMICH, b"h2").await.unwrap();
+    let (mut h2, conn) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    let req = || {
+        Request::builder()
+            .uri(format!("https://{IMMICH}/"))
+            .body(Empty::<Bytes>::new())
+            .unwrap()
+    };
+    let new = free_port().await;
+    let mut moving = env.routes.clone();
+    moving.also_listen = vec![new];
+    env.reload_with(moving).await.unwrap();
+    assert!(env.connect(IMMICH, b"http/1.1").await.is_ok());
+    assert!(env
+        .connect_at(new.into(), IMMICH, b"http/1.1")
+        .await
+        .is_ok());
+
+    let mut moved = env.routes.clone();
+    moved.listen = new;
+    env.reload_with(moved).await.unwrap();
+    assert!(env
+        .connect_at(new.into(), IMMICH, b"http/1.1")
+        .await
+        .is_ok());
+    assert!(
+        TcpStream::connect(env.proxy).await.is_err(),
+        "the old listener must be closed"
+    );
+    assert_eq!(
+        h2.send_request(req()).await.unwrap().status(),
+        StatusCode::OK,
+        "a connection open on the old listener goes on"
+    );
+}
+
+/// #116: a listener that can't be opened fails the reload like routes that
+/// don't load: the proxy refuses everything, on the listeners it had.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_that_cannot_open_fails_the_reload() {
+    let env = Env::start().await;
+    let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let SocketAddr::V4(busy) = taken.local_addr().unwrap() else {
+        unreachable!("bound on IPv4")
+    };
+    let mut moved = env.routes.clone();
+    moved.listen = busy;
+    let why = env.reload_with(moved).await.unwrap_err();
+    assert!(why.contains(&busy.to_string()), "{why}");
+    let tcp = TcpStream::connect(env.proxy).await;
+    assert!(tcp.is_ok(), "the old listener stays open");
     assert!(env.connect(IMMICH, b"http/1.1").await.is_err());
     env.reload_with(env.routes.clone()).await.unwrap();
     assert!(env.connect(IMMICH, b"http/1.1").await.is_ok());

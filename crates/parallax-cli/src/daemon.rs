@@ -1139,6 +1139,10 @@ struct Engine {
     /// connection on older ones. Until it has, the next apply waits for it
     /// again, even with nothing new to narrow (#103).
     proxy_confirmed: bool,
+    /// What the proxy's certificate check covered at the last apply that
+    /// changed the firewall: a change granting no more goes through without
+    /// its CA bundle or a certificate (#116).
+    applied_proxy: Option<ProxyRoutes>,
     /// Who may hold each tunnel address live: what a good apply set up,
     /// and what every apply since may have, failed ones too. Narrowing
     /// allows an address nothing while someone else may hold it (#115).
@@ -1404,6 +1408,7 @@ impl Engine {
             proxy_routes: None,
             // The proxy starts on the routes the first apply made.
             proxy_confirmed: true,
+            applied_proxy: None,
             // Set by the first apply that works, before the proxy starts.
             holders: Holders::default(),
             dns_routes: None,
@@ -1567,7 +1572,9 @@ impl Engine {
             &self.out,
             today,
             &self.view.learned(),
+            self.applied_proxy.as_ref(),
             |model| {
+                let checked = generate::proxy::certificate_check(model);
                 let new = generate::proxy::build(model);
                 let new_dns = generate::dns::build(model);
                 let new_holders = Holders::of(model);
@@ -1586,7 +1593,7 @@ impl Engine {
                     dns_confirmed,
                     &new_dns,
                 )?;
-                made = Some((new, new_dns, new_holders));
+                made = Some((new, new_dns, new_holders, checked));
                 Ok(())
             },
         );
@@ -1603,7 +1610,8 @@ impl Engine {
                     .applied(today, reconcile::live_state(server, sys()));
                 self.applied = Some(server.clone());
                 let mut failed = Vec::new();
-                if let Some((routes, dns, holders)) = made {
+                if let Some((routes, dns, holders, checked)) = made {
+                    self.applied_proxy = Some(checked);
                     if let Some(servers) = &self.servers {
                         let dns_failed = widen_dns(&self.rt, &servers.dns, &dns).err();
                         let proxy_failed =
@@ -1641,7 +1649,7 @@ impl Engine {
             }
             Err(e) => {
                 // Past the narrowing, WireGuard may have changed hands.
-                if let Some((_, _, holders)) = made {
+                if let Some((_, _, holders, _)) = made {
                     self.holders.add(holders);
                 }
                 let e = format!("{e:#}");
@@ -1881,7 +1889,13 @@ impl Engine {
             names: resolved,
             tailnet: self.tailnet_for(&config),
         };
-        crate::preview(&config, crate::today(), &learned).map_err(refuse)?;
+        crate::preview(
+            &config,
+            crate::today(),
+            &learned,
+            self.applied_proxy.as_ref(),
+        )
+        .map_err(refuse)?;
         self.rt
             .block_on(self.store.save(&config))
             .map_err(|e| refuse(e.into()))?;
@@ -2060,11 +2074,43 @@ mod tests {
     }
     use parallax_core::generate::proxy::ProxySite;
 
+    /// #116: without its CA bundle, a change that takes proxied access
+    /// away goes through with a warning; one that adds some, or names
+    /// another bundle, is still refused, as is any with nothing applied.
+    #[test]
+    fn a_missing_ca_holds_back_only_changes_that_add_proxied_access() {
+        use parallax_core::testing::{canonical_config, today};
+        use parallax_core::Model;
+        let config = |hostnames: &[&str]| {
+            let mut cfg = canonical_config();
+            cfg.services[0].hostnames = hostnames.iter().map(|h| h.to_string()).collect();
+            cfg.server.proxy.upstream_ca = "/nonexistent/ca.pem".into();
+            cfg
+        };
+        let wide = config(&["immich.mydomain.com", "photos.mydomain.com"]);
+        let narrow = config(&["immich.mydomain.com"]);
+        let (wide, narrow) = (
+            Model::resolve(&wide, today()).unwrap(),
+            Model::resolve(&narrow, today()).unwrap(),
+        );
+        let applied = generate::proxy::certificate_check(&wide);
+        let warnings = crate::check_certificates(&narrow, Some(&applied)).unwrap();
+        assert!(warnings[0].contains("/nonexistent/ca.pem"), "{warnings:?}");
+        assert!(crate::check_certificates(&wide, Some(&applied)).is_ok());
+        let fewer = generate::proxy::certificate_check(&narrow);
+        assert!(crate::check_certificates(&wide, Some(&fewer)).is_err());
+        assert!(crate::check_certificates(&narrow, None).is_err());
+        let mut elsewhere = applied.clone();
+        elsewhere.upstream_ca = "/nonexistent/other.pem".into();
+        assert!(crate::check_certificates(&narrow, Some(&elsewhere)).is_err());
+    }
+
     /// `immich.mydomain.com` for `allowed`, or no site for none; neither
     /// needs a CA bundle loaded.
     fn routes(allowed: &[&str]) -> ProxyRoutes {
         ProxyRoutes {
             listen: "127.0.0.1:0".parse().unwrap(),
+            also_listen: Vec::new(),
             certificates: "/nonexistent/certs".into(),
             upstream_ca: "/nonexistent/ca.pem".into(),
             sites: (!allowed.is_empty())
@@ -2116,6 +2162,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(served, Some(routes(&[])));
+    }
+
+    /// #116: a port change has the proxy listen on both ports while the
+    /// apply runs, and only on the new one once it has worked.
+    #[test]
+    fn a_port_change_moves_the_listener_without_a_restart() {
+        let proxy_rt = tokio::runtime::Runtime::new().unwrap();
+        let proxy = parallax_proxy::Proxy::new(routes(&[])).unwrap();
+        let reload = proxy.reloader();
+        let listener = proxy_rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let old = listener.local_addr().unwrap();
+        proxy_rt.spawn(proxy.run(listener));
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(port) = free.local_addr().unwrap() else {
+            unreachable!("bound on IPv4")
+        };
+        drop(free);
+        let mut new = routes(&[]);
+        new.listen = port;
+        let mut served = Some(routes(&[]));
+        let mut confirmed = true;
+        narrow_proxy(
+            &engine_rt(),
+            Some(&reload),
+            &mut served,
+            &mut confirmed,
+            &new,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(served.as_ref().unwrap().listens().len(), 2);
+        let connects = |addr: std::net::SocketAddr| std::net::TcpStream::connect(addr).is_ok();
+        assert!(connects(old) && connects(port.into()));
+        widen_proxy(&engine_rt(), &reload, &mut served, new.clone()).unwrap();
+        assert_eq!(served, Some(new));
+        // Closed once the reload is in and the accept loop has moved on.
+        let mut closed = false;
+        for _ in 0..100 {
+            if !connects(old) {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(closed, "the old port is still open");
+        assert!(connects(port.into()));
     }
 
     /// Nothing to take away: the proxy isn't asked, so a stopped one

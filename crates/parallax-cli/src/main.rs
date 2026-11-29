@@ -16,6 +16,7 @@ use anyhow::{anyhow, bail, Context};
 use clap::{Args, Parser, Subcommand};
 use parallax_core::date::Date;
 use parallax_core::doctor::Outcome;
+use parallax_core::generate::proxy::ProxyRoutes;
 use parallax_core::generate::{self, Export};
 use parallax_core::grants;
 use parallax_core::headscale::Tailnet;
@@ -1270,31 +1271,51 @@ fn print_export(export: &Export) -> anyhow::Result<()> {
 /// upstream CA bundle must load. Parallax never issues certificates, so say
 /// plainly what's missing before the proxy is handed routes it would refuse.
 /// Returns warnings about unreadable certificates.
-fn check_certificates(model: &Model<'_>) -> anyhow::Result<Vec<String>> {
-    Ok(parallax_proxy::preflight(
-        &generate::proxy::certificate_check(model),
-    )?)
+///
+/// `applied` is what this check covered at the last apply. A change that
+/// grants no more than that goes through with a warning instead: it only
+/// takes access away, and the proxy refuses what it can't serve (#116).
+fn check_certificates(
+    model: &Model<'_>,
+    applied: Option<&ProxyRoutes>,
+) -> anyhow::Result<Vec<String>> {
+    let wanted = generate::proxy::certificate_check(model);
+    match parallax_proxy::preflight(&wanted) {
+        Ok(warnings) => Ok(warnings),
+        Err(e) if applied.is_some_and(|a| wanted.grants_no_more_than(a)) => Ok(vec![format!(
+            "{e}; going ahead, since the change grants no proxied access the last apply didn't. The HTTPS proxy refuses what it can't serve until that's fixed"
+        )]),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Everything short of writing: validate, generate, check certificates.
-/// The daemon refuses a change that fails here before saving it.
-pub(crate) fn preview(config: &Config, today: Date, learned: &Learned) -> anyhow::Result<()> {
+/// The daemon refuses a change that fails here before saving it; `applied`
+/// as for [`check_certificates`]. Its warnings come with the apply that
+/// follows.
+pub(crate) fn preview(
+    config: &Config,
+    today: Date,
+    learned: &Learned,
+    applied: Option<&ProxyRoutes>,
+) -> anyhow::Result<()> {
     check(config)?;
     let model = model_for(config, today, learned)?;
     generate::generate_all(&model, &RealFs)?;
-    check_certificates(&model)?;
+    check_certificates(&model, applied)?;
     Ok(())
 }
 
 /// Generate, write and reconcile the live gateway with what the gateway
 /// learned. Returns the warnings and the apply log.
 /// `before_live` runs before anything is written or changed; its error
-/// stops the apply there.
+/// stops the apply there. `applied` as for [`check_certificates`].
 pub(crate) fn apply_config(
     config: &Config,
     out: &Path,
     today: Date,
     learned: &Learned,
+    applied: Option<&ProxyRoutes>,
     before_live: impl FnOnce(&Model<'_>) -> anyhow::Result<()>,
 ) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let model = model_for(config, today, learned)?;
@@ -1302,7 +1323,7 @@ pub(crate) fn apply_config(
     let mut warnings = std::mem::take(&mut bundle.warnings);
     warnings.extend(public_ip_unknown(config, model.public_ip()));
     warnings.extend(model.name_problems());
-    warnings.extend(check_certificates(&model)?);
+    warnings.extend(check_certificates(&model, applied)?);
     let runner = RealRunner;
     let sys = System {
         fs: &RealFs,
@@ -1387,7 +1408,8 @@ fn run() -> anyhow::Result<()> {
             let model = model_for(&config, today(), &learned)?;
             let bundle = generate::generate_all(&model, &fs)?;
             print_warnings(&model.name_problems());
-            print_warnings(&check_certificates(&model)?);
+            // No daemon state to compare with: nothing it lacks is let through.
+            print_warnings(&check_certificates(&model, None)?);
             for line in name_lines(model.names()) {
                 outln!("name {line}")?;
             }
@@ -1465,9 +1487,10 @@ fn run() -> anyhow::Result<()> {
                         names: found.resolved,
                         tailnet,
                     };
-                    // No daemon, so no proxy is running to hand routes to.
+                    // No daemon, so no proxy is running to hand routes to,
+                    // nor a last apply to let a missing certificate through.
                     let (warnings, log) =
-                        apply_config(&config, &out.out, today(), &learned, |_| Ok(()))?;
+                        apply_config(&config, &out.out, today(), &learned, None, |_| Ok(()))?;
                     notes.extend(warnings);
                     anyhow::Ok((notes, log))
                 })?;

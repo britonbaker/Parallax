@@ -35,6 +35,9 @@ socket.
   serving nothing. A reload is confirmed only once responses still
   streaming under the old routes have moved on too, and narrowing allows
   nothing to an address another device may still hold.
+  *Amended (issue #116):* the proxy listens where the routes in force say,
+  so a port change needs no restart: narrowed routes listen on both the old
+  and the new address, and the full routes close the old listener.
   *Amended (issue #37):* the DNS server gets its routes the same way. Before
   an apply changes anything live, each member is answered only what both
   routes let it look up, so an address moving to another peer answers
@@ -59,6 +62,10 @@ socket.
   generated and certificate-checked first; only then is it saved, and then
   applied. If the apply fails, the change stays saved, the caller sees the
   error, and the loop retries.
+  *Amended (issue #116):* a change that grants no proxied access the last
+  apply didn't, with the same CA bundle and certificate folder, passes the
+  certificate check with a warning when it fails. The proxy refuses what it
+  can't serve, so a revocation isn't held back by a missing file.
 - **One writer, in order.** A dedicated engine thread owns the database and
   does everything that changes state (saves, applies, restores), so blocking
   work (`nft`, `wg`, `ip`) never stalls DNS or the proxy. Only that has to
