@@ -43,16 +43,18 @@ to both.
     self-hosted. If you prefer Tailscale's public relays (`derp = "tailscale"`),
     you don't need `3478/udp`.
 - **Masquerade vs. static routes on your home router:**
-  - **Easiest (works with any router):** set `masquerade = true` on each
-    `[[network]]`. Replies from LAN devices come back through the gateway with
-    no router changes needed. LAN hosts see the gateway's address instead of
-    each peer's tunnel address (the HTTPS proxy still sends `X-Forwarded-For`,
-    and Parallax's firewall and activity logs still identify every peer).
-  - **Routed mode (`masquerade = false`, the schema default):** add static
-    routes on your home router sending the WireGuard supernet (`10.8.0.0/16`
-    in the example) and the Tailscale range (`100.64.0.0/10`) to the gateway
-    host's LAN address. Use this only if LAN services (such as nginx `allow`
-    snippets) need to see real peer tunnel addresses directly.
+  - **Masquerade (`masquerade = true`, the default, works with any router):**
+    replies from LAN devices come back through the gateway with no router
+    changes needed. LAN hosts on other machines see the gateway's address
+    instead of each peer's tunnel address (services on the gateway host itself
+    still see real tunnel addresses, the HTTPS proxy still sends
+    `X-Forwarded-For`, and Parallax's firewall and activity logs still identify
+    every peer).
+  - **Routed mode (`masquerade = false`, opt-in):** add static routes on your
+    home router sending the WireGuard supernet (`10.8.0.0/16` in the example)
+    and the Tailscale range (`100.64.0.0/10`) to the gateway host's LAN
+    address. Use this only if LAN services on other hosts (such as nginx
+    `allow` snippets) need to see real peer tunnel addresses directly.
 - **A host firewall, if any, must allow Parallax's traffic too.** Parallax owns
   its own nftables table but cannot override another firewall on the host, and
   a packet must pass both. With `ufw` active:
@@ -113,9 +115,9 @@ In `docker/config/parallax.toml`, update these fields for your network:
 - `[[network]]`: set `interface` (from `ip -br link`), `subnet` (your real LAN
   CIDR), `mapped_to` (a collision-free `/24` in `198.18.0.0/15`, mirroring the
   third octet makes it easy to remember), `upstream_dns` (your LAN DNS server),
-  and `domains` (your local zone). Set `masquerade = true` unless you added
-  static routes on your router. Set `gateway_address` if any services run on
-  the gateway host itself.
+  and `domains` (your local zone). `masquerade` defaults to `true`; set
+  `masquerade = false` only if you added static routes on your router. Set
+  `gateway_address` if any services run on the gateway host itself.
 - `[[service]]` and `[[grant]]`: replace the example Immich service and grants
   with your own, and remove the demo `[[peer]]` blocks (they hold throwaway
   keys).

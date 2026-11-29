@@ -11,10 +11,10 @@ systemd. On Windows or macOS, run it in a Linux VM or on a small Linux box
 such as a Raspberry Pi.
 
 The host-side setup in [setup.md](setup.md) applies here too: the router's
-port forward, the static route, a host firewall, the endpoint, grants and
-certificates. The package does two of setup.md's steps for you, the
-`wireguard` module and `ip_forward`. This page covers what differs from
-Docker.
+port forward, a host firewall, the endpoint, grants and certificates (and
+router static routes if you opt out of masquerade). The package does two of
+setup.md's steps for you, the `wireguard` module and `ip_forward`. This page
+covers what differs from Docker.
 
 ## Install
 

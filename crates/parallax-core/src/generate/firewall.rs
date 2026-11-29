@@ -862,10 +862,7 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
                 Rule::new(
                     Chain::Postrouting,
                     Action::Masquerade,
-                    format!(
-                        "network {}: masquerade (opt-in, hides peer identity)",
-                        n.name
-                    ),
+                    format!("network {}: masquerade", n.name),
                 )
                 .oif(&n.interface)
                 .src(Match::Cidrs(source_ranges.clone()))

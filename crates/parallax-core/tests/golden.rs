@@ -234,6 +234,24 @@ fn logging_rules_match_golden() {
 }
 
 #[test]
+fn routed_mode_and_nginx_vhost_match_golden() {
+    let mut cfg = canonical_config();
+    cfg.networks[0].masquerade = false;
+    cfg.services[0].nginx_vhost = true;
+    let bundle = bundle_for(&cfg);
+    let fw = bundle.of_kind(ArtifactKind::Firewall).next().unwrap();
+    assert!(!fw.contents.contains("masquerade"), "{}", fw.contents);
+    let svc_snippet = bundle
+        .of_kind(ArtifactKind::NginxSnippet)
+        .find(|a| a.path.ends_with("parallax-service-immich.conf"))
+        .expect("nginx_vhost service snippet");
+    check_golden(
+        "variants/routed-nginx-service-immich.conf",
+        &svc_snippet.contents,
+    );
+}
+
+#[test]
 fn internet_grant_and_masquerade_match_golden() {
     let mut cfg = canonical_config();
     cfg.grants[0].rules.push(Rule::Internet);
@@ -1102,7 +1120,11 @@ fn config_export_layout_matches_golden() {
 #[test]
 fn template_configs_import_as_grants() {
     let old = std::fs::read_to_string(golden_dir().join("config/legacy-templates.toml")).unwrap();
-    assert_eq!(Config::from_toml(&old).unwrap(), canonical_config());
+    let mut expected = canonical_config();
+    // Frozen pre-grants fixture explicitly sets the older routed + nginx_vhost values.
+    expected.networks[0].masquerade = false;
+    expected.services[0].nginx_vhost = true;
+    assert_eq!(Config::from_toml(&old).unwrap(), expected);
     let both = old.replacen(
         "template = \"personal\"",
         "template = \"personal\"\ngrants = [\"family\"]",

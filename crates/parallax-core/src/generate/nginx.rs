@@ -1,7 +1,7 @@
 //! nginx `allow`/`deny` snippets. L3 rules gate `host:port`, not virtual
 //! hosts, so services multiplexed behind one nginx need this L7 help. Works
-//! only because VPN→LAN traffic is routed, not masqueraded: nginx sees the
-//! real tunnel address.
+//! only when nginx sees the real tunnel address (routed mode,
+//! `masquerade = false`, or nginx on the gateway host itself).
 //!
 //! - `snippets/parallax-<grant>.conf`: `allow` lines for every peer that
 //!   has the grant (one line per address). No `deny`, so the operator

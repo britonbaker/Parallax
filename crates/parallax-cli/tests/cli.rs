@@ -264,8 +264,8 @@ fn validation_errors_are_specific() {
 fn peer_show_marks_proxied_services() {
     let s = Scratch::new("proxied");
     let text = std::fs::read_to_string(s.config()).unwrap().replace(
-        "nginx_vhost = true\n",
-        "nginx_vhost = true\nhostnames = [\"immich.mydomain.com\"]\n",
+        "ports = [\"443/tcp\"]\n",
+        "ports = [\"443/tcp\"]\nhostnames = [\"immich.mydomain.com\"]\n",
     );
     std::fs::write(s.config(), text).unwrap();
     s.import();
@@ -463,8 +463,8 @@ fn plan_needs_a_certificate_for_every_proxied_hostname() {
     let text = std::fs::read_to_string(s.config())
         .unwrap()
         .replace(
-            "nginx_vhost = true\n",
-            "nginx_vhost = true\nhostnames = [\"immich.mydomain.com\"]\n",
+            "ports = [\"443/tcp\"]\n",
+            "ports = [\"443/tcp\"]\nhostnames = [\"immich.mydomain.com\"]\n",
         )
         .replace(
             "certificates = \"/etc/parallax/certs\"",
