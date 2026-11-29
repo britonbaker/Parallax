@@ -503,7 +503,9 @@ fn gui_command(ctx: &Ctx, command: GuiCommand) -> anyhow::Result<()> {
                 }
                 parallax_core::secret::Secret::new(first)
             };
-            let password_hash = parallax_store::gui_auth::hash_password(&password)?;
+            let password_hash = parallax_core::secret::Secret::new(
+                parallax_store::gui_auth::hash_password(&password)?,
+            );
             let req = Request::GuiSetPassword {
                 password_hash: password_hash.clone(),
             };
@@ -524,10 +526,13 @@ fn gui_command(ctx: &Ctx, command: GuiCommand) -> anyhow::Result<()> {
                         let store = ctx.open_store().await?;
                         store
                             .gui_auth()
-                            .set_admin_password(&password_hash, now)
+                            .set_admin_password(password_hash.expose(), now)
                             .await?;
                         anyhow::Ok(())
                     })?;
+                    if let Some(dir) = ctx.db.parent() {
+                        let _ = std::fs::remove_file(dir.join("gui-setup.token"));
+                    }
                     outln!("GUI admin password updated; active sessions cleared.")?;
                     Ok(())
                 }

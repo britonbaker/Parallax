@@ -1475,9 +1475,10 @@ rules = [{ kind = "host", host = "192.168.1.5", ports = ["8080/tcp"] }]\
         pass "(v) root writes the files the service's configuration names as the service, and nowhere else"
     fi
 
-    # (af) Web GUI: embedded SSR + WASM bundle on localhost by default, session
-    # auth + CLI password reset, and explicit `gui` firewall gating when bound
-    # to a non-loopback address (even ahead of `all_networks` on gateway_address).
+    # (af) Web GUI: embedded SSR + WASM bundle (including JS snippets) on
+    # localhost by default, 0600 one-time setup token, session auth + CLI
+    # password reset, and explicit `gui` firewall gating when bound to a
+    # specific LAN IP or 0.0.0.0 (even ahead of `all_networks` on gateway_address).
     for _ in $(seq 30); do
         [ "$(inns gw curl -sf http://127.0.0.1:20568/healthz || true)" = ok ] && break
         sleep 0.1
@@ -1491,11 +1492,36 @@ rules = [{ kind = "host", host = "192.168.1.5", ports = ["8080/tcp"] }]\
         || fail "(af) bundled app.css missing or empty"
     [ "$(inns gw curl -sf http://127.0.0.1:20568/assets/parallax_gui_web_bg.wasm | wc -c)" -gt 10000 ] \
         || fail "(af) bundled WASM missing or empty"
+    # Every relative ES module imported by parallax_gui_web.js must resolve 200.
+    inns gw curl -sf http://127.0.0.1:20568/assets/parallax_gui_web.js > "$WORK/gui-glue.js" \
+        || fail "(af) fetching parallax_gui_web.js failed"
+    SNIPPETS=$(python3 - "$WORK/gui-glue.js" <<'PY'
+import re, sys
+js = open(sys.argv[1]).read()
+for m in re.finditer(r"from ['\"]\./([^'\"]+)['\"]", js):
+    print(m.group(1))
+PY
+)
+    [ -n "$SNIPPETS" ] || fail "(af) no wasm-bindgen snippet imports found in parallax_gui_web.js"
+    for snip in $SNIPPETS; do
+        [ "$(inns gw curl -sf "http://127.0.0.1:20568/assets/$snip" | wc -c)" -gt 0 ] \
+            || fail "(af) bundled snippet /assets/$snip missing or empty"
+    done
     [ "$(inns gw curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:20568/api/snapshot)" = 401 ] \
         || fail "(af) /api/snapshot was not locked before setup"
+    # Setup without the 0600 one-time token must be refused.
+    [ "$(inns gw curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' \
+        -d '{"password":"initial-gui-password"}' http://127.0.0.1:20568/api/auth/setup)" = 403 ] \
+        || fail "(af) /api/auth/setup succeeded without setup token"
+    [ -f "$WORK/out/gui-setup.token" ] || fail "(af) gui-setup.token was not written"
+    [ "$(stat -c %a "$WORK/out/gui-setup.token")" = 600 ] \
+        || fail "(af) gui-setup.token permissions are not 600"
+    SETUP_TOK=$(tr -d '\r\n' < "$WORK/out/gui-setup.token")
     inns gw curl -sf -c "$WORK/gui.cookies" -H 'content-type: application/json' \
-        -d '{"password":"initial-gui-password"}' http://127.0.0.1:20568/api/auth/setup >/dev/null \
-        || fail "(af) first-run /api/auth/setup failed"
+        -d "{\"password\":\"initial-gui-password\",\"setup_token\":\"$SETUP_TOK\"}" \
+        http://127.0.0.1:20568/api/auth/setup >/dev/null \
+        || fail "(af) first-run /api/auth/setup with valid token failed"
+    [ ! -e "$WORK/out/gui-setup.token" ] || fail "(af) gui-setup.token was not deleted after setup"
     SNAP=$(inns gw curl -sf -b "$WORK/gui.cookies" http://127.0.0.1:20568/api/snapshot)
     echo "$SNAP" | grep >/dev/null '"peer_count"' || fail "(af) authenticated /api/snapshot missing peer_count"
     echo "$SNAP" | grep >/dev/null '"topology"' || fail "(af) authenticated /api/snapshot missing topology"
@@ -1509,22 +1535,45 @@ rules = [{ kind = "host", host = "192.168.1.5", ports = ["8080/tcp"] }]\
     [ "$(inns gw curl -s -b "$WORK/gui2.cookies" -o /dev/null -w '%{http_code}' http://127.0.0.1:20568/api/snapshot)" = 200 ] \
         || fail "(af) /api/snapshot failed after login with rotated password"
 
-    # Bind GUI on 0.0.0.0 to verify tunnel firewall gating.
+    # Bind GUI on a specific LAN IP (192.168.1.1 -> virtual 198.18.1.1) and
+    # then 0.0.0.0 to verify tunnel firewall gating in both modes.
     $P config export > "$WORK/before-gui.toml" || fail "(af) config export"
-    python3 - "$WORK/before-gui.toml" "$WORK/gui-open.toml" <<'PY'
+    set_gui_listen() { # addr, dst
+        python3 - "$WORK/before-gui.toml" "$2" "$1" <<'PY'
 import sys
-src, dst = sys.argv[1], sys.argv[2]
+src, dst, addr = sys.argv[1], sys.argv[2], sys.argv[3]
 lines = open(src).read().splitlines()
 out, in_gui = [], False
 for line in lines:
     if line.startswith("["):
         in_gui = (line.strip() == "[server.gui]")
     if in_gui and line.startswith("listen ="):
-        out.append('listen = "0.0.0.0"')
+        out.append(f'listen = "{addr}"')
     else:
         out.append(line)
 open(dst, "w").write("\n".join(out) + "\n")
 PY
+    }
+    set_gui_listen 192.168.1.1 "$WORK/gui-lan.toml"
+    $P config import "$WORK/gui-lan.toml" >/dev/null || fail "(af) importing gui listen=192.168.1.1"
+    for _ in $(seq 30); do
+        [ "$(inns gw curl -sf http://192.168.1.1:20568/healthz || true)" = ok ] && break
+        sleep 0.1
+    done
+    [ "$(inns gw curl -sf http://192.168.1.1:20568/healthz || true)" = ok ] \
+        || fail "(af) GUI did not rebind onto 192.168.1.1:20568"
+    [ "$(curl_as $LAPTOP http://198.18.1.1:20568/healthz)" = BLOCKED ] \
+        || fail "(af) laptop reached LAN-bound GUI without gui rule"
+    [ "$(curl_as $GUEST http://198.18.1.1:20568/healthz)" = BLOCKED ] \
+        || fail "(af) guest reached LAN-bound GUI without gui rule"
+    g grant rule add personal gui
+    [ "$(curl_as $LAPTOP http://198.18.1.1:20568/healthz)" = ok ] \
+        || fail "(af) laptop with gui rule could not reach LAN-bound GUI"
+    [ "$(curl_as $GUEST http://198.18.1.1:20568/healthz)" = BLOCKED ] \
+        || fail "(af) guest reached LAN-bound GUI after personal got gui rule"
+    g grant rule remove personal gui
+
+    set_gui_listen 0.0.0.0 "$WORK/gui-open.toml"
     $P config import "$WORK/gui-open.toml" >/dev/null || fail "(af) importing gui listen=0.0.0.0"
     for _ in $(seq 30); do
         [ "$(inns gw curl -sf http://10.8.0.1:20568/healthz || true)" = ok ] && break
@@ -1556,7 +1605,7 @@ PY
     [ "$(curl_as $LAPTOP http://10.8.0.1:20568/healthz)" = BLOCKED ] \
         || fail "(af) laptop kept GUI access after gui rule was removed"
     $P config import "$WORK/before-gui.toml" >/dev/null || fail "(af) restoring gui listen=127.0.0.1"
-    pass "(af) web GUI serves embedded SSR+WASM, enforces session auth and CLI password reset, and gates tunnel reachability on an explicit gui rule"
+    pass "(af) web GUI serves embedded SSR+WASM+snippets, requires 0600 setup token, enforces session auth and CLI password reset, and gates tunnel reachability on an explicit gui rule"
 fi
 
 # (u) Tailscale peers are Headscale users: a real Headscale and nodes logged in to

@@ -149,7 +149,7 @@ impl Store {
         let mut rebuilt = Store::create_plain(&rebuilt_path).await?;
         let reader = self.reader().await?;
         rebuilt
-            .replace_with(&reader, None)
+            .replace_with_inner(&reader, None, false)
             .await
             .map_err(|e| self.busy(e))?;
         drop(reader);
@@ -210,6 +210,15 @@ impl Store {
         &mut self,
         source: &Store,
         expected: Option<&parallax_core::Config>,
+    ) -> Result<()> {
+        self.replace_with_inner(source, expected, true).await
+    }
+
+    async fn replace_with_inner(
+        &mut self,
+        source: &Store,
+        expected: Option<&parallax_core::Config>,
+        bump_auth_gen: bool,
     ) -> Result<()> {
         let (ours, theirs) = (self.schema_version().await?, source.schema_version().await?);
         let tables = source.tables().await?;
@@ -272,6 +281,14 @@ impl Store {
                         .collect::<std::result::Result<Vec<_>, _>>()?;
                     self.exec(&insert, values).await?;
                 }
+            }
+            if bump_auth_gen {
+                // Invalidate any in-flight GUI login started before this restore.
+                self.exec(
+                    "UPDATE gui_users SET password_gen = password_gen + 1",
+                    Vec::new(),
+                )
+                .await?;
             }
             Ok(())
         }

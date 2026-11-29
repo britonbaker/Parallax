@@ -64,7 +64,7 @@ pub enum Request {
     Logs { query: Query },
     /// Set or replace the local web GUI admin password (Argon2id PHC hash) and
     /// clear all active GUI sessions (`parallax gui password`).
-    GuiSetPassword { password_hash: String },
+    GuiSetPassword { password_hash: Secret },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -76,6 +76,8 @@ fn AppShell(
     let mut selected_peer = use_signal(|| Option::<String>::None);
     let mut peer_filter = use_signal(|| PeerFilter::All);
     let log_peer_filter = use_signal(String::new);
+    #[allow(unused_mut)]
+    let log_req_seq = use_signal(|| 0u64);
     let mut light_mode = use_signal(|| false);
     let mut error_banner = use_signal(|| Option::<String>::None);
     #[allow(unused_mut)]
@@ -163,12 +165,16 @@ fn AppShell(
             let load_logs = move |peer_name: Option<String>| {
                 let mut log_peer_filter = log_peer_filter;
                 let mut active_view = active_view;
+                let mut logs = logs;
+                let mut log_req_seq = log_req_seq;
                 let target = peer_name.unwrap_or_default();
+                let next_seq = (*log_req_seq.read()).wrapping_add(1);
+                log_req_seq.set(next_seq);
                 log_peer_filter.set(target.clone());
+                logs.set(None);
                 active_view.set(NavView::Logs);
                 #[cfg(feature = "web")]
                 {
-                    let mut logs = logs;
                     let mut error_banner = error_banner;
                     spawn(async move {
                         let url = if target.is_empty() {
@@ -177,8 +183,16 @@ fn AppShell(
                             format!("/api/logs?limit=100&peer={}", url_encode(&target))
                         };
                         match crate::client::get_json::<LogsResponse>(&url).await {
-                            Ok(res) => logs.set(Some(res)),
-                            Err(e) => error_banner.set(Some(e)),
+                            Ok(res) => {
+                                if *log_req_seq.read() == next_seq {
+                                    logs.set(Some(res));
+                                }
+                            }
+                            Err(e) => {
+                                if *log_req_seq.read() == next_seq {
+                                    error_banner.set(Some(e));
+                                }
+                            }
                         }
                     });
                 }
@@ -194,6 +208,9 @@ fn AppShell(
                         Err(e) => error_banner.set(Some(e)),
                     }
                     if *active_view.read() == NavView::Logs {
+                        let mut log_req_seq = log_req_seq;
+                        let next_seq = (*log_req_seq.read()).wrapping_add(1);
+                        log_req_seq.set(next_seq);
                         let peer = log_peer_filter.read().clone();
                         let url = if peer.is_empty() {
                             "/api/logs?limit=100".to_string()
@@ -201,7 +218,9 @@ fn AppShell(
                             format!("/api/logs?limit=100&peer={}", url_encode(&peer))
                         };
                         if let Ok(res) = crate::client::get_json::<LogsResponse>(&url).await {
-                            logs.set(Some(res));
+                            if *log_req_seq.read() == next_seq {
+                                logs.set(Some(res));
+                            }
                         }
                     }
                     loading.set(false);
@@ -317,7 +336,7 @@ fn AppShell(
                                 span { class: "text-px-muted", "/" }
                                 span { class: "text-sm font-medium text-px-ink-2 truncate", "{page_title}" }
                                 span { class: "hidden sm:inline-flex text-[10px] font-medium uppercase tracking-wider px-2 py-0.5 rounded-full bg-px-elevated border border-px-border text-px-muted",
-                                    "read-only · M3"
+                                    "read-only"
                                 }
                             }
                             div { class: "flex items-center gap-2",
@@ -428,6 +447,7 @@ fn AppShell(
 
 #[component]
 fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>) -> Element {
+    let mut setup_token = use_signal(String::new);
     let mut password = use_signal(String::new);
     let mut confirm = use_signal(String::new);
     let mut err_msg = use_signal(|| Option::<String>::None);
@@ -438,12 +458,20 @@ fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>) ->
 
     let needs_setup = status.needs_setup;
     let listen_label = status.listen_label.clone();
+    let token_hint = status.setup_token_hint.clone();
 
     let submit = move |ev: FormEvent| {
         ev.prevent_default();
+        let tok = setup_token.read().trim().to_string();
         let pw = password.read().clone();
         let cf = confirm.read().clone();
         if needs_setup {
+            if tok.is_empty() {
+                err_msg.set(Some(
+                    "Enter the one-time setup token from the gateway host.".into(),
+                ));
+                return;
+            }
             if pw.chars().count() < 8 {
                 err_msg.set(Some("Password must be at least 8 characters.".into()));
                 return;
@@ -463,10 +491,14 @@ fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>) ->
             } else {
                 "/api/auth/login"
             };
+            let setup_token_val = needs_setup.then_some(tok);
             spawn(async move {
                 busy.set(true);
                 err_msg.set(None);
-                let body = crate::types::PasswordRequest { password: pw };
+                let body = crate::types::PasswordRequest {
+                    password: pw,
+                    setup_token: setup_token_val,
+                };
                 match crate::client::post_json::<_, AuthStatus>(endpoint, &body).await {
                     Ok(st) => on_authenticated.call(st),
                     Err(e) => err_msg.set(Some(e)),
@@ -476,7 +508,7 @@ fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>) ->
         }
         #[cfg(not(feature = "web"))]
         {
-            let _ = (&on_authenticated, &busy);
+            let _ = (&on_authenticated, &busy, &tok);
         }
     };
 
@@ -502,6 +534,25 @@ fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>) ->
                 }
 
                 form { class: "space-y-3.5", onsubmit: submit,
+                    if needs_setup {
+                        div { class: "space-y-1",
+                            label { class: "block text-xs text-px-ink-2", r#for: "px-tok", "One-time setup token" }
+                            input {
+                                id: "px-tok",
+                                r#type: "password",
+                                autocomplete: "off",
+                                placeholder: "32-char hex token from gateway host",
+                                class: "w-full px-3 py-2 rounded-lg bg-px-canvas border border-px-border text-sm tabular-mono text-px-ink focus:outline-none focus:border-px-crimson",
+                                value: "{setup_token}",
+                                oninput: move |e| setup_token.set(e.value()),
+                            }
+                            if let Some(path) = &token_hint {
+                                p { class: "text-[11px] text-px-muted tabular-mono break-all",
+                                    "Read from {path}"
+                                }
+                            }
+                        }
+                    }
                     div { class: "space-y-1",
                         label { class: "block text-xs text-px-ink-2", r#for: "px-pw",
                             if needs_setup { "New admin password (min 8 chars)" } else { "Admin password" }
@@ -544,9 +595,11 @@ fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>) ->
 
                 if needs_setup {
                     div { class: "pt-3 border-t border-px-border text-xs text-px-muted",
-                        "Restoring an existing gateway? Run "
+                        "You can also initialize or reset the password from the host with "
+                        code { class: "tabular-mono text-px-ink-2", "parallax gui password" }
+                        " or restore a backup with "
                         code { class: "tabular-mono text-px-ink-2", "parallax backup restore <file>" }
-                        " (in-browser restore arrives in step 17)."
+                        "."
                     }
                 }
             }
@@ -729,7 +782,7 @@ fn TopologyPanel(
         div { class: "space-y-3",
             div { class: "flex items-center justify-between gap-2 flex-wrap",
                 p { class: "text-xs text-px-ink-2",
-                    "Click any peer, grant, or target to trace effective access in the slide-over inspector. Drag-to-wire editing lands in step 17."
+                    "Click any peer, grant, or target to trace effective access in the slide-over inspector."
                 }
                 if selected_node.is_some() {
                     button {
@@ -1343,9 +1396,9 @@ fn InspectorDrawer(
                     "Tunnel peers on wg0 and tailscale0 are dropped on the GUI port unless one of their grants carries an explicit gui rule."
                 }
                 div { class: "space-y-1.5",
-                    div { class: "text-[10px] font-semibold uppercase tracking-wider text-px-muted", "Peers with GUI rule ({allowed.len()})" }
+                    div { class: "text-[10px] font-semibold uppercase tracking-wider text-px-muted", "Peers with tunnel GUI access ({allowed.len()})" }
                     if allowed.is_empty() {
-                        div { class: "text-xs text-px-muted", "None (LAN / reverse proxy only)" }
+                        div { class: "text-xs text-px-muted", "None (loopback / reverse proxy only, or no peer holds a gui rule)" }
                     } else {
                         for name in allowed {
                             div { class: "text-xs tabular-mono px-2.5 py-1 rounded-md bg-px-canvas border border-px-border text-px-ink", "{name}" }
@@ -1354,6 +1407,71 @@ fn InspectorDrawer(
                 }
             }
         };
+    }
+
+    if let Some(tid) = selected_node
+        .as_deref()
+        .filter(|id| id.starts_with("target:"))
+    {
+        if let Some(target) = snap.topology.targets.iter().find(|t| t.id == tid) {
+            let grant_ids: Vec<&str> = snap
+                .topology
+                .edges
+                .iter()
+                .filter(|e| e.to == tid)
+                .map(|e| e.from.as_str())
+                .collect();
+            let reaching_grants: Vec<&str> = snap
+                .topology
+                .grants
+                .iter()
+                .filter(|g| grant_ids.contains(&g.id.as_str()))
+                .map(|g| g.name.as_str())
+                .collect();
+            let reaching_peers: Vec<&str> = snap
+                .topology
+                .peers
+                .iter()
+                .filter(|p| {
+                    snap.topology
+                        .edges
+                        .iter()
+                        .any(|e| e.from == p.id && grant_ids.contains(&e.to.as_str()))
+                })
+                .map(|p| p.name.as_str())
+                .collect();
+            return rsx! {
+                aside { class: "w-72 shrink-0 bg-px-surface border-l border-px-border p-4 flex flex-col gap-4 overflow-y-auto",
+                    div { class: "pb-3 border-b border-px-border flex items-start justify-between gap-2",
+                        div { class: "min-w-0",
+                            div { class: "text-sm font-semibold text-px-ink truncate", "{target.name}" }
+                            div { class: "text-[11px] text-px-muted tabular-mono truncate", "{target.subtitle}" }
+                        }
+                        span { class: "text-[10px] uppercase px-2 py-0.5 rounded-full bg-px-elevated border border-px-border text-px-ink-2", "{target.kind}" }
+                    }
+                    div { class: "space-y-1.5",
+                        div { class: "text-[10px] font-semibold uppercase tracking-wider text-px-muted", "Grants reaching target ({reaching_grants.len()})" }
+                        if reaching_grants.is_empty() {
+                            div { class: "text-xs text-px-muted", "No grant currently points here." }
+                        } else {
+                            for gname in reaching_grants {
+                                div { class: "text-xs tabular-mono px-2.5 py-1 rounded-md bg-px-canvas border border-px-border text-px-ink", "{gname}" }
+                            }
+                        }
+                    }
+                    div { class: "space-y-1.5",
+                        div { class: "text-[10px] font-semibold uppercase tracking-wider text-px-muted", "Peers reaching target ({reaching_peers.len()})" }
+                        if reaching_peers.is_empty() {
+                            div { class: "text-xs text-px-muted", "No active peer currently reaches this target." }
+                        } else {
+                            for pname in reaching_peers {
+                                div { class: "text-xs tabular-mono px-2.5 py-1 rounded-md bg-px-canvas border border-px-border text-px-ink", "{pname}" }
+                            }
+                        }
+                    }
+                }
+            };
+        }
     }
 
     let peer = target_peer_name

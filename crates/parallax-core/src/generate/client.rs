@@ -71,6 +71,11 @@ pub fn allowed_ips(model: &Model<'_>, peer: &Peer, platform: Platform) -> Vec<Ip
     if effective_dns_mode(client, platform) != DnsMode::None {
         push(Ipv4Net::from(model.shim_address()));
     }
+    if model.tier_of(peer).is_some_and(|t| t.has(&Rule::Gui)) {
+        if let Some(gui_ip) = model.gui_client_address() {
+            push(Ipv4Net::from(gui_ip));
+        }
+    }
     out
 }
 
@@ -262,4 +267,43 @@ pub fn render(model: &Model<'_>, peer: &Peer, platform: Platform) -> Result<Expo
         contains_secret: wg.private_key.is_some(),
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Grant, Rule};
+    use crate::testing::{canonical_config, today};
+
+    #[test]
+    fn grants_only_wireguard_includes_gui_client_route() {
+        let mut cfg = canonical_config();
+        cfg.grants.push(Grant {
+            name: "gui-only".into(),
+            everyone: false,
+            log: None,
+            log_dns: None,
+            rules: vec![Rule::Gui],
+        });
+        cfg.peers[1].grants = vec!["gui-only".into()];
+        let wg = cfg.peers[1].wireguard.as_mut().unwrap();
+        wg.allowed_ips = AllowedIpsStrategy::GrantsOnly;
+        wg.dns = DnsMode::None;
+
+        // Mapped LAN listener -> mapped virtual /32 in AllowedIPs.
+        cfg.server.gui.listen = "192.168.1.5".parse().unwrap();
+        let model = Model::resolve(&cfg, today()).unwrap();
+        assert_eq!(
+            allowed_ips(&model, &cfg.peers[1], Platform::Linux),
+            vec!["198.18.1.5/32".parse::<Ipv4Net>().unwrap()]
+        );
+
+        // 0.0.0.0 listener -> canonical WireGuard gateway /32 in AllowedIPs.
+        cfg.server.gui.listen = "0.0.0.0".parse().unwrap();
+        let model = Model::resolve(&cfg, today()).unwrap();
+        assert_eq!(
+            allowed_ips(&model, &cfg.peers[1], Platform::Linux),
+            vec!["10.8.0.1/32".parse::<Ipv4Net>().unwrap()]
+        );
+    }
 }

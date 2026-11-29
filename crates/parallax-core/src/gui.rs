@@ -277,7 +277,8 @@ pub fn peer_access(model: &Model<'_>, peer: &Peer) -> PeerAccess {
         everyone_grants,
         log_level: logging::level(cfg, peer),
         log_dns: logging::dns(cfg, peer),
-        can_reach_gui: tier.is_some_and(|t| t.has(&Rule::Gui)),
+        can_reach_gui: tier.is_some_and(|t| t.has(&Rule::Gui))
+            && model.gui_client_address().is_some(),
         public_dns: tier.is_some_and(|t| t.has(&Rule::PublicDns)),
         internet: tier.is_some_and(|t| t.has(&Rule::Internet)),
         dns_zones,
@@ -363,7 +364,7 @@ pub fn topology(model: &Model<'_>) -> TopologyGraph {
                 id: "target:gui".into(),
                 name: "Parallax GUI".into(),
                 kind: TargetKind::Gui,
-                subtitle: format!("{}:{}", cfg.server.gui.listen, cfg.server.gui.port),
+                subtitle: gui_target_subtitle(model),
             },
         );
     }
@@ -540,7 +541,7 @@ pub fn topology(model: &Model<'_>) -> TopologyGraph {
                             id: tid.clone(),
                             name: "Parallax GUI".into(),
                             kind: TargetKind::Gui,
-                            subtitle: format!("{}:{}", cfg.server.gui.listen, cfg.server.gui.port),
+                            subtitle: gui_target_subtitle(model),
                         });
                     if grant_targets.insert(tid.clone()) {
                         edges.push(TopologyEdge {
@@ -559,6 +560,19 @@ pub fn topology(model: &Model<'_>) -> TopologyGraph {
         grants,
         targets: targets_map.into_values().collect(),
         edges,
+    }
+}
+
+fn gui_target_subtitle(model: &Model<'_>) -> String {
+    let gui = &model.config().server.gui;
+    if !gui.enabled {
+        "disabled".to_string()
+    } else if gui.listen.is_loopback() {
+        format!("{}:{} (loopback only)", gui.listen, gui.port)
+    } else if let Some(ip) = model.gui_client_address() {
+        format!("{ip}:{}", gui.port)
+    } else {
+        format!("{}:{}", gui.listen, gui.port)
     }
 }
 
@@ -598,6 +612,16 @@ mod tests {
     fn peer_access_and_topology_reflect_grants() {
         let mut cfg = canonical_config();
         cfg.grants[0].rules.push(Rule::Gui);
+        // Loopback-only default: grant exists, but tunnel peers cannot reach the GUI.
+        let loopback_model = Model::resolve(&cfg, today()).unwrap();
+        let laptop_loopback = peer_access_list(&loopback_model)
+            .into_iter()
+            .find(|p| p.peer == "laptop")
+            .unwrap();
+        assert!(!laptop_loopback.can_reach_gui);
+
+        // Non-loopback listener: peer with `gui` rule can reach it; others cannot.
+        cfg.server.gui.listen = std::net::Ipv4Addr::new(192, 168, 1, 5);
         let model = Model::resolve(&cfg, today()).unwrap();
 
         let access = peer_access_list(&model);

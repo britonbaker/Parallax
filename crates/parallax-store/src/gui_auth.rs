@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::Argon2;
+use argon2::{Algorithm, Argon2};
 use parallax_core::secret::Secret;
 use rand::Rng;
 use sha2::{Digest, Sha256};
@@ -71,11 +71,27 @@ pub fn hash_password(password: &Secret) -> Result<String> {
         .map_err(|e| Error::Invalid(format!("hashing GUI password: {e}")))
 }
 
+/// Validate that `phc` is a well-formed Argon2id PHC string.
+pub fn validate_password_hash(phc: &str) -> Result<()> {
+    let parsed = PasswordHash::new(phc)
+        .map_err(|e| Error::Invalid(format!("malformed GUI password hash: {e}")))?;
+    if parsed.algorithm != Algorithm::Argon2id.ident() {
+        return Err(Error::Invalid(format!(
+            "GUI password hash must use argon2id, got '{}'",
+            parsed.algorithm
+        )));
+    }
+    Ok(())
+}
+
 /// Verify `password` against an Argon2id PHC string in constant time.
 pub fn verify_password(password: &Secret, phc: &str) -> bool {
     let Ok(parsed) = PasswordHash::new(phc) else {
         return false;
     };
+    if parsed.algorithm != Algorithm::Argon2id.ident() {
+        return false;
+    }
     Argon2::default()
         .verify_password(password.expose().as_bytes(), &parsed)
         .is_ok()
@@ -121,9 +137,15 @@ impl GuiAuthStore {
         Ok(count > 0)
     }
 
-    /// Create the initial admin account if none exists yet. Returns `true` if
-    /// created, `false` if an admin already existed (nothing changed).
-    pub async fn setup_admin_if_empty(&self, password_hash: &str, now_secs: i64) -> Result<bool> {
+    /// Create the initial admin account if none exists yet. Returns
+    /// `Some((user_id, password_gen))` if created, or `None` if an admin
+    /// already existed (nothing changed).
+    pub async fn setup_admin_if_empty(
+        &self,
+        password_hash: &str,
+        now_secs: i64,
+    ) -> Result<Option<(i64, i64)>> {
+        validate_password_hash(password_hash)?;
         let conn = self.connect().await?;
         conn.execute("BEGIN IMMEDIATE", ()).await?;
         let res = async {
@@ -134,15 +156,26 @@ impl GuiAuthStore {
             };
             drop(rows);
             if count > 0 {
-                return Ok(false);
+                return Ok(None);
             }
             conn.execute(
-                "INSERT INTO gui_users (username, password_hash, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?3)",
+                "INSERT INTO gui_users (username, password_hash, password_gen, created_at, updated_at)
+                 VALUES (?1, ?2, 1, ?3, ?3)",
                 (ADMIN_USER, password_hash, now_secs),
             )
             .await?;
-            Ok(true)
+            let mut rows = conn
+                .query(
+                    "SELECT id, password_gen FROM gui_users WHERE username = ?1",
+                    (ADMIN_USER,),
+                )
+                .await?;
+            let created = rows
+                .next()
+                .await?
+                .map(|r| Ok::<_, Error>((r.get::<i64>(0)?, r.get::<i64>(1)?)))
+                .transpose()?;
+            Ok(created)
         }
         .await;
         finish_tx(&conn, res).await
@@ -150,6 +183,7 @@ impl GuiAuthStore {
 
     /// Set or replace the local admin password and revoke every active session.
     pub async fn set_admin_password(&self, password_hash: &str, now_secs: i64) -> Result<()> {
+        validate_password_hash(password_hash)?;
         let conn = self.connect().await?;
         conn.execute("BEGIN IMMEDIATE", ()).await?;
         let res = async {
@@ -164,15 +198,17 @@ impl GuiAuthStore {
             match existing {
                 Some(id) => {
                     conn.execute(
-                        "UPDATE gui_users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3",
+                        "UPDATE gui_users
+                         SET password_hash = ?1, password_gen = password_gen + 1, updated_at = ?2
+                         WHERE id = ?3",
                         (password_hash, now_secs, id),
                     )
                     .await?;
                 }
                 None => {
                     conn.execute(
-                        "INSERT INTO gui_users (username, password_hash, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?3)",
+                        "INSERT INTO gui_users (username, password_hash, password_gen, created_at, updated_at)
+                         VALUES (?1, ?2, 1, ?3, ?3)",
                         (ADMIN_USER, password_hash, now_secs),
                     )
                     .await?;
@@ -185,34 +221,53 @@ impl GuiAuthStore {
         finish_tx(&conn, res).await
     }
 
-    /// Look up `(user_id, password_hash)` for `username`.
-    pub async fn user_credentials(&self, username: &str) -> Result<Option<(i64, String)>> {
+    /// Look up `(user_id, password_hash, password_gen)` for `username`.
+    pub async fn user_credentials(&self, username: &str) -> Result<Option<(i64, String, i64)>> {
         let conn = self.connect().await?;
         let mut rows = conn
             .query(
-                "SELECT id, password_hash FROM gui_users WHERE username = ?1",
+                "SELECT id, password_hash, password_gen FROM gui_users WHERE username = ?1",
                 (username,),
             )
             .await?;
         match rows.next().await? {
-            Some(row) => Ok(Some((row.get::<i64>(0)?, row.get::<String>(1)?))),
+            Some(row) => Ok(Some((
+                row.get::<i64>(0)?,
+                row.get::<String>(1)?,
+                row.get::<i64>(2)?,
+            ))),
             None => Ok(None),
         }
     }
 
-    /// Mint a new session token for `user_id`, pruning expired sessions.
-    pub async fn create_session(
+    /// Mint a new session token for `user_id` only if its credential generation
+    /// still matches `expected_gen`, pruning expired sessions in the same
+    /// transaction. Returns `Ok(None)` if a password change or restore happened
+    /// while verification was in flight.
+    pub async fn create_session_for_gen(
         &self,
         user_id: i64,
+        expected_gen: i64,
         now_secs: i64,
         ttl_secs: i64,
-    ) -> Result<Secret> {
+    ) -> Result<Option<Secret>> {
         let token = new_session_token();
         let digest = sha256_hex(token.expose());
         let expires = now_secs.saturating_add(ttl_secs);
         let conn = self.connect().await?;
         conn.execute("BEGIN IMMEDIATE", ()).await?;
         let res = async {
+            let mut rows = conn
+                .query(
+                    "SELECT password_gen FROM gui_users WHERE id = ?1",
+                    (user_id,),
+                )
+                .await?;
+            let current_gen = rows.next().await?.map(|r| r.get::<i64>(0)).transpose()?;
+            drop(rows);
+            if current_gen != Some(expected_gen) {
+                return Ok(false);
+            }
             conn.execute(
                 "DELETE FROM gui_sessions WHERE expires_at <= ?1",
                 (now_secs,),
@@ -224,11 +279,11 @@ impl GuiAuthStore {
                 (digest.as_str(), user_id, now_secs, expires),
             )
             .await?;
-            Ok(())
+            Ok(true)
         }
         .await;
-        finish_tx(&conn, res).await?;
-        Ok(token)
+        let minted = finish_tx(&conn, res).await?;
+        Ok(minted.then_some(token))
     }
 
     /// Return the username if `token` matches an unexpired session.
@@ -309,8 +364,10 @@ mod tests {
         let auth = store.gui_auth();
         assert!(!auth.has_admin().await.unwrap());
 
-        // Short password refused.
+        // Short password and non-Argon2id hashes refused.
         assert!(hash_password(&Secret::new("short")).is_err());
+        assert!(validate_password_hash("not-a-hash").is_err());
+        assert!(validate_password_hash("$argon2i$v=19$m=4096,t=3,p=1$c2FsdHNhbHQ$abcd").is_err());
 
         let pw = Secret::new("correct-horse-battery");
         let hash = hash_password(&pw).unwrap();
@@ -318,15 +375,30 @@ mod tests {
         assert!(!verify_password(&Secret::new("wrong-password"), &hash));
 
         // First-run setup succeeds once, second is a no-op.
-        assert!(auth.setup_admin_if_empty(&hash, 1_000).await.unwrap());
-        assert!(!auth.setup_admin_if_empty(&hash, 1_001).await.unwrap());
+        let (uid, gen1) = auth
+            .setup_admin_if_empty(&hash, 1_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(gen1, 1);
+        assert!(auth
+            .setup_admin_if_empty(&hash, 1_001)
+            .await
+            .unwrap()
+            .is_none());
         assert!(auth.has_admin().await.unwrap());
 
-        let (uid, stored_hash) = auth.user_credentials(ADMIN_USER).await.unwrap().unwrap();
+        let (cred_uid, stored_hash, cred_gen) =
+            auth.user_credentials(ADMIN_USER).await.unwrap().unwrap();
+        assert_eq!((cred_uid, cred_gen), (uid, 1));
         assert!(verify_password(&pw, &stored_hash));
 
         // Create and validate session, check expiry and logout.
-        let tok = auth.create_session(uid, 1_000, 3_600).await.unwrap();
+        let tok = auth
+            .create_session_for_gen(uid, gen1, 1_000, 3_600)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             auth.validate_session(tok.expose(), 2_000)
                 .await
@@ -341,9 +413,13 @@ mod tests {
 
         // Snapshot taken while a session is active must NOT change checksum when
         // another session is created, and restoring it must clear live sessions
-        // while preserving the admin account.
+        // while preserving the admin account and bumping password_gen.
         let snap1 = store.snapshot(&key_path).await.unwrap();
-        let tok2 = auth.create_session(uid, 2_000, 3_600).await.unwrap();
+        let tok2 = auth
+            .create_session_for_gen(uid, gen1, 2_000, 3_600)
+            .await
+            .unwrap()
+            .unwrap();
         let snap2 = store.snapshot(&key_path).await.unwrap();
         assert_eq!(snap1.contents_sha256(), snap2.contents_sha256());
 
@@ -354,20 +430,37 @@ mod tests {
         let staged = opened.stage(stage_dir.path()).await.unwrap();
         store.replace_with(&staged, Some(&cfg)).await.unwrap();
 
-        // Active session cleared by restore, admin user preserved.
+        // Active session cleared by restore, admin user preserved, stale gen rejected.
         assert!(auth.has_admin().await.unwrap());
         assert_eq!(
             auth.validate_session(tok2.expose(), 2_500).await.unwrap(),
             None
         );
+        assert!(auth
+            .create_session_for_gen(uid, gen1, 2_600, 3_600)
+            .await
+            .unwrap()
+            .is_none());
 
-        // Password reset clears sessions too.
-        let tok3 = auth.create_session(uid, 3_000, 3_600).await.unwrap();
+        let (_, _, gen2) = auth.user_credentials(ADMIN_USER).await.unwrap().unwrap();
+        assert_eq!(gen2, 2);
+
+        // Password reset clears sessions and rejects stale in-flight logins.
+        let tok3 = auth
+            .create_session_for_gen(uid, gen2, 3_000, 3_600)
+            .await
+            .unwrap()
+            .unwrap();
         let new_hash = hash_password(&Secret::new("another-strong-pass")).unwrap();
         auth.set_admin_password(&new_hash, 3_100).await.unwrap();
         assert_eq!(
             auth.validate_session(tok3.expose(), 3_200).await.unwrap(),
             None
         );
+        assert!(auth
+            .create_session_for_gen(uid, gen2, 3_200, 3_600)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

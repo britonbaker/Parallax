@@ -338,10 +338,14 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
     let logs = collector::Slot::default();
     let collecting = tokio::spawn(collector::supervise(views.clone(), Arc::clone(&logs), taps));
     let (stop_gui, gui_stop) = watch::channel(false);
+    let setup_token = Arc::new(parallax_gui::SetupToken::new(Some(
+        opts.out.join("gui-setup.token"),
+    )));
     let gui = tokio::spawn(supervise_gui(
         views.clone(),
         gui_auth.clone(),
         Arc::clone(&logs),
+        Arc::clone(&setup_token),
         gui_stop,
     ));
     let server = tokio::spawn(accept(
@@ -351,6 +355,7 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
         database,
         logs,
         gui_auth,
+        setup_token,
     ));
     let timers = tokio::spawn(timers(tx.clone(), opts.reconcile_every));
     log(format!(
@@ -575,6 +580,7 @@ async fn accept(
     database: Arc<PathBuf>,
     logs: collector::Slot,
     gui_auth: parallax_store::gui_auth::GuiAuthStore,
+    setup_token: Arc<parallax_gui::SetupToken>,
 ) {
     loop {
         match listener.accept().await {
@@ -586,6 +592,7 @@ async fn accept(
                     Arc::clone(&database),
                     Arc::clone(&logs),
                     gui_auth.clone(),
+                    Arc::clone(&setup_token),
                 ));
             }
             Err(e) => {
@@ -605,6 +612,7 @@ async fn answer(
     database: Arc<PathBuf>,
     logs: collector::Slot,
     gui_auth: parallax_store::gui_auth::GuiAuthStore,
+    setup_token: Arc<parallax_gui::SetupToken>,
 ) {
     let (read, mut write) = stream.into_split();
     let reply = match tokio::time::timeout(REQUEST_TIMEOUT, read_request(read)).await {
@@ -619,7 +627,7 @@ async fn answer(
                 theirs.display()
             ),
         },
-        Ok(Ok((_, request))) => dispatch(request, &tx, &views, &logs, &gui_auth).await,
+        Ok(Ok((_, request))) => dispatch(request, &tx, &views, &logs, &gui_auth, &setup_token).await,
     };
     let line = protocol::encode(&reply).or_else(|e| {
         protocol::encode(&Reply::Error {
@@ -648,6 +656,7 @@ async fn dispatch(
     views: &Views,
     logs: &collector::Slot,
     gui_auth: &parallax_store::gui_auth::GuiAuthStore,
+    setup_token: &parallax_gui::SetupToken,
 ) -> Reply {
     let view = views.borrow().clone();
     let Some(view) = view else {
@@ -689,10 +698,16 @@ async fn dispatch(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            match gui_auth.set_admin_password(&password_hash, now).await {
-                Ok(()) => Reply::Done {
-                    lines: vec!["GUI admin password updated; active sessions cleared.".into()],
-                },
+            match gui_auth
+                .set_admin_password(password_hash.expose(), now)
+                .await
+            {
+                Ok(()) => {
+                    setup_token.clear();
+                    Reply::Done {
+                        lines: vec!["GUI admin password updated; active sessions cleared.".into()],
+                    }
+                }
                 Err(e) => Reply::Error {
                     message: format!("updating GUI admin password: {e}"),
                 },
@@ -1274,25 +1289,39 @@ impl parallax_gui::server::GuiBackend for DaemonGuiBackend {
     }
 }
 
+/// GUI bind target once the matching firewall rules are confirmed live.
+///
+/// Uses `v.applied` (not `v.config`), and pauses the listener while a saved
+/// change to `server.gui` is still waiting for its apply to finish, so the
+/// GUI never opens on a new address or port before `Rule::Gui` filtering is
+/// in place.
 fn gui_target(views: &Views) -> Option<(bool, Ipv4Addr, u16)> {
-    views.borrow().as_ref().map(|v| {
-        (
-            v.config.server.gui.enabled,
-            v.config.server.gui.listen,
-            v.config.server.gui.port,
-        )
-    })
+    let guard = views.borrow();
+    let view = guard.as_ref()?;
+    let applied = view.applied.as_ref()?;
+    if applied.server.gui != view.config.server.gui {
+        return None;
+    }
+    Some((
+        applied.server.gui.enabled,
+        applied.server.gui.listen,
+        applied.server.gui.port,
+    ))
 }
 
 /// Supervise the embedded web GUI listener (ADR 0019). Rebinds automatically
-/// when `server.gui.{enabled,listen,port}` changes, and logs bind failures
-/// without tearing down the gateway.
+/// when `server.gui.{enabled,listen,port}` changes and its firewall apply
+/// completes, and logs bind failures without tearing down the gateway.
 async fn supervise_gui(
     mut views: Views,
     auth: parallax_store::gui_auth::GuiAuthStore,
     logs: collector::Slot,
+    setup_token: Arc<parallax_gui::SetupToken>,
     mut stop: watch::Receiver<bool>,
 ) {
+    if !parallax_gui::server::HAS_BUNDLED_ASSETS {
+        warn("warning: gui: built without bundled Tailwind/WASM assets; run ./dev/build-gui-assets.sh before building");
+    }
     let backend: Arc<dyn parallax_gui::server::GuiBackend> = Arc::new(DaemonGuiBackend {
         views: views.clone(),
         logs,
@@ -1317,6 +1346,22 @@ async fn supervise_gui(
             }
             continue;
         };
+
+        match auth.has_admin().await {
+            Ok(true) => setup_token.clear(),
+            Ok(false) => match setup_token.ensure() {
+                Ok(true) => {
+                    if let Some(hint) = setup_token.hint() {
+                        log(format!(
+                            "gui: first-run setup token written to {hint} (or run `parallax gui password`)"
+                        ));
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => warn(format!("warning: gui: {e}")),
+            },
+            Err(e) => warn(format!("warning: gui: checking admin account: {e}")),
+        }
 
         let addr = std::net::SocketAddrV4::new(listen, port);
         let listener = match parallax_gui::server::bind(addr).await {
@@ -1346,11 +1391,13 @@ async fn supervise_gui(
 
         log(format!("gui: listening on http://{addr}"));
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let state = parallax_gui::server::GuiState {
-            auth: auth.clone(),
-            backend: Arc::clone(&backend),
-            listen_label: addr.to_string(),
-        };
+        let state = parallax_gui::server::GuiState::new(
+            auth.clone(),
+            Arc::clone(&backend),
+            addr.to_string(),
+            listen.is_loopback(),
+            Arc::clone(&setup_token),
+        );
         let mut server = tokio::spawn(parallax_gui::server::serve(listener, state, async move {
             let _ = shutdown_rx.await;
         }));

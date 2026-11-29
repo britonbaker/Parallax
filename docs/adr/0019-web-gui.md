@@ -30,27 +30,34 @@ all CSS, JavaScript glue, and WebAssembly bytes embedded at compile time.
   includes `gui`.
 - **Authentication and sessions (`parallax.db`, migration 0010).** A
   single local `admin` account stored in `gui_users` with an Argon2id
-  PHC hash, plus random 32-byte session tokens stored by SHA-256 digest
-  in `gui_sessions` and issued via `HttpOnly; SameSite=Lax` cookies
-  (`Secure` added automatically when behind HTTPS). First start with no
-  `gui_users` row presents a first-run setup flow; `parallax gui password`
-  provides a CLI reset that revokes active sessions. Backup snapshots
-  exclude `gui_sessions` (so logins never churn checksums or leak active
-  tokens), and backup restores always clear `gui_sessions` while keeping
-  `gui_users` from the restored snapshot. The schema leaves room for
-  passkeys or OIDC later.
+  PHC hash and credential generation counter, plus random 32-byte session
+  tokens stored by SHA-256 digest in `gui_sessions` and issued via
+  `HttpOnly; SameSite=Lax` cookies (`Secure` added automatically when
+  `X-Forwarded-Proto: https` arrives from a loopback reverse proxy).
+  First-run browser setup requires a one-time setup token written `0600`
+  to `<out>/gui-setup.token` by the daemon (and deleted once an admin
+  exists), or the operator can initialize or reset the password directly
+  with `parallax gui password`, which revokes active sessions and bumps
+  the credential generation. Password verification is concurrency-bounded
+  and rate-limited, and auth POSTs enforce same-origin headers. Backup
+  snapshots exclude `gui_sessions` (so logins never churn checksums or
+  leak active tokens), and backup restores always clear `gui_sessions`
+  and bump the credential generation while keeping `gui_users` from the
+  restored snapshot. The schema leaves room for passkeys or OIDC later.
 - **Direct daemon integration.** The Axum server runs as a task inside
-  `parallax daemon` alongside DNS and the HTTPS proxy (ADR 0007), reading
-  the daemon's published in-memory view, querying `logs.db`, and reading
-  or updating `gui_users`/`gui_sessions` through a cloned Turso handle
-  without blocking the apply engine.
+  `parallax daemon` alongside DNS and the HTTPS proxy (ADR 0007),
+  binding only once the matching firewall ruleset is confirmed applied
+  (`applied == config` for `server.gui`), reading the daemon's published
+  in-memory view, querying `logs.db`, and reading or updating
+  `gui_users`/`gui_sessions` through a cloned Turso handle without
+  blocking the apply engine.
 - **Read-only foundation first.** The initial release ships the listener,
   firewall gating, authentication, and read-only views (Overview,
   three-column Topology with path tracing and slide-over inspector, Peers
   and Headscale users with "what can this peer reach?", Grants, Networks
   and Services, and Activity Logs). Configuration edits, plan diffs,
   drag-to-wire with per-peer direct grants, and the add-device flow land
-  in steps 17 and 18.
+  in follow-up work.
 
 ## Why
 

@@ -12,9 +12,13 @@ default = ["server"]
 server = [
     "dep:axum",
     "dep:dioxus-ssr",
+    "dep:hyper",
+    "dep:hyper-util",
     "dep:parallax-core",
     "dep:parallax-store",
+    "dep:rand",
     "dep:tokio",
+    "dep:tower-service",
 ]
 web = [
     "dep:dioxus-web",
@@ -32,9 +36,13 @@ serde_json.workspace = true
 # Server-only (Axum + Dioxus SSR + daemon state)
 axum = { workspace = true, optional = true }
 dioxus-ssr = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
 parallax-core = { path = "../parallax-core", optional = true }
 parallax-store = { path = "../parallax-store", optional = true }
+rand = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+tower-service = { workspace = true, optional = true }
 
 # Browser WASM client-only
 dioxus-web = { workspace = true, optional = true }

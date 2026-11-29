@@ -1,18 +1,23 @@
 //! Axum 0.8 + Dioxus 0.7 SSR server hosted inside `parallax daemon` (ADR 0019).
 
 use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::io::Write as _;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, HOST, ORIGIN, SET_COOKIE};
+use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dioxus::prelude::*;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use parallax_core::date::Date;
 use parallax_core::gui::{self, AccessMode, EdgeKind, TargetKind};
 use parallax_core::headscale::Tailnet;
@@ -24,8 +29,11 @@ use parallax_core::{Config, Model};
 use parallax_store::gui_auth::{
     hash_password, verify_password, GuiAuthStore, ADMIN_USER, SESSION_TTL_SECS,
 };
+use rand::Rng;
 use serde::Deserialize;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tower_service::Service as _;
 
 use crate::types::{
     ActivityRow, AuthStatus, DashboardSnapshot, ErrorReply, GatewayOverview, GrantRow,
@@ -36,15 +44,182 @@ use crate::ui::SsrApp;
 
 const SESSION_COOKIE: &str = "parallax_session";
 const MAX_LOG_LIMIT: usize = 500;
+const MAX_ARGON2_CONCURRENT: usize = 2;
+const MAX_CONNECTIONS: usize = 64;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const ARGON2_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const LOGIN_FREE_ATTEMPTS: u32 = 5;
+const LOGIN_BASE_BACKOFF_SECS: u64 = 5;
+const LOGIN_MAX_BACKOFF_SECS: u64 = 60;
 
-const ASSET_CSS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.css"));
-const ASSET_JS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/parallax_gui_web.js"));
-const ASSET_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/parallax_gui_web_bg.wasm"));
+include!(concat!(env!("OUT_DIR"), "/assets_manifest.rs"));
+
 const ASSET_BOOT_JS: &str =
     "import init from '/assets/parallax_gui_web.js';\ninit('/assets/parallax_gui_web_bg.wasm');\n";
 
 /// True when the binary was compiled with the full Tailwind CSS + WASM bundle.
 pub const HAS_BUNDLED_ASSETS: bool = cfg!(parallax_gui_bundle);
+
+/// Peer TCP socket address attached to each request by [`serve`].
+#[derive(Debug, Clone, Copy)]
+struct PeerAddr(SocketAddr);
+
+/// One-time setup token guarding `POST /api/auth/setup` until an admin exists.
+///
+/// Written `0600` to `token_path` (when configured) so only the daemon owner
+/// or root can read it, and deleted once an admin account is created via the
+/// web UI or `parallax gui password`.
+pub struct SetupToken {
+    token_path: Option<PathBuf>,
+    current: Mutex<Option<Secret>>,
+}
+
+impl std::fmt::Debug for SetupToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupToken")
+            .field("token_path", &self.token_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SetupToken {
+    /// Create a setup token holder, optionally persisting the active token to
+    /// `token_path` (mode `0600`).
+    pub fn new(token_path: Option<PathBuf>) -> Self {
+        Self {
+            token_path,
+            current: Mutex::new(None),
+        }
+    }
+
+    /// Ensure an active one-time token exists and is written `0600` to disk.
+    /// Returns `true` if a fresh token was just generated.
+    pub fn ensure(&self) -> Result<bool, String> {
+        let mut guard = self
+            .current
+            .lock()
+            .map_err(|_| "setup token lock poisoned".to_string())?;
+        if guard.is_some() {
+            return Ok(false);
+        }
+        let mut raw = [0u8; 16];
+        rand::rng().fill_bytes(&mut raw);
+        let token = hex_encode(&raw);
+        if let Some(path) = &self.token_path {
+            write_private_file(path, &format!("{token}\n"))
+                .map_err(|e| format!("writing setup token {}: {e}", path.display()))?;
+        }
+        *guard = Some(Secret::new(token));
+        Ok(true)
+    }
+
+    /// Constant-time check against the currently active setup token.
+    pub fn verify(&self, candidate: &str) -> bool {
+        let Ok(guard) = self.current.lock() else {
+            return false;
+        };
+        let Some(expected) = guard.as_ref() else {
+            return false;
+        };
+        constant_time_eq(expected.expose().as_bytes(), candidate.trim().as_bytes())
+    }
+
+    /// Clear the in-memory token and remove the on-disk token file if present.
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.current.lock() {
+            *guard = None;
+        }
+        if let Some(path) = &self.token_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Display path for the operator hint (never returns the token itself).
+    pub fn hint(&self) -> Option<String> {
+        self.token_path.as_ref().map(|p| p.display().to_string())
+    }
+
+    #[cfg(test)]
+    fn expose_for_test(&self) -> Option<String> {
+        self.current
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.expose().to_string()))
+    }
+}
+
+#[derive(Debug, Default)]
+struct LoginThrottle {
+    failures: u32,
+    locked_until: Option<Instant>,
+}
+
+impl LoginThrottle {
+    fn check(&self, now: Instant) -> Option<u64> {
+        let until = self.locked_until?;
+        if until > now {
+            Some(until.duration_since(now).as_secs().max(1))
+        } else {
+            None
+        }
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= LOGIN_FREE_ATTEMPTS {
+            let shift = (self.failures - LOGIN_FREE_ATTEMPTS).min(4);
+            let secs = (LOGIN_BASE_BACKOFF_SECS << shift).min(LOGIN_MAX_BACKOFF_SECS);
+            self.locked_until = Some(now + Duration::from_secs(secs));
+        }
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+        self.locked_until = None;
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= u64::from(x ^ y);
+    }
+    diff == 0
+}
+
+fn write_private_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, contents)?;
+    }
+    Ok(())
+}
 
 /// Daemon snapshot handed to the GUI on read (zero-copy Arcs from memory).
 #[derive(Debug, Clone)]
@@ -74,12 +249,38 @@ pub struct GuiState {
     pub auth: GuiAuthStore,
     pub backend: Arc<dyn GuiBackend>,
     pub listen_label: String,
+    pub listen_is_loopback: bool,
+    pub setup_token: Arc<SetupToken>,
+    argon2_slots: Arc<Semaphore>,
+    login_throttle: Arc<Mutex<LoginThrottle>>,
+}
+
+impl GuiState {
+    /// Build a new [`GuiState`] with bounded Argon2 concurrency and login backoff.
+    pub fn new(
+        auth: GuiAuthStore,
+        backend: Arc<dyn GuiBackend>,
+        listen_label: String,
+        listen_is_loopback: bool,
+        setup_token: Arc<SetupToken>,
+    ) -> Self {
+        Self {
+            auth,
+            backend,
+            listen_label,
+            listen_is_loopback,
+            setup_token,
+            argon2_slots: Arc::new(Semaphore::new(MAX_ARGON2_CONCURRENT)),
+            login_throttle: Arc::new(Mutex::new(LoginThrottle::default())),
+        }
+    }
 }
 
 impl std::fmt::Debug for GuiState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GuiState")
             .field("listen_label", &self.listen_label)
+            .field("listen_is_loopback", &self.listen_is_loopback)
             .finish_non_exhaustive()
     }
 }
@@ -95,10 +296,8 @@ pub fn router(state: GuiState) -> Router {
         .route("/networks", get(index_page))
         .route("/logs", get(index_page))
         .route("/healthz", get(healthz))
-        .route("/assets/app.css", get(asset_css))
         .route("/assets/boot.js", get(asset_boot_js))
-        .route("/assets/parallax_gui_web.js", get(asset_js))
-        .route("/assets/parallax_gui_web_bg.wasm", get(asset_wasm))
+        .route("/assets/{*path}", get(asset_embedded))
         .route("/api/auth/status", get(api_auth_status))
         .route("/api/auth/setup", post(api_auth_setup))
         .route("/api/auth/login", post(api_auth_login))
@@ -108,15 +307,55 @@ pub fn router(state: GuiState) -> Router {
         .with_state(state)
 }
 
-/// Serve the GUI on `listener` until `shutdown` resolves.
+/// Serve the GUI on `listener` until `shutdown` resolves, with a bounded
+/// concurrent connection cap and HTTP/1 header read timeout.
 pub async fn serve(
     listener: TcpListener,
     state: GuiState,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown)
-        .await
+    let app = router(state);
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    tokio::pin!(shutdown);
+
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = &mut shutdown => return Ok(()),
+            res = listener.accept() => res,
+        };
+        let (stream, peer_addr) = match accepted {
+            Ok(pair) => pair,
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let app = app.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                let mut app = app.clone();
+                async move {
+                    let (mut parts, body) = req.into_parts();
+                    parts.extensions.insert(PeerAddr(peer_addr));
+                    let axum_req =
+                        axum::http::Request::from_parts(parts, axum::body::Body::new(body));
+                    app.call(axum_req).await
+                }
+            });
+            let _ = http1::Builder::new()
+                .header_read_timeout(HEADER_READ_TIMEOUT)
+                .timer(TokioTimer::new())
+                .serve_connection(io, svc)
+                .await;
+        });
+    }
 }
 
 /// Bind a TCP listener for `addr` (`server.gui.listen:port`).
@@ -186,7 +425,43 @@ fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     None
 }
 
-fn is_https_request(headers: &HeaderMap) -> bool {
+/// Verify browser same-origin headers on state-changing POST routes to block
+/// cross-site CSRF and DNS-rebinding form submissions.
+fn check_same_origin(headers: &HeaderMap) -> Result<(), &'static str> {
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let val = sfs.trim();
+        if !val.eq_ignore_ascii_case("same-origin") && !val.eq_ignore_ascii_case("none") {
+            return Err("Cross-site request rejected.");
+        }
+    }
+    if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
+        let origin = origin.trim();
+        let Some((_, rest)) = origin.split_once("://") else {
+            return Err("Origin header is not permitted.");
+        };
+        let origin_auth = rest.split('/').next().unwrap_or("");
+        let host = headers
+            .get(HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        if host.is_empty() || !origin_auth.eq_ignore_ascii_case(host) {
+            return Err("Cross-origin request rejected.");
+        }
+    }
+    Ok(())
+}
+
+/// Trust `X-Forwarded-Proto: https` only when the connection came from a local
+/// loopback reverse proxy (or when bound exclusively to loopback).
+fn is_https_request(state: &GuiState, headers: &HeaderMap, ext: &Extensions) -> bool {
+    let trusted_proxy = match ext.get::<PeerAddr>() {
+        Some(PeerAddr(addr)) => addr.ip().is_loopback(),
+        None => state.listen_is_loopback,
+    };
+    if !trusted_proxy {
+        return false;
+    }
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
@@ -211,39 +486,32 @@ async fn resolve_auth(state: &GuiState, headers: &HeaderMap) -> Result<AuthStatu
         .has_admin()
         .await
         .map_err(|e| format!("checking admin account: {e}"))?;
-    let username = if has_admin {
-        match extract_cookie(headers, SESSION_COOKIE) {
+    let (username, setup_token_hint) = if has_admin {
+        state.setup_token.clear();
+        let u = match extract_cookie(headers, SESSION_COOKIE) {
             Some(tok) => state
                 .auth
                 .validate_session(tok, now_unix_secs())
                 .await
                 .map_err(|e| format!("checking session: {e}"))?,
             None => None,
-        }
+        };
+        (u, None)
     } else {
-        None
+        let _ = state.setup_token.ensure();
+        (None, state.setup_token.hint())
     };
     Ok(AuthStatus {
         needs_setup: !has_admin,
         authenticated: username.is_some(),
         username,
         listen_label: state.listen_label.clone(),
+        setup_token_hint,
     })
 }
 
 async fn healthz() -> Response {
     with_security((StatusCode::OK, "ok").into_response(), "no-store")
-}
-
-async fn asset_css() -> Response {
-    let mut resp = (
-        StatusCode::OK,
-        [(CONTENT_TYPE, "text/css; charset=utf-8")],
-        ASSET_CSS,
-    )
-        .into_response();
-    security_headers(resp.headers_mut(), "public, max-age=300");
-    resp
 }
 
 async fn asset_boot_js() -> Response {
@@ -253,30 +521,22 @@ async fn asset_boot_js() -> Response {
         ASSET_BOOT_JS,
     )
         .into_response();
-    security_headers(resp.headers_mut(), "public, max-age=300");
+    security_headers(resp.headers_mut(), "no-cache");
     resp
 }
 
-async fn asset_js() -> Response {
-    let mut resp = (
-        StatusCode::OK,
-        [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        ASSET_JS,
+async fn asset_embedded(AxumPath(path): AxumPath<String>) -> Response {
+    let clean = path.trim_start_matches('/');
+    if let Ok(idx) = EMBEDDED_ASSETS.binary_search_by_key(&clean, |&(p, _, _)| p) {
+        let (_, mime, bytes) = EMBEDDED_ASSETS[idx];
+        let mut resp = (StatusCode::OK, [(CONTENT_TYPE, mime)], bytes).into_response();
+        security_headers(resp.headers_mut(), "no-cache");
+        return resp;
+    }
+    with_security(
+        (StatusCode::NOT_FOUND, "not found").into_response(),
+        "no-store",
     )
-        .into_response();
-    security_headers(resp.headers_mut(), "public, max-age=300");
-    resp
-}
-
-async fn asset_wasm() -> Response {
-    let mut resp = (
-        StatusCode::OK,
-        [(CONTENT_TYPE, "application/wasm")],
-        ASSET_WASM,
-    )
-        .into_response();
-    security_headers(resp.headers_mut(), "public, max-age=300");
-    resp
 }
 
 async fn index_page(State(state): State<GuiState>, headers: HeaderMap) -> Response {
@@ -295,7 +555,7 @@ async fn index_page(State(state): State<GuiState>, headers: HeaderMap) -> Respon
     let rendered = dioxus_ssr::render_element(rsx! {
         SsrApp { auth, snapshot }
     });
-    let boot_tag = if !ASSET_WASM.is_empty() && !ASSET_JS.is_empty() {
+    let boot_tag = if HAS_BUNDLED_ASSETS {
         r#"<script type="module" src="/assets/boot.js"></script>"#
     } else {
         ""
@@ -328,8 +588,49 @@ async fn api_auth_status(State(state): State<GuiState>, headers: HeaderMap) -> R
 async fn api_auth_setup(
     State(state): State<GuiState>,
     headers: HeaderMap,
+    ext: Extensions,
     Json(body): Json<PasswordRequest>,
 ) -> Response {
+    if let Err(msg) = check_same_origin(&headers) {
+        return json_error(StatusCode::FORBIDDEN, msg);
+    }
+    // Fail fast before doing Argon2 work if an admin already exists.
+    match state.auth.has_admin().await {
+        Ok(true) => {
+            state.setup_token.clear();
+            return json_error(
+                StatusCode::CONFLICT,
+                "An admin password is already configured; sign in instead.",
+            );
+        }
+        Ok(false) => {
+            if let Err(e) = state.setup_token.ensure() {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+        }
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+
+    let provided_token = body.setup_token.as_deref().unwrap_or("");
+    if !state.setup_token.verify(provided_token) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "Invalid or missing setup token. Read the token from the gateway host or run `parallax gui password`.",
+        );
+    }
+
+    let Ok(Ok(_permit)) = tokio::time::timeout(
+        ARGON2_WAIT_TIMEOUT,
+        Arc::clone(&state.argon2_slots).acquire_owned(),
+    )
+    .await
+    else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Authentication service is busy; try again shortly.",
+        );
+    };
+
     let pw = Secret::new(body.password);
     let hash_res = tokio::task::spawn_blocking(move || hash_password(&pw)).await;
     let password_hash = match hash_res {
@@ -347,24 +648,26 @@ async fn api_auth_setup(
         Ok(c) => c,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    if !created {
+    let Some((uid, gen)) = created else {
+        state.setup_token.clear();
         return json_error(
             StatusCode::CONFLICT,
             "An admin password is already configured; sign in instead.",
         );
-    }
-    let uid = match state.auth.user_credentials(ADMIN_USER).await {
-        Ok(Some((uid, _))) => uid,
+    };
+    state.setup_token.clear();
+    let token = match state
+        .auth
+        .create_session_for_gen(uid, gen, now, SESSION_TTL_SECS)
+        .await
+    {
+        Ok(Some(t)) => t,
         Ok(None) => {
             return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "admin account missing after setup",
+                StatusCode::CONFLICT,
+                "Credentials changed during setup; sign in instead.",
             )
         }
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let token = match state.auth.create_session(uid, now, SESSION_TTL_SECS).await {
-        Ok(t) => t,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let status = AuthStatus {
@@ -372,11 +675,14 @@ async fn api_auth_setup(
         authenticated: true,
         username: Some(ADMIN_USER.to_string()),
         listen_label: state.listen_label.clone(),
+        setup_token_hint: None,
     };
     let mut resp = Json(status).into_response();
-    if let Some(cookie) =
-        session_cookie_header(token.expose(), SESSION_TTL_SECS, is_https_request(&headers))
-    {
+    if let Some(cookie) = session_cookie_header(
+        token.expose(),
+        SESSION_TTL_SECS,
+        is_https_request(&state, &headers, &ext),
+    ) {
         resp.headers_mut().insert(SET_COOKIE, cookie);
     }
     with_security(resp, "no-store")
@@ -385,31 +691,74 @@ async fn api_auth_setup(
 async fn api_auth_login(
     State(state): State<GuiState>,
     headers: HeaderMap,
+    ext: Extensions,
     Json(body): Json<PasswordRequest>,
 ) -> Response {
+    if let Err(msg) = check_same_origin(&headers) {
+        return json_error(StatusCode::FORBIDDEN, msg);
+    }
+    if let Ok(throttle) = state.login_throttle.lock() {
+        if let Some(wait_secs) = throttle.check(Instant::now()) {
+            let mut resp = json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("Too many failed sign-in attempts; try again in {wait_secs}s."),
+            );
+            if let Ok(val) = HeaderValue::from_str(&wait_secs.to_string()) {
+                resp.headers_mut()
+                    .insert(HeaderName::from_static("retry-after"), val);
+            }
+            return resp;
+        }
+    }
+
     let creds = match state.auth.user_credentials(ADMIN_USER).await {
         Ok(c) => c,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let Some((uid, stored_hash)) = creds else {
+    let Some((uid, stored_hash, expected_gen)) = creds else {
         return json_error(
             StatusCode::CONFLICT,
             "No admin password set yet; complete first-run setup.",
         );
     };
+
+    let Ok(Ok(_permit)) = tokio::time::timeout(
+        ARGON2_WAIT_TIMEOUT,
+        Arc::clone(&state.argon2_slots).acquire_owned(),
+    )
+    .await
+    else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Authentication service is busy; try again shortly.",
+        );
+    };
+
     let pw = Secret::new(body.password);
     let ok = tokio::task::spawn_blocking(move || verify_password(&pw, &stored_hash))
         .await
         .unwrap_or(false);
     if !ok {
+        if let Ok(mut throttle) = state.login_throttle.lock() {
+            throttle.record_failure(Instant::now());
+        }
         return json_error(StatusCode::UNAUTHORIZED, "Invalid admin password.");
+    }
+    if let Ok(mut throttle) = state.login_throttle.lock() {
+        throttle.reset();
     }
     let token = match state
         .auth
-        .create_session(uid, now_unix_secs(), SESSION_TTL_SECS)
+        .create_session_for_gen(uid, expected_gen, now_unix_secs(), SESSION_TTL_SECS)
         .await
     {
-        Ok(t) => t,
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "Credentials changed during sign-in; try again.",
+            )
+        }
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let status = AuthStatus {
@@ -417,22 +766,32 @@ async fn api_auth_login(
         authenticated: true,
         username: Some(ADMIN_USER.to_string()),
         listen_label: state.listen_label.clone(),
+        setup_token_hint: None,
     };
     let mut resp = Json(status).into_response();
-    if let Some(cookie) =
-        session_cookie_header(token.expose(), SESSION_TTL_SECS, is_https_request(&headers))
-    {
+    if let Some(cookie) = session_cookie_header(
+        token.expose(),
+        SESSION_TTL_SECS,
+        is_https_request(&state, &headers, &ext),
+    ) {
         resp.headers_mut().insert(SET_COOKIE, cookie);
     }
     with_security(resp, "no-store")
 }
 
-async fn api_auth_logout(State(state): State<GuiState>, headers: HeaderMap) -> Response {
+async fn api_auth_logout(
+    State(state): State<GuiState>,
+    headers: HeaderMap,
+    ext: Extensions,
+) -> Response {
+    if let Err(msg) = check_same_origin(&headers) {
+        return json_error(StatusCode::FORBIDDEN, msg);
+    }
     if let Some(tok) = extract_cookie(&headers, SESSION_COOKIE) {
         let _ = state.auth.delete_session(tok).await;
     }
     let mut resp = StatusCode::NO_CONTENT.into_response();
-    if let Some(cookie) = session_cookie_header("", 0, is_https_request(&headers)) {
+    if let Some(cookie) = session_cookie_header("", 0, is_https_request(&state, &headers, &ext)) {
         resp.headers_mut().insert(SET_COOKIE, cookie);
     }
     with_security(resp, "no-store")
@@ -907,13 +1266,15 @@ mod tests {
     async fn full_auth_ssr_and_snapshot_lifecycle() {
         let dir = TempDir::new_in(&std::env::temp_dir(), "parallax-gui-srv").unwrap();
         let db_path = dir.path().join("parallax.db");
+        let token_path = dir.path().join("gui-setup.token");
         let mut store = Store::create(&db_path).await.unwrap();
         let cfg = canonical_config();
         store.save(&cfg).await.unwrap();
 
-        let state = GuiState {
-            auth: store.gui_auth(),
-            backend: Arc::new(FakeBackend(SnapshotView {
+        let setup_token = Arc::new(SetupToken::new(Some(token_path.clone())));
+        let state = GuiState::new(
+            store.gui_auth(),
+            Arc::new(FakeBackend(SnapshotView {
                 config: Arc::new(cfg),
                 revision: 7,
                 apply_error: None,
@@ -922,11 +1283,13 @@ mod tests {
                 tailnet: None,
                 today: today(),
             })),
-            listen_label: "127.0.0.1:20568".into(),
-        };
+            "127.0.0.1:20568".into(),
+            true,
+            Arc::clone(&setup_token),
+        );
         let mut app = router(state);
 
-        // Unauthenticated SSR shows first-run setup.
+        // Unauthenticated SSR shows first-run setup and writes the 0600 token file.
         let (st, hdrs, html) = call(
             &mut app,
             Request::builder().uri("/").body(Body::empty()).unwrap(),
@@ -935,6 +1298,15 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(hdrs.get("x-frame-options").unwrap(), "DENY");
         assert!(html.contains("Set Up Parallax Admin"), "{html}");
+        assert!(token_path.exists(), "setup token file should be created");
+        let on_disk_token = std::fs::read_to_string(&token_path)
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(
+            setup_token.expose_for_test().as_deref(),
+            Some(on_disk_token.as_str())
+        );
 
         // Snapshot is rejected while unauthenticated.
         let (st, _, _) = call(
@@ -947,8 +1319,8 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-        // Setup creates admin and sets HttpOnly session cookie.
-        let (st, hdrs, body) = call(
+        // Setup without token or with wrong token is rejected with 403.
+        let (st, _, _) = call(
             &mut app,
             Request::builder()
                 .method("POST")
@@ -958,13 +1330,51 @@ mod tests {
                 .unwrap(),
         )
         .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Cross-origin POST is rejected with 403.
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/setup")
+                .header(CONTENT_TYPE, "application/json")
+                .header(HOST, "127.0.0.1:20568")
+                .header(ORIGIN, "https://evil.example")
+                .body(Body::from(format!(
+                    r#"{{"password":"super-secret-password","setup_token":"{on_disk_token}"}}"#
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Setup with valid one-time token creates admin, deletes token file, sets cookie.
+        let (st, hdrs, body) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/setup")
+                .header(CONTENT_TYPE, "application/json")
+                .header(HOST, "127.0.0.1:20568")
+                .header(ORIGIN, "http://127.0.0.1:20568")
+                .body(Body::from(format!(
+                    r#"{{"password":"super-secret-password","setup_token":"{on_disk_token}"}}"#
+                )))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{body}");
+        assert!(
+            !token_path.exists(),
+            "setup token file must be deleted after setup"
+        );
         let set_cookie = hdrs.get(SET_COOKIE).unwrap().to_str().unwrap().to_string();
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Lax"));
         let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
 
-        // Second setup attempt is refused with 409.
+        // Second setup attempt is refused with 409 (fast path, before hashing).
         let (st, _, _) = call(
             &mut app,
             Request::builder()
@@ -1007,12 +1417,27 @@ mod tests {
         assert!(html.contains("sister-phone"), "{html}");
         assert!(html.contains("What can this peer reach?"), "{html}");
 
-        // Logout invalidates the session.
+        // Cross-site logout is rejected.
         let (st, _, _) = call(
             &mut app,
             Request::builder()
                 .method("POST")
                 .uri("/api/auth/logout")
+                .header("sec-fetch-site", "cross-site")
+                .header(COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Same-origin logout invalidates the session.
+        let (st, _, _) = call(
+            &mut app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/logout")
+                .header("sec-fetch-site", "same-origin")
                 .header(COOKIE, &cookie_pair)
                 .body(Body::empty())
                 .unwrap(),
@@ -1031,7 +1456,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-        // Wrong password returns 401, right password returns 200.
+        // Wrong password returns 401; right password returns 200 with Secure behind loopback proxy.
         let (st, _, _) = call(
             &mut app,
             Request::builder()
@@ -1062,5 +1487,61 @@ mod tests {
             .to_str()
             .unwrap()
             .contains("Secure"));
+
+        // Spoofed X-Forwarded-Proto from a non-loopback peer does NOT set Secure.
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/auth/login")
+            .header(CONTENT_TYPE, "application/json")
+            .header("x-forwarded-proto", "https")
+            .body(Body::from(r#"{"password":"super-secret-password"}"#))
+            .unwrap();
+        req.extensions_mut()
+            .insert(PeerAddr("192.168.1.99:55555".parse().unwrap()));
+        let (st, hdrs, _) = call(&mut app, req).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!hdrs
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Secure"));
+
+        // When compiled with bundled assets, every JS import in parallax_gui_web.js resolves 200.
+        if HAS_BUNDLED_ASSETS {
+            let (st, hdrs, glue) = call(
+                &mut app,
+                Request::builder()
+                    .uri("/assets/parallax_gui_web.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(hdrs.get(CACHE_CONTROL).unwrap(), "no-cache");
+            let mut imports = 0usize;
+            for line in glue.lines() {
+                let t = line.trim();
+                if let Some(idx) = t.find("from './") {
+                    let rest = &t[idx + 8..];
+                    if let Some(end) = rest.find('\'') {
+                        let rel = &rest[..end];
+                        let (ist, ihdrs, ibody) = call(
+                            &mut app,
+                            Request::builder()
+                                .uri(format!("/assets/{rel}"))
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await;
+                        assert_eq!(ist, StatusCode::OK, "missing snippet import /assets/{rel}");
+                        assert_eq!(ihdrs.get(CACHE_CONTROL).unwrap(), "no-cache");
+                        assert!(!ibody.is_empty(), "empty snippet /assets/{rel}");
+                        imports += 1;
+                    }
+                }
+            }
+            assert!(imports > 0, "expected wasm-bindgen snippet imports in glue");
+        }
     }
 }

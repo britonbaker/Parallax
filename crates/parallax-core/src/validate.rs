@@ -563,13 +563,17 @@ impl<'a> Model<'a> {
             .unwrap_or_else(|| self.config.server.wireguard.gateway_address())
     }
 
-    /// Client-side IPv4 address for the GUI when it listens on a specific
-    /// non-loopback address (`None` when disabled, loopback, or `0.0.0.0`).
-    /// Mapped into virtual space if the listener sits on a mapped network.
+    /// Client-side IPv4 address for the GUI when it is reachable over a tunnel
+    /// (`None` when disabled or loopback-only). `0.0.0.0` uses the WireGuard
+    /// gateway address as its canonical tunnel destination; a specific address
+    /// inside a mapped network is translated into virtual space.
     pub fn gui_client_address(&self) -> Option<Ipv4Addr> {
         let gui = &self.config.server.gui;
-        if !gui.enabled || gui.listen.is_loopback() || gui.listen.is_unspecified() {
+        if !gui.enabled || gui.listen.is_loopback() {
             return None;
+        }
+        if gui.listen.is_unspecified() {
+            return Some(self.config.server.wireguard.gateway_address());
         }
         let ip = self
             .config
@@ -737,6 +741,19 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
                 gui.listen, gui.port, server.proxy.port
             ));
         }
+        if gui.listen.is_unspecified() {
+            warnings.push(
+                "server.gui.listen is 0.0.0.0: the web GUI listens on every host interface (including WAN), not only tunnels; bind 127.0.0.1 behind a reverse proxy or a specific LAN/gateway IP"
+                    .into(),
+            );
+        }
+    }
+    let any_gui_grant = config.grants.iter().any(|g| g.rules.contains(&Rule::Gui));
+    if any_gui_grant && (!gui.enabled || gui.listen.is_loopback()) {
+        warnings.push(
+            "one or more grants include 'gui', but server.gui is disabled or loopback-only so no tunnel peer can reach it"
+                .into(),
+        );
     }
     // A virtual address is a LAN host's as clients see it, and NAT maps it
     // to the host. The firewall decides only on addresses after NAT, never
@@ -2025,6 +2042,16 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert!(
             has(&warnings, "applies to everyone and opens gui"),
+            "{warnings:?}"
+        );
+        assert!(has(&warnings, "disabled or loopback-only"), "{warnings:?}");
+
+        let mut wild = canonical_config();
+        wild.server.gui.listen = "0.0.0.0".parse().unwrap();
+        let (errors, warnings) = check(&wild);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            has(&warnings, "server.gui.listen is 0.0.0.0"),
             "{warnings:?}"
         );
     }

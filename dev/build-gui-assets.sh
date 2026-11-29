@@ -91,6 +91,7 @@ cargo build --manifest-path "$ROOT/Cargo.toml" \
 
 WASM_IN="$ROOT/target/wasm32-unknown-unknown/release/parallax_gui_web.wasm"
 echo "==> Running wasm-bindgen ($WASM_BINDGEN_VERSION) -> $DIST/"
+rm -rf "$DIST/snippets"
 "$WB_BIN" \
     --target web \
     --no-typescript \

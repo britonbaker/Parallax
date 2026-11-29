@@ -12,11 +12,29 @@ pub struct AuthStatus {
     pub authenticated: bool,
     pub username: Option<String>,
     pub listen_label: String,
+    /// Path hint for the one-time setup token file when `needs_setup` is true
+    /// (never contains the token value itself).
+    #[serde(default)]
+    pub setup_token_hint: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PasswordRequest {
     pub password: String,
+    #[serde(default)]
+    pub setup_token: Option<String>,
+}
+
+impl std::fmt::Debug for PasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordRequest")
+            .field("password", &"[REDACTED]")
+            .field(
+                "setup_token",
+                &self.setup_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
