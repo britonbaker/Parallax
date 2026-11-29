@@ -140,8 +140,8 @@ struct View {
     public_ip_set: u64,
     /// What each host named by DNS name last resolved to.
     names: Resolved,
-    /// Bumped when a save or a restore sets `names` itself: lookups that
-    /// started before then are older than its answers.
+    /// Bumped when a save, a restore or a new public IP sets `names`
+    /// itself: lookups that started before then are older than its answers.
     names_set: u64,
     /// The addresses Headscale last gave its nodes; `None` until it answers.
     tailnet: Option<Tailnet>,
@@ -1603,7 +1603,7 @@ impl Engine {
         if self.record_public_ip(found, from) {
             let config = &self.view.config;
             let ip = public_ip::effective(&config.server, self.view.public_ip);
-            self.record_names(names::allowed(config, ip, &self.view.names));
+            self.set_names_from_save(names::allowed(config, ip, &self.view.names), false);
             self.publish();
         }
     }
@@ -1661,8 +1661,10 @@ impl Engine {
         self.set_names(found.resolved)
     }
 
-    /// What a save or a restore found the names resolve to: newer than any
-    /// lookup still running, so those are dropped when they finish. `asked`:
+    /// What a save, a restore or a new public IP left the names resolving
+    /// to: newer than any lookup still running, so those are dropped when
+    /// they finish (even if the inputs they were asked for come back).
+    /// `asked`:
     /// it looked names up, so even an unchanged answer is newer.
     /// Doesn't publish: its caller does, once, with the rest of the change.
     fn set_names_from_save(&mut self, resolved: Resolved, asked: bool) {

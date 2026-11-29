@@ -886,6 +886,33 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_keeps_only_names_it_uses_through_the_same_resolvers() {
+        let old = named();
+        let known: Resolved = [(NAS.to_string(), vec![nas_addr()])].into();
+        let mut unused = old.clone();
+        unused.grants[1].rules.pop();
+        assert!(kept_on_restore(&old, &unused, None, &known).is_empty());
+        let mut elsewhere = old.clone();
+        elsewhere.networks[0].upstream_dns = vec![Ipv4Addr::new(192, 168, 1, 53)];
+        assert!(kept_on_restore(&old, &elsewhere, None, &known).is_empty());
+        // A name `old` didn't use is asked, whatever is lying around.
+        assert!(kept_on_restore(&unused, &old, None, &known).is_empty());
+    }
+
+    #[test]
+    fn with_no_public_ip_known_only_answers_on_a_network_count() {
+        const OTHER: &str = "other.mydomain.com";
+        let known: Resolved = [
+            (NAS.to_string(), vec![nas_addr()]),
+            (OTHER.to_string(), vec![HOME]),
+        ]
+        .into();
+        let lan: Resolved = [(NAS.to_string(), vec![nas_addr()])].into();
+        assert_eq!(allowed(&named(), None, &known), lan);
+        assert_eq!(allowed(&named(), Some(HOME), &known), known);
+    }
+
+    #[test]
     fn a_save_doesnt_keep_an_answer_it_refuses() {
         // The public IP moved and the name hasn't caught up: what it had
         // gives nothing now, and isn't kept for the IP moving back.
