@@ -10,7 +10,7 @@ use std::net::Ipv4Addr;
 use ipnet::Ipv4Net;
 
 use crate::date::Date;
-use crate::headscale::Tailnet;
+use crate::headscale::{HostTailnet, Tailnet};
 use crate::model::*;
 use crate::names::{self, in_zone, Resolved};
 use crate::netmap::Mapping;
@@ -28,6 +28,7 @@ pub struct Model<'a> {
     public_ip: Option<Ipv4Addr>,
     names: Resolved,
     tailnet: Option<Tailnet>,
+    host_tailnet: HostTailnet,
     tiers: Vec<Tier<'a>>,
     warnings: Vec<String>,
 }
@@ -225,6 +226,7 @@ impl<'a> Model<'a> {
                 public_ip: None,
                 names: Resolved::new(),
                 tailnet: None,
+                host_tailnet: HostTailnet::default(),
                 tiers: tier::tiers(config),
                 warnings,
             })
@@ -270,6 +272,19 @@ impl<'a> Model<'a> {
 
     pub fn tailnet(&self) -> Option<&Tailnet> {
         self.tailnet.as_ref()
+    }
+
+    /// The gateway host's own Tailscale node and its user's other untagged
+    /// devices, in host mode (issue #155). Empty in own-router mode or when
+    /// unknown: the firewall then emits no `tailscale0` host-address input
+    /// exception.
+    pub fn with_host_tailnet(mut self, host_tailnet: HostTailnet) -> Self {
+        self.host_tailnet = host_tailnet.normalized();
+        self
+    }
+
+    pub fn host_tailnet(&self) -> &HostTailnet {
+        &self.host_tailnet
     }
 
     /// Hosts named by DNS name that grant nothing right now, and why.

@@ -1646,6 +1646,7 @@ except ValueError:
 else:
     print(" ".join(sorted(p["HostName"] for p in peers.values())))'
     }
+    has_peer() { case " $(ts_peers "$1") " in *" $2 "*) return 0 ;; *) return 1 ;; esac; } # socket dir, host name
     hs_dns() { hs_api GET '/api/v1/config?docs=false' | sed -n '/^dns:/,/^[a-z]/p'; }
     wait_hs_dns() { # fixed string in Headscale's dns section, squeezed
         local d
@@ -2351,7 +2352,6 @@ JSON
     ts_device tsc outsider "$HS_USER" http://10.114.0.1:18080
     read -r PL_NODE PL_IP < <(node_ip phone-laptop)
     read -r OUT_NODE OUT_IP < <(node_ip outsider)
-    has_peer() { case " $(ts_peers "$1") " in *" $2 "*) return 0 ;; *) return 1 ;; esac; } # socket dir, host name
     ad_wait 60 has_peer phone phone-laptop && ad_wait 20 has_peer phone-laptop phone \
         || fail "(ad) the phone and its user's laptop don't see each other (phone: '$(ts_peers phone)', laptop: '$(ts_peers phone-laptop)')"
     sleep 2
@@ -2581,6 +2581,25 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a), next(a for a in n[
         || fail "(ad) the phone reached the gateway host's DNS address on a port no grant opens"
     printf 'GET / HTTP/1.0\r\n\r\n' | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/outsider/sock" nc "$GWH_IP" 9097 2>/dev/null \
         | grep >/dev/null gw-tailnet && fail "(ad) another user's device reached the gateway host's Tailscale address"
+    # Issue #155: even under an allow-all operator policy (which Parallax will
+    # not overwrite), the firewall restricts host-mode tailscale0 INPUT to the
+    # host router's own user's devices over both IPv4 and IPv6.
+    hs_api PUT /api/v1/policy '{"policy": "{\"grants\": [{\"src\": [\"*\"], \"dst\": [\"*\"], \"ip\": [\"*\"]}]}"}' >/dev/null \
+        || fail "(ad) could not set an allow-all operator policy"
+    ad_wait 40 has_peer outsider gateway-host \
+        || fail "(ad) outsider did not see gateway-host under the allow-all policy (no control)"
+    ad_wait 40 eval 'inns gw "$TAILSCALE" --socket="$TS_SOCK" debug netmap 2>/dev/null | grep -Fq "100.64.0.0/10" || inns gw "$TAILSCALE" --socket="$TS_SOCK" debug netmap 2>/dev/null | grep -Fq "0.0.0.0/0"' \
+        || fail "(ad) gateway-host did not receive the allow-all packet filter (no control)"
+    [ "$(phone "http://$GWH_IP:9097/")" = gw-tailnet ] \
+        || fail "(ad) the phone lost access to gateway-host over IPv4 under an operator policy"
+    [ "$(phone -g "http://[$GWH_IP6]:9097/")" = gw-tailnet ] \
+        || fail "(ad) the phone lost access to gateway-host over IPv6 under an operator policy"
+    printf 'GET / HTTP/1.0\r\n\r\n' | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/outsider/sock" nc "$GWH_IP" 9097 2>/dev/null \
+        | grep >/dev/null gw-tailnet && fail "(ad) another user's device reached gateway-host over IPv4 under an allow-all operator policy (#155)"
+    printf 'GET / HTTP/1.0\r\n\r\n' | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/outsider/sock" nc "$GWH_IP6" 9097 2>/dev/null \
+        | grep >/dev/null gw-tailnet && fail "(ad) another user's device reached gateway-host over IPv6 under an allow-all operator policy (#155)"
+    inns gw $P headscale policy --take-over >/dev/null 2>"$WORK/take-over-ad.err" \
+        || { cat "$WORK/take-over-ad.err"; fail "(ad) could not restore Parallax's policy after allow-all check"; }
     kill "$GWTS" 2>/dev/null || true
     # Parallax's own router again, as in (ac): confirms recovery after host mode.
     stop_daemon "(ad)"
@@ -2819,6 +2838,21 @@ print(next(a for a in n["ipAddresses"] if ":" in a))')
         [ "$($who "http://$ROUTER_IP:9090/")" = BLOCKED ] || fail "(ae) $who reached the gateway through the router's tailnet address"
         [ "$($who -g "http://[$ROUTER_IP6]:9098/")" = BLOCKED ] || fail "(ae) $who reached the gateway through the router's tailnet IPv6 address"
     done
+    # Issue #155: in own-router mode (user = parallax), the firewall emits no
+    # tailscale0 input exception at all, so the router's tailnet IPv4 and IPv6
+    # ports stay blocked even under an allow-all operator policy.
+    hs_api PUT /api/v1/policy '{"policy": "{\"grants\": [{\"src\": [\"*\"], \"dst\": [\"*\"], \"ip\": [\"*\"]}]}"}' >/dev/null \
+        || fail "(ae) could not set an allow-all operator policy"
+    ad_wait 40 eval 'inns gw "$TAILSCALE" --socket="$TS_SOCK" debug netmap 2>/dev/null | grep -Fq "100.64.0.0/10" || inns gw "$TAILSCALE" --socket="$TS_SOCK" debug netmap 2>/dev/null | grep -Fq "0.0.0.0/0"' \
+        || fail "(ae) own router did not receive the allow-all packet filter (no control)"
+    for who in phone desk; do
+        [ "$($who "http://$ROUTER_IP:9090/")" = BLOCKED ] || fail "(ae) $who reached own-router tailnet IPv4 under an allow-all operator policy (#155)"
+        [ "$($who -g "http://[$ROUTER_IP6]:9098/")" = BLOCKED ] || fail "(ae) $who reached own-router tailnet IPv6 under an allow-all operator policy (#155)"
+    done
+    inns gw $P headscale policy --take-over >/dev/null 2>"$WORK/take-over-ae.err" \
+        || { cat "$WORK/take-over-ae.err"; fail "(ae) could not restore Parallax's policy after allow-all check"; }
+    ad_wait 40 eval '[ "$(policy_dst phone)" = "10.8.0.1/32 198.18.1.0/24 autogroup:self" ]' \
+        || { hs_policy; fail "(ae) Parallax's policy did not come back after --take-over"; }
     kill "$V6" 2>/dev/null || true
     wait "$V6" 2>/dev/null || true
     pass "(ae) over Tailscale nothing else on the gateway: other ports, the proxy port without a proxied grant (with one, it opens), the router's tailnet addresses (Headscale's policy); Headscale and the router route only Parallax's routes, no exit, no IPv6 past the tailnet's own"
