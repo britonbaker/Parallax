@@ -560,7 +560,8 @@ fn read_records(ctx: &Ctx, query: &Query) -> anyhow::Result<Vec<(i64, Record)>> 
     }
 }
 
-/// `2026-11-26T10:23:22Z  sister-phone  opened  tcp 198.18.1.5:2283 (192.168.1.5, home)  grants family`
+/// `2026-11-26T10:23:22Z  sister-phone  opened  tcp 198.18.1.5:2283 (192.168.1.5, home)  grants family`;
+/// a Tailscale peer's with its device: `grandma (device 7 "tablet")`.
 fn record_line(r: &Record) -> String {
     let secs = r.time / 1000;
     let date = Date::from_unix_days((secs / 86_400) as i64);
@@ -575,8 +576,14 @@ fn record_line(r: &Record) -> String {
         Some(p) => format!("{}:{p}", r.destination),
         None => r.destination.to_string(),
     };
+    // Quoted and escaped: the device chose the name it logged in with.
+    let device = match (r.device_id, &r.device) {
+        (Some(id), Some(name)) => format!(" (device {id} {name:?})"),
+        (Some(id), None) => format!(" (device {id})"),
+        (None, _) => String::new(),
+    };
     let mut line = format!(
-        "{time}  {}  {}  {} {target}",
+        "{time}  {}{device}  {}  {} {target}",
         r.peer,
         r.kind.as_str(),
         r.protocol

@@ -909,6 +909,7 @@ mod tests {
                     user_id,
                     user: user.into(),
                     address: address.into(),
+                    name: format!("node-{node}"),
                 };
                 (node, member)
             })
@@ -944,6 +945,10 @@ mod tests {
         assert_eq!(r.peer, "sister-tailnet");
         assert_eq!(r.source, Ipv4Addr::from(phone));
         assert_eq!(r.grants, "family");
+        assert_eq!(
+            (r.device_id, r.device.as_deref()),
+            (Some(1), Some("node-1"))
+        );
 
         // Headscale now gives the address to another node, or the same
         // node to another user of the same name, or the same node is on
@@ -1006,6 +1011,8 @@ mod tests {
             peer: "guest".into(),
             grants: String::new(),
             source: std::net::Ipv4Addr::new(10, 8, 0, 2),
+            device_id: None,
+            device: None,
             destination: std::net::Ipv4Addr::new(10, 8, 0, 1),
             real_destination: None,
             network: None,

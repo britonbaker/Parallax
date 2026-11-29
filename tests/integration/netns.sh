@@ -1604,8 +1604,10 @@ assert p["NetfilterMode"] == 0 and p["NoSNAT"] and not p["CorpDNS"] and not p["R
         sleep 0.5
     done
     LOGS=$($P log show --peer phone --limit 1000)
-    echo "$LOGS" | grep >/dev/null 'opened  tcp 198.18.1.1:9090 .*  grants family$' \
-        || { echo "$LOGS"; fail "(w) the phone's connection was not logged under its peer"; }
+    # Under its peer, with the device: Headscale's node id and name for it.
+    read -r PHONE_NODE PHONE_IP < <(node_ip phone)
+    echo "$LOGS" | grep >/dev/null "  phone (device $PHONE_NODE \"phone\")  opened  tcp 198.18.1.1:9090 .*  grants family\$" \
+        || { echo "$LOGS"; fail "(w) the phone's connection was not logged under its peer and device $PHONE_NODE"; }
     echo "$LOGS" | grep >/dev/null 'blocked  tcp 198.18.1.5:8080 (192.168.1.5, home)  grants family$' \
         || { echo "$LOGS"; fail "(w) the phone's blocked attempt"; }
     echo "$LOGS" | grep >/dev/null 'request  tcp 198.18.1.5:443 (192.168.1.5, home)  GET immich.mydomain.com 200  grants family$' \

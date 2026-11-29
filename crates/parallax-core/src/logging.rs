@@ -467,6 +467,11 @@ pub struct Record {
     /// The grants the peer had then, comma-separated.
     pub grants: String,
     pub source: Ipv4Addr,
+    /// A Tailscale peer's device: its Headscale node id, and the name
+    /// Headscale showed for it then. None for WireGuard peers, one device
+    /// each.
+    pub device_id: Option<u64>,
+    pub device: Option<String>,
     /// As the peer addressed it (a mapped address for a home host).
     pub destination: Ipv4Addr,
     /// The real address, when the gateway translated it.
@@ -613,7 +618,14 @@ pub fn attribute(
         Event::Request(r) => r.client,
         Event::Query(q) => q.client,
     };
-    let (peer, _) = holder(config, tailnet, src)?;
+    let (peer, device) = holder(config, tailnet, src)?;
+    let (device_id, device_name) = match device {
+        Device::WireGuard(_) => (None, None),
+        Device::Tailscale { node, .. } => {
+            let name = tailnet.and_then(|t| t.get(&node)).map(|m| m.name.clone());
+            (Some(node), name)
+        }
+    };
     // Another peer has the address since the request or query came in.
     let admitted = match event {
         Event::Request(r) => Some(&r.peer),
@@ -651,6 +663,8 @@ pub fn attribute(
         peer: peer.name.clone(),
         grants: grants.clone(),
         source: src,
+        device_id,
+        device: device_name.clone(),
         destination,
         network: network_of(real.unwrap_or(destination)),
         real_destination: real,
@@ -1108,6 +1122,7 @@ mod tests {
             user_id,
             user: user.into(),
             address: Ipv4Addr::new(100, 64, 0, last),
+            name: format!("{user}-{last}"),
         };
         let tailnet = Tailnet::from([
             (1, member(4, "grandma", 1)),
@@ -1135,6 +1150,8 @@ mod tests {
                 let r = attribute(&cfg, Some(&tailnet), &event, 1).unwrap();
                 assert_eq!(r.peer, "grandma");
                 assert_eq!(r.source, Ipv4Addr::new(100, 64, 0, last));
+                assert_eq!(r.device_id, Some(u64::from(last)), "its node");
+                assert_eq!(r.device, Some(format!("grandma-{last}")));
                 assert_eq!(r.grants, "family");
             }
         }

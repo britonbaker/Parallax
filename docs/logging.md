@@ -45,7 +45,8 @@ parallax log level inherit --peer laptop             # back to its grants' level
 A peer's own level wins. Otherwise it gets the most detailed level among its
 grants (grants for everyone included). Otherwise it gets `server.logs.level`.
 A Tailscale peer is logged on every device its Headscale user has logged in,
-at the peer's level; the source address says which device it was.
+at the peer's level, and each record says which device it was
+([below](#reading-records)).
 So "my guests' blocked attempts, nothing of my own devices" is `log level
 blocked --grant family` with the global level left at `off`.
 
@@ -105,7 +106,16 @@ Each line is one record:
 2026-11-26T10:51:12Z  sister-phone  query  udp 10.8.0.1:53  immich.example.com. A answered  grants family
 2026-11-26T10:51:12Z  sister-phone  request  tcp 198.18.1.5:443 (192.168.1.5, home)  GET immich.example.com 200  0 B out, 48.1 KiB in  grants family
 2026-11-26T10:51:40Z  sister-phone  refused  tcp 198.18.1.5:443 (192.168.1.5, home)  GET immich.example.com 421: this connection serves a different hostname  grants family
+2026-11-26T10:52:03Z  grandma (device 7 "tablet")  opened  tcp 198.18.1.5:2283 (192.168.1.5, home)  grants family
 ```
+
+A Tailscale peer's records name the device: its Headscale node id and the
+name Headscale showed for it then. Go by the id: it's Headscale's, and a new
+device gets a new one, while a name is what the device called itself when
+it logged in (Headscale makes it unique, and only an admin renames it).
+`parallax headscale status` lists each user's devices by id. Devices logging
+in or out aren't activity records; the daemon's own log says when Headscale
+reports one.
 
 The destination is the address the peer used, then in brackets the real one
 and its network. `blocked_gateway` is a blocked attempt at the gateway host
