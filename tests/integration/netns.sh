@@ -56,7 +56,8 @@
 # withdraws the router's routes, (z) and keeps the firewall when it can't
 # tell they're gone, (aa) after an unclean stop the router routes nothing until
 # the daemon is back, (y) an operator's expired node, its tailscaled
-# restarted, stays theirs. Every change goes through
+# restarted, stays theirs, (ab) the proxy follows a port change without a restart,
+# and a missing CA bundle holds back only changes that add proxied access. Every change goes through
 # the daemon and takes effect without SIGHUP.
 set -euo pipefail
 # Under pipefail `cmd | grep -q` fails when grep stops reading before cmd has
@@ -1082,6 +1083,41 @@ apply "$WORK/forward-base.toml"
 [ "$(curl_as $GUEST http://198.18.1.5:8080/)" = BLOCKED ] || fail "(r) the grant for everyone outlived its removal"
 [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(r) friend kept family after it was detached"
 pass "(r) two grants reach their union and nothing more; a grant for everyone reaches every peer; addresses and client configs stay"
+
+# (ab) the proxy follows a port change without a restart (#116): the redirect and the
+# proxy move to the new port, and the old one closes. Without its CA bundle, a change
+# that only takes proxied access away still applies to the firewall, and the proxy
+# refuses everything until the bundle is back; one that adds access is refused.
+[ "$(grep -c '^port = 8443$' "$WORK/forward-base.toml")" = 1 ] || fail "(ab) no proxy port to change"
+sed 's/^port = 8443$/port = 9443/' "$WORK/forward-base.toml" > "$WORK/port.toml"
+apply "$WORK/port.toml"
+inns gw ss -Hltn 'sport = :9443' | grep >/dev/null . || fail "(ab) the proxy does not listen on its new port"
+if inns gw ss -Hltn 'sport = :8443' | grep >/dev/null .; then fail "(ab) the proxy still listens on its old port"; fi
+[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) guest -> immich on the new port"
+apply "$WORK/union.toml"
+inns gw ss -Hltn 'sport = :8443' | grep >/dev/null . || fail "(ab) the proxy did not move back to 8443"
+if inns gw ss -Hltn 'sport = :9443' | grep >/dev/null .; then fail "(ab) the proxy still listens on 9443"; fi
+[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) friend -> family's Immich"
+mv "$CA" "$CA.away"
+# Friend loses family; guest keeps Immich, so the proxy still needs the bundle.
+if $P config import "$WORK/forward-base.toml" > "$WORK/no-ca.out" 2>&1; then
+    fail "(ab) the apply without a CA bundle did not report the proxy"
+fi
+grep >/dev/null 'saved, but applying it failed' "$WORK/no-ca.out" \
+    || { cat "$WORK/no-ca.out"; fail "(ab) a revocation without the CA bundle was refused"; }
+sleep 0.3
+[ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) the revocation did not reach the firewall"
+[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the proxy served without its CA bundle"
+if $P config import "$WORK/union.toml" > "$WORK/no-ca.out" 2>&1; then
+    fail "(ab) a change adding proxied access was saved without the CA bundle"
+fi
+grep >/dev/null "$CA" "$WORK/no-ca.out" || { cat "$WORK/no-ca.out"; fail "(ab) the refusal does not name the CA bundle"; }
+[ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) the refused change gave friend family"
+mv "$CA.away" "$CA"
+apply
+[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) guest -> immich once the CA bundle is back"
+[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) friend kept family"
+pass "(ab) a proxy port change needs no restart; without the CA bundle a revocation applies and the proxy refuses everything, an added grant is refused"
 
 # (s) the same from the command line: each `grant` and `peer grants` command is live
 # when it returns, and one that's refused (a rule that isn't there, a grant someone
