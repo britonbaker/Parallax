@@ -113,9 +113,9 @@ impl Transport for TailscaleTransport {
         _artifacts: &[Artifact],
         _sys: System<'_>,
     ) -> Result<Vec<String>> {
-        Ok(vec![
-            "tailscale: nothing to apply in M1 (Headscale is driven in M2)".into(),
-        ])
+        // Headscale's users and nodes are asked for, not applied; the
+        // subnet router is the daemon's (ADR 0015).
+        Ok(Vec::new())
     }
 }
 

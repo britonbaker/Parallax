@@ -1377,8 +1377,9 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a))' "$1"
         --auth-key=file:/dev/stdin --hostname=tablet >/dev/null 2>&1 || { tail -20 "$HS/ts.log"; fail "(u) the tablet did not log in with the printed key"; }
     read -r NODE NODE_IP < <(node_ip tablet)
     # Not grep -q: it stops reading at the match, and with pipefail nft's SIGPIPE
-    # would fail the pipeline exactly when the address is there.
-    in_set() { inns gw nft list table inet parallax | grep "elements = {[^}]*\b$1\b" >/dev/null; }
+    # would fail the pipeline exactly when the address is there. On one line:
+    # nft wraps a long element list.
+    in_set() { inns gw nft list table inet parallax | tr '\n' ' ' | grep "elements = {[^}]*\b$1\b" >/dev/null; }
     wait_set() { # address, want: in | out
         for _ in $(seq 30); do
             if in_set "$1"; then [ "$2" = in ] && return 0; else [ "$2" = out ] && return 0; fi
