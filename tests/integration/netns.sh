@@ -12,7 +12,8 @@
 #   all          (the default) every section, in order
 #   parallel     all shards concurrently on this machine, sharing one binary copy
 #   wg-core      doctor, the unit's first start, and (a) to (m)
-#   wg-dynamic   (p), (o), (n), (q), (r), (ab), (s), (t), (v)
+#   wg-names     (p), (o), (n), (q) (named hosts, public IP, lifecycle, port forwards)
+#   wg-grants    (r), (ab), (s), (t), (v) (grants, proxy port/CA, activity log, file writes)
 #   hs-users     (u) (Headscale users, policy, split DNS; no subnet router)
 #   hs-router    (w), (x) (subnet router, phone, logging, clean teardown)
 #   hs-stop      (aa), (ac) (unclean stop, failed first apply, host tailscaled)
@@ -94,16 +95,16 @@ set -euo pipefail
 # First, so a misspelt suite fails before anything is set up, never runs less.
 SUITE="${NETNS_SUITE:-all}"
 case $SUITE in
-    all | parallel | wg-core | wg-dynamic | hs-users | hs-router | hs-stop | hs-edge | hs-features | hs-host | hs-parity) ;;
-    *) echo "NETNS_SUITE is all, parallel, wg-core, wg-dynamic, hs-users, hs-router, hs-stop, hs-edge, hs-features, hs-host or hs-parity, not '$SUITE'"; exit 2 ;;
+    all | parallel | wg-core | wg-names | wg-grants | hs-users | hs-router | hs-stop | hs-edge | hs-features | hs-host | hs-parity) ;;
+    *) echo "NETNS_SUITE is all, parallel, wg-core, wg-names, wg-grants, hs-users, hs-router, hs-stop, hs-edge, hs-features, hs-host or hs-parity, not '$SUITE'"; exit 2 ;;
 esac
 HS_ON=
 if [ -n "${HEADSCALE:-}" ] && [ -n "${TAILSCALED:-}" ] && [ -n "${TAILSCALE:-}" ]; then
     case $SUITE in
-        wg-core | wg-dynamic) ;;
+        wg-core | wg-names | wg-grants) ;;
         *) HS_ON=1 ;;
     esac
-elif [ "$SUITE" != all ] && [ "$SUITE" != parallel ] && [ "$SUITE" != wg-core ] && [ "$SUITE" != wg-dynamic ]; then
+elif [ "$SUITE" != all ] && [ "$SUITE" != parallel ] && [ "$SUITE" != wg-core ] && [ "$SUITE" != wg-names ] && [ "$SUITE" != wg-grants ]; then
     echo "NETNS_SUITE=$SUITE needs HEADSCALE, TAILSCALED and TAILSCALE (tests/integration/headscale-binaries.sh)"; exit 2
 fi
 runs() { [ "$SUITE" = all ] || [ "$SUITE" = "$1" ]; } # suite: whether its sections run
@@ -136,10 +137,10 @@ WORK_IN=$([ "$MODE" = unit ] && echo /run || echo /tmp)
 # them without duplicating tmpfs RAM) and run all shards side by side.
 if [ "$SUITE" = parallel ]; then
     SELF=$(realpath "$0")
-    SHARDS=(wg-core wg-dynamic)
+    SHARDS=(wg-core wg-names wg-grants)
     need=$(stat -L -c %s "$PARALLAX")
     if [ -n "$HS_ON" ]; then
-        SHARDS=(hs-features hs-parity wg-core wg-dynamic hs-router hs-users hs-stop hs-edge hs-host)
+        SHARDS=(hs-features hs-parity hs-users wg-grants wg-names hs-stop hs-host hs-router wg-core hs-edge)
         need=$((need + $(stat -L -c %s "$HEADSCALE") + $(stat -L -c %s "$TAILSCALED") + $(stat -L -c %s "$TAILSCALE")))
         [ -z "${PEBBLE:-}" ] || need=$((need + $(stat -L -c %s "$PEBBLE")))
     fi
@@ -750,6 +751,16 @@ log_settings() {
     inns gw sysctl -qw net.netfilter.nf_conntrack_acct=1
     inns gw sysctl -qw net.netfilter.nf_conntrack_tcp_timeout_time_wait=1
 }
+# wg0 is new after a daemon restart: the clients' sessions are gone until they
+# handshake again (up to ~15 s). Traffic from each starts it; wait for all
+# three, so a BLOCKED check means the firewall ((n), (ab)).
+reconnect() { # what for
+    for _ in $(seq 30); do
+        for src in $LAPTOP $GUEST $FRIEND; do curl_as $src -m 1 http://198.18.1.1:9090/ >/dev/null; done
+        inns gw wg show wg0 latest-handshakes | awk '$2 == 0 { n++ } END { exit n > 0 || NR < 3 }' && return 0
+    done
+    inns gw wg show wg0 latest-handshakes; fail "$1: the clients did not reconnect after the restart"
+}
 
 status_as() { # src, name, [dig args...]  -> the response status, e.g. NOERROR
     local src=$1 name=$2; shift 2
@@ -1012,7 +1023,7 @@ PY
     pass "(m) a 40-address answer truncates over UDP and arrives whole over TCP, rewritten"
 fi
 
-if runs wg-dynamic; then
+if runs wg-names; then
     # (p) a host granted by name: looked up through its network's resolver when the change
     # is saved; the tier reaches that port and may look the name up. A name that doesn't
     # resolve is refused, and so is one that resolves outside every configured network.
@@ -1165,15 +1176,6 @@ s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 51820))
         && grep -q "removed Parallax's DOCKER-USER rules" "$WORK/held.log" \
         || { cat "$WORK/held.log"; fail "(n) a failed first apply didn't log what it took down"; }
     start_daemon 1
-    # wg0 is new: the clients' sessions are gone until they handshake again (up to ~15 s).
-    # Traffic from each starts it; wait for all three, so a BLOCKED below means the firewall.
-    reconnect() { # what for
-        for _ in $(seq 30); do
-            for src in $LAPTOP $GUEST $FRIEND; do curl_as $src -m 1 http://198.18.1.1:9090/ >/dev/null; done
-            inns gw wg show wg0 latest-handshakes | awk '$2 == 0 { n++ } END { exit n > 0 || NR < 3 }' && return 0
-        done
-        inns gw wg show wg0 latest-handshakes; fail "$1: the clients did not reconnect after the restart"
-    }
     reconnect "(n)"
     [ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(n) traffic after a restart"
     # The lookup still fails (see (o)); the address from before the restart stays.
@@ -1232,13 +1234,16 @@ s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 51820))
     apply "$WORK/forward-base.toml"
     [ "$(curl_as $FRIEND http://1.2.3.4:8080/)" = BLOCKED ] || fail "(q) the port forward outlived its grant"
     pass "(q) names on the home's public IP: one granted port, HTTPS by name through the proxy; all ports and raw web refused"
+fi
 
+if runs wg-grants; then
     # (r) grants combine: friend also gets family and reaches both, nothing more; a grant
     # for everyone reaches every peer without being attached; and none of it changes an
     # address or what a client config holds (only comments may differ).
+    $P config export > "$WORK/grants-base.toml"
     FRIEND_CONF=$($P export friend --platform linux 2>/dev/null | grep -v '^#')
     sed '/^name = "friend"$/{n;s/^grants = \["friend"\]$/grants = ["friend", "family"]/}' \
-        "$WORK/forward-base.toml" > "$WORK/union.toml"
+        "$WORK/grants-base.toml" > "$WORK/union.toml"
     grep -q '^grants = \["friend", "family"\]$' "$WORK/union.toml" || fail "(r) could not give friend two grants"
     apply "$WORK/union.toml"
     grep -q '^friend  grants=family,friend  .*address=10.8.0.4 ' <<<"$($P peer show friend)" \
@@ -1261,7 +1266,7 @@ rules = [{ kind = "host", host = "192.168.1.5", ports = ["8080/tcp"] }]\
     done
     [ "$($P export friend --platform linux 2>/dev/null | grep -v '^#')" = "$FRIEND_CONF" ] \
         || fail "(r) friend's client config changed with its grants"
-    apply "$WORK/forward-base.toml"
+    apply "$WORK/grants-base.toml"
     [ "$(curl_as $GUEST http://198.18.1.5:8080/)" = BLOCKED ] || fail "(r) the grant for everyone outlived its removal"
     [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(r) friend kept family after it was detached"
     pass "(r) two grants reach their union and nothing more; a grant for everyone reaches every peer; addresses and client configs stay"
@@ -1272,8 +1277,8 @@ rules = [{ kind = "host", host = "192.168.1.5", ports = ["8080/tcp"] }]\
     # refuses everything until the bundle is back. One that also adds some is saved and
     # applied too, all but the proxied access it adds, which follows by itself once the
     # bundle is back (#131).
-    [ "$(grep -c '^port = 8443$' "$WORK/forward-base.toml")" = 1 ] || fail "(ab) no proxy port to change"
-    sed 's/^port = 8443$/port = 9443/' "$WORK/forward-base.toml" > "$WORK/port.toml"
+    [ "$(grep -c '^port = 8443$' "$WORK/grants-base.toml")" = 1 ] || fail "(ab) no proxy port to change"
+    sed 's/^port = 8443$/port = 9443/' "$WORK/grants-base.toml" > "$WORK/port.toml"
     apply "$WORK/port.toml"
     inns gw ss -Hltn 'sport = :9443' | grep >/dev/null . || fail "(ab) the proxy does not listen on its new port"
     if inns gw ss -Hltn 'sport = :8443' | grep >/dev/null .; then fail "(ab) the proxy still listens on its old port"; fi
@@ -1284,7 +1289,7 @@ rules = [{ kind = "host", host = "192.168.1.5", ports = ["8080/tcp"] }]\
     [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) friend -> family's Immich"
     mv "$CA" "$CA.away"
     # Friend loses family; guest keeps Immich, so the proxy still needs the bundle.
-    if $P config import "$WORK/forward-base.toml" > "$WORK/no-ca.out" 2>&1; then
+    if $P config import "$WORK/grants-base.toml" > "$WORK/no-ca.out" 2>&1; then
         fail "(ab) the apply without a CA bundle did not report the proxy"
     fi
     grep >/dev/null 'saved, but applying it failed' "$WORK/no-ca.out" \
@@ -1334,7 +1339,7 @@ rules = [{ kind = "host", host = "192.168.1.5", ports = ["8080/tcp"] }]\
     [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) friend's Immich did not follow the CA bundle back"
     [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) guest got Immich back with the CA bundle"
     $P status > "$WORK/status.out" 2>&1 || { cat "$WORK/status.out"; fail "(ab) status still shows the failed apply"; }
-    apply "$WORK/forward-base.toml"
+    apply "$WORK/grants-base.toml"
     pass "(ab) a proxy port change needs no restart; without the CA bundle a change applies, the proxied access it adds follows the bundle back"
 
     # (s) the same from the command line: each `grant` and `peer grants` command is live
@@ -1905,17 +1910,12 @@ if [ -n "$HS_ON" ] && [ "$SUITE" != hs-users ]; then
         fi
         return 0
     }
-    # In a standalone hs- suite (where (u) didn't run), add the phone before
-    # starting the router so the save can't land mid-look and drop the router's
-    # login log line (#150). In `all`, (u) left the router look in backoff, so
-    # adding the phone after `start_router` wakes it at once.
-    if [ "$SUITE" != all ]; then
-        inns gw $P peer add phone --transport tailscale --grant family > /dev/null 2>&1 || fail "(w) could not add the phone's peer"
-        start_router
-    else
-        start_router
-        inns gw $P peer add phone --transport tailscale --grant family > /dev/null 2>&1 || fail "(w) could not add the phone's peer"
-    fi
+    # Wait for the peer-add look from family-devices to finish and enter backoff,
+    # so it cannot race with start_router (reading own=false before the marker
+    # exists, or getting interrupted mid-login by peer add phone below, #150).
+    for _ in $(seq 40); do grep -q "subnet router:" "$WORK/daemon.log" && break; sleep 0.2; done
+    start_router
+    inns gw $P peer add phone --transport tailscale --grant family > /dev/null 2>&1 || fail "(w) could not add the phone's peer"
     PHONE_AUTH=$(inns gw $P export phone 2>/dev/null | sed -n 's/^tailscale up .* --accept-routes --auth-key \(hskey-auth-[^ ]*\)$/\1/p')
     [ -n "$PHONE_AUTH" ] || fail "(w) parallax export printed no login key for the Tailscale peer"
     mkdir -p "$HS/phone"
