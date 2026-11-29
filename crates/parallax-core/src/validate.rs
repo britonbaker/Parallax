@@ -1182,6 +1182,11 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
                                 "{ctx}: Headscale user '{}' is Parallax's subnet router; pick another user",
                                 t.user
                             ));
+                        } else if t.user.contains('@') {
+                            warnings.push(format!(
+                                "{ctx}: Headscale user '{}' holds an '@'. Headscale's policy matches such a name against users' email addresses before their names, so it could mean another user: Parallax leaves it out of the policy, and its devices reach nothing over Tailscale. Use a user name without '@'",
+                                t.user
+                            ));
                         }
                         // A user's nodes can't be in two tiers.
                         if let Some(other) = users.insert(t.user.as_str(), &p.name) {
@@ -1192,6 +1197,46 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Headscale offers a route to every device whose policy reaches into it,
+    // and every Tailscale device may reach the DNS and proxy addresses.
+    if config
+        .peers
+        .iter()
+        .any(|p| p.transport == TransportKind::Tailscale)
+    {
+        if config.server.headscale.dns != crate::model::DnsMode::None
+            && config.server.dns.port != 53
+        {
+            warnings.push(format!(
+                "server.dns.port is {}, but Headscale gives Tailscale devices DNS servers as addresses, which they ask on port 53: their lookups don't reach Parallax's DNS server. Use port 53, or server.headscale.dns = \"none\"",
+                config.server.dns.port
+            ));
+        }
+        let gateway = config.server.wireguard.gateway_address();
+        for (what, addr) in [
+            (
+                "server.dns.listen",
+                config.server.dns.listen.unwrap_or(gateway),
+            ),
+            (
+                "server.proxy.listen",
+                config.server.proxy.listen.unwrap_or(gateway),
+            ),
+        ] {
+            if let Some(n) = config
+                .networks
+                .iter()
+                .find(|n| n.client_subnet().contains(&addr))
+            {
+                warnings.push(format!(
+                    "{what} {addr} is inside network '{}' as peers address it ({}): every Tailscale device is then offered that whole network's route, though the firewall still decides what it reaches. Put it outside the networks (the default, the WireGuard gateway address, is)",
+                    n.name,
+                    n.client_subnet()
+                ));
             }
         }
     }

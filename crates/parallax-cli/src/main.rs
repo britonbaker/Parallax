@@ -153,6 +153,10 @@ enum Command {
         /// Seconds between checks for drift and a new day.
         #[arg(long, default_value_t = 60, hide = true)]
         reconcile_every: u64,
+        /// Write Headscale's DNS settings for Tailscale devices to this file,
+        /// which Parallax's Headscale image loads (a volume both share).
+        #[arg(long, env = "PARALLAX_HEADSCALE_ENV")]
+        headscale_env: Option<PathBuf>,
     },
     /// Show whether a daemon is running and how its last apply went.
     Status,
@@ -222,6 +226,19 @@ struct OutArgs {
 enum HeadscaleCommand {
     /// Show Headscale's version, users and nodes, and which peer each user is.
     Status,
+    /// Print the policy Parallax gives Headscale, and say whether Headscale
+    /// has it. The daemon keeps it in place, over an empty policy or one
+    /// Parallax wrote.
+    Policy {
+        /// Replace a policy Parallax didn't write with this one. From then on
+        /// the daemon keeps it.
+        #[arg(long)]
+        take_over: bool,
+    },
+    /// Print Headscale's DNS settings for Tailscale devices, as Headscale
+    /// variables. Parallax's Headscale image loads them by itself; give them
+    /// to any other Headscale through its environment (an env file).
+    Dns,
 }
 
 #[derive(Subcommand)]
@@ -1199,6 +1216,36 @@ pub(crate) fn find_tailnet(config: &Config) -> Result<Option<Tailnet>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Keep Headscale's policy ([`parallax_core::headscale::keep_policy`]).
+pub(crate) fn keep_policy(
+    config: &Config,
+    wanted: &str,
+    take_over: bool,
+) -> Result<parallax_core::headscale::PolicyState, String> {
+    let api = headscale::Api::new(&config.server, owner::ConfigFiles::default());
+    parallax_core::headscale::keep_policy(&config.server.headscale, &api, wanted, take_over)
+        .map_err(|e| e.to_string())
+}
+
+/// Write `contents` to `path` unless it holds them already: into a file
+/// beside it, then renamed over it, so a reader never sees half of it.
+/// True if it wrote.
+pub(crate) fn write_if_changed(path: &Path, contents: &str) -> std::io::Result<bool> {
+    match std::fs::read(path) {
+        Ok(now) if now == contents.as_bytes() => return Ok(false),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("not a file name"))?;
+    let tmp = path.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(true)
+}
+
 /// What one look at the subnet router did and found.
 pub(crate) struct RouterLook {
     /// What was done, one line each.
@@ -1652,10 +1699,12 @@ fn run() -> anyhow::Result<()> {
         Command::Daemon {
             out,
             reconcile_every,
+            headscale_env,
         } => daemon::run(daemon::Options {
             db: ctx.db,
             socket: ctx.socket,
             tailscale_socket: ctx.tailscale_socket,
+            headscale_env,
             out: out.out,
             reconcile_every: Duration::from_secs(reconcile_every.max(1)),
         })?,
@@ -1709,6 +1758,71 @@ fn run() -> anyhow::Result<()> {
             for line in parallax_core::headscale::status(&config, &api)? {
                 outln!("{line}")?;
             }
+        }
+        Command::Headscale {
+            command: HeadscaleCommand::Policy { take_over },
+        } => {
+            let (config, learned) = ctx.load_for_generation()?;
+            let model = model_for(&config, today(), &learned)?;
+            print_warnings(&model.name_problems());
+            let wanted = generate::headscale::policy(&model);
+            out!("{wanted}")?;
+            let api = headscale::Api::new(&config.server, ctx.config_files());
+            let server = &config.server.headscale;
+            let state = if take_over {
+                // The policy follows the firewall, never ahead of it: with a
+                // daemon, only while its last apply (of this configuration) worked.
+                if let Some(Reply::Status {
+                    apply_error: Some(e),
+                    ..
+                }) = ctx.ask(&Request::Status)?
+                {
+                    bail!("the daemon's last apply failed, so this configuration isn't in effect and its policy would run ahead of the firewall: {e}");
+                }
+                parallax_core::headscale::keep_policy(server, &api, &wanted, true)?
+            } else {
+                let live = parallax_core::headscale::policy(server, &api)?;
+                if live.trim().is_empty() {
+                    eoutln!(
+                        "Headscale at {} has no policy yet, so every Tailscale device reaches every other; the daemon writes this one within {} seconds",
+                        server.server_url,
+                        parallax_core::headscale::POLL_SECONDS
+                    );
+                    return Ok(());
+                }
+                match (
+                    live == wanted,
+                    parallax_core::headscale::policy_is_ours(&live),
+                ) {
+                    (true, _) => parallax_core::headscale::PolicyState::InPlace,
+                    (false, true) => parallax_core::headscale::PolicyState::Written,
+                    (false, false) => parallax_core::headscale::PolicyState::NotOurs,
+                }
+            };
+            eoutln!(
+                "{}",
+                match (state, take_over) {
+                    (parallax_core::headscale::PolicyState::InPlace, _) =>
+                        format!("Headscale at {} has this policy", server.server_url),
+                    (_, true) => format!("wrote it to Headscale at {}", server.server_url),
+                    (parallax_core::headscale::PolicyState::Written, false) => format!(
+                        "Headscale at {} has an older one; the daemon writes this one within {} seconds",
+                        server.server_url,
+                        parallax_core::headscale::POLL_SECONDS
+                    ),
+                    (parallax_core::headscale::PolicyState::NotOurs, false) => format!(
+                        "Headscale at {} has a policy Parallax didn't write, so it's left alone: `parallax headscale policy --take-over` replaces it with this one",
+                        server.server_url
+                    ),
+                }
+            );
+        }
+        Command::Headscale {
+            command: HeadscaleCommand::Dns,
+        } => {
+            let config = ctx.load()?;
+            let model = resolve(&config)?;
+            out!("{}", generate::headscale::dns_env(&model))?;
         }
         Command::Export { peer, platform } => {
             // A Tailscale login needs only Headscale, not what generation does.
@@ -1871,6 +1985,11 @@ fn doctor(ctx: &Ctx) -> anyhow::Result<()> {
                 runner: &runner,
             };
             checks.push(parallax_core::subnet_router::check(&model, &ts, &api));
+        }
+        // With what names resolved to, as the daemon's policy has them.
+        if let Ok(model) = model_for(config, today(), learned) {
+            checks.push(parallax_core::headscale::check_policy(&model, &api));
+            checks.push(parallax_core::headscale::check_dns(&model, &api));
         }
     }
     let mut failed = 0;

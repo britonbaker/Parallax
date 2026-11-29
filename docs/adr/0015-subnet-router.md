@@ -113,5 +113,7 @@ operator's own Tailscale or Headscale objects (step 10, external mode).
 - The operator's own router needs their hands on every route change.
 - `tailscale up --reset` puts every setting back on login, so manual
   changes to Parallax's own router don't survive (by design).
+- *(Step 12, ADR 0017: the policy doesn't use `autoApprovers`; the API
+  approval here stays, since it also withdraws removed routes.)*
 - Tags, `autoApprovers` and the ACL policy (step 12) can later replace the
   API route approval; the ownership rule stays.

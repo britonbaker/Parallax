@@ -18,6 +18,8 @@ rand.workspace = true
 similar.workspace = true
 # Headscale's API replies (headscale.rs).
 serde_json.workspace = true
+# The ETag of Headscale's policy, for a write that holds only if it's unchanged.
+sha2.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
