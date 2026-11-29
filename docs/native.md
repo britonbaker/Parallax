@@ -264,7 +264,10 @@ suggests.
 Semantic versioning (`0.x` for now): a minor bump (`0.1.x` → `0.2.0`) can
 change the database schema or configuration; a patch bump does not. Migrations
 run automatically when the daemon starts and are one-way: an older binary
-refuses a database migrated by a newer one.
+refuses a database migrated by a newer one. Existing databases keep their
+stored `network.masquerade` values across upgrades, while hand-written TOML
+files that omit `masquerade` now default to `masquerade = true` (set
+`masquerade = false` explicitly before importing to keep routed mode).
 
 Before upgrading across a minor version, take a manual backup
 ([backup.md](backup.md)):

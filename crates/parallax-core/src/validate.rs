@@ -940,15 +940,19 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
         }
         let network = network_of_host(config, &s.host);
         if s.nginx_vhost {
-            if let Some(n) = network.filter(|n| n.masquerade) {
+            if s.is_proxied() {
+                warnings.push(format!(
+                    "{ctx}: nginx_vhost is set on a proxied service (hostnames); proxied requests connect from Parallax's HTTPS proxy rather than the peer's tunnel address regardless of masquerade (rely on the proxy or X-Forwarded-For)"
+                ));
+            } else if let Some(n) = network.filter(|n| n.masquerade) {
                 match &s.host {
                     Host::Ip(ip) if n.gateway_address == Some(*ip) => {}
                     Host::Ip(ip) => warnings.push(format!(
-                        "{ctx}: nginx_vhost is set on masqueraded network '{}'; nginx on {ip} will see the gateway address instead of the peer (no L7 identity)",
+                        "{ctx}: nginx_vhost is set on masqueraded network '{}'; nginx on {ip} will see the gateway's LAN address, so forwarded peers will match the LAN allow rule instead of their peer rules (use masquerade = false with router static routes, or hostnames with the HTTPS proxy)",
                         n.name
                     )),
                     Host::Name(name) => warnings.push(format!(
-                        "{ctx}: nginx_vhost is set on masqueraded network '{}'; unless '{name}' resolves to the gateway itself, nginx will see the gateway address instead of the peer (no L7 identity)",
+                        "{ctx}: nginx_vhost is set on masqueraded network '{}'; unless '{name}' resolves to the gateway itself, nginx will see the gateway's LAN address and forwarded peers will match the LAN allow rule instead of their peer rules (use masquerade = false with router static routes, or hostnames with the HTTPS proxy)",
                         n.name
                     )),
                 }
@@ -1958,7 +1962,7 @@ mod tests {
         assert!(
             has(
                 &warnings,
-                "service 'immich': nginx_vhost is set on masqueraded network 'home'; nginx on 192.168.1.5 will see the gateway address"
+                "service 'immich': nginx_vhost is set on masqueraded network 'home'; nginx on 192.168.1.5 will see the gateway's LAN address, so forwarded peers will match the LAN allow rule"
             ),
             "{warnings:?}"
         );
@@ -1978,7 +1982,7 @@ mod tests {
         assert!(!has(&warnings, "nginx_vhost"), "{warnings:?}");
 
         // nginx_vhost targeting a DNS name on a masqueraded network: warns since target host isn't fixed to gateway_address.
-        let mut named = other_host;
+        let mut named = other_host.clone();
         named.networks[0].gateway_address = Some(Ipv4Addr::new(192, 168, 1, 5));
         named.services[0].host = Host::Name("immich.mydomain.com".into());
         let (errors, warnings) = check(&named);
@@ -1987,6 +1991,20 @@ mod tests {
             has(
                 &warnings,
                 "service 'immich': nginx_vhost is set on masqueraded network 'home'; unless 'immich.mydomain.com' resolves to the gateway itself"
+            ),
+            "{warnings:?}"
+        );
+
+        // nginx_vhost on a proxied service (hostnames): warns about proxy source regardless of masquerade.
+        let mut proxied = other_host;
+        proxied.networks[0].masquerade = false;
+        proxied.services[0].hostnames = vec!["immich.mydomain.com".into()];
+        let (errors, warnings) = check(&proxied);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            has(
+                &warnings,
+                "service 'immich': nginx_vhost is set on a proxied service (hostnames)"
             ),
             "{warnings:?}"
         );

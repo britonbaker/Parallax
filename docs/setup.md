@@ -245,7 +245,10 @@ a `tailscale up --accept-routes` command for desktop/CLI login.
 Semantic versioning (`0.x` for now): a minor bump (`0.1.x` → `0.2.0`) can
 change the database schema or configuration; a patch bump (`0.1.0` → `0.1.1`)
 does not. Database migrations run automatically on startup and are one-way — an
-older binary refuses a database migrated by a newer one.
+older binary refuses a database migrated by a newer one. Existing databases keep
+their stored `network.masquerade` values across upgrades, while hand-written
+TOML files that omit `masquerade` now default to `masquerade = true` (set
+`masquerade = false` explicitly before importing to keep routed mode).
 
 Before upgrading across a minor version, take a manual backup so you can roll
 back if needed ([backup.md](backup.md)), and back up Headscale's data volume if
@@ -850,8 +853,14 @@ publicly trusted certificate for the name needs nothing more.
 
 ## nginx
 
-Include the generated snippets in vhosts when you run in routed mode
-(`masquerade = false`). `nginx/snippets/parallax-<grant>.conf` holds `allow`
+Include the generated snippets in vhosts when nginx sees real peer tunnel
+addresses — either in routed mode (`masquerade = false`) or when nginx runs on
+the gateway host itself (`gateway_address`). On another host behind a
+masqueraded network, nginx sees the gateway's LAN address instead, so forwarded
+peers match the LAN allow rule rather than their per-peer rules; for proxied
+services (`hostnames`), requests always connect from Parallax's HTTPS proxy
+regardless of `masquerade` (rely on the proxy or `X-Forwarded-For`).
+`nginx/snippets/parallax-<grant>.conf` holds `allow`
 lines for every peer with that grant;
 `nginx/snippets/parallax-service-<name>.conf` (for services marked
 `nginx_vhost = true`) holds every peer that reaches the service, the local LAN,
