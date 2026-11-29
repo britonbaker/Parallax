@@ -1,16 +1,18 @@
 //! Headscale's policy (HuJSON), from the grants (ADR 0017). Each Tailscale
-//! peer is a Headscale user (ADR 0016); its devices may send to what its
-//! tier reaches, as they address it (mapped where mapped), and to the DNS
-//! server. Nothing else: no `*`, no `autogroup:member`, no internet (Parallax
-//! is never an exit node). Headscale offers a device only the routes its
-//! rules reach into, so a guest's devices route only their grants through
-//! the gateway. The firewall stays the gate for what goes through it; the
-//! policy is the only gate between devices, which never pass the gateway.
+//! peer is a Headscale user (ADR 0016). Its devices may send into each route
+//! the subnet router advertises that their grants reach anything in, and to
+//! Parallax's DNS server and proxy; a user's own devices reach each other.
+//! Nothing else: no `*`, no `autogroup:member`, no internet (Parallax is
+//! never an exit node). Headscale offers a device only the routes its rules
+//! reach into, so a guest's devices send only those to the gateway. Within
+//! them the firewall stays the gate, hosts and ports, as for WireGuard, and
+//! logs what it drops; between devices, which never pass the gateway, the
+//! policy is the only one.
 
 use ipnet::Ipv4Net;
 
 use super::{Artifact, ArtifactKind};
-use crate::model::{DnsMode, PortRange, Proto, TransportKind};
+use crate::model::{DnsMode, TransportKind};
 use crate::validate::{Model, ReachKind};
 use crate::Result;
 
@@ -50,70 +52,69 @@ fn users<'p>(peers: impl Iterator<Item = &'p crate::model::Peer>) -> Vec<String>
     out
 }
 
-/// `tcp:445`, `udp:5000-5010`.
-fn ip(range: &PortRange) -> String {
-    let proto = match range.proto {
-        Proto::Tcp => "tcp",
-        Proto::Udp => "udp",
-    };
-    if range.first == range.last {
-        format!("{proto}:{}", range.first)
-    } else {
-        format!("{proto}:{}-{}", range.first, range.last)
-    }
-}
-
 fn entries(model: &Model<'_>) -> Vec<Entry> {
     let today = model.today();
+    let routes = crate::subnet_router::routes(model);
     let mut out = Vec::new();
     for tier in model.tiers() {
         let src = users(tier.peers.iter().copied().filter(|p| p.is_active(today)));
         if src.is_empty() {
             continue;
         }
-        // Destinations with the same ports share an entry, in rule order.
-        let mut by_ports: Vec<(Vec<String>, Vec<String>, Vec<String>)> = Vec::new();
-        for reach in model.reaches(&tier.clone()) {
-            // A port forward on the home's public IP and the internet are
-            // reached over the device's own internet, not the gateway.
-            let (ReachKind::Lan { ports, .. }, Some(dst)) = (&reach.kind, reach.client_net())
-            else {
-                continue;
-            };
-            let ip: Vec<String> = match ports {
-                None => vec!["*".to_string()],
-                Some(ports) => ports.iter().map(ip).collect(),
-            };
-            let dst = dst.to_string();
-            match by_ports.iter_mut().find(|(i, _, _)| *i == ip) {
-                Some((_, dsts, labels)) => {
-                    if !dsts.contains(&dst) {
-                        dsts.push(dst);
-                    }
-                    if !labels.contains(&reach.label) {
-                        labels.push(reach.label);
-                    }
+        // Each advertised route the tier reaches anything in, whole: hosts
+        // and ports are the firewall's, which also logs what it drops.
+        // A port forward on the home's public IP and the internet are
+        // reached over the device's own internet, not the gateway.
+        let reached: Vec<Ipv4Net> = model
+            .reaches(tier)
+            .iter()
+            .filter(|r| matches!(r.kind, ReachKind::Lan { .. }))
+            .filter_map(|r| r.client_net())
+            .collect();
+        let mut labels: Vec<String> = Vec::new();
+        let dst: Vec<String> = routes
+            .iter()
+            .filter(|route| {
+                reached
+                    .iter()
+                    .any(|n| route.contains(n) || n.contains(*route))
+            })
+            .map(|route| {
+                if let Some(n) = model
+                    .config()
+                    .networks
+                    .iter()
+                    .find(|n| n.client_subnet().trunc() == *route)
+                {
+                    labels.push(format!("network {}", n.name));
                 }
-                None => by_ports.push((ip, vec![dst], vec![reach.label])),
-            }
+                route.to_string()
+            })
+            .collect();
+        if dst.is_empty() {
+            continue;
         }
-        for (ip, dst, labels) in by_ports {
-            out.push(Entry {
-                comment: format!("{}: {}", tier.label(), labels.join(", ")),
-                src: src.clone(),
-                dst,
-                ip,
-            });
-        }
+        out.push(Entry {
+            comment: format!("grants {}: {}", tier.label(), labels.join(", ")),
+            src,
+            dst,
+            ip: vec!["*".into()],
+        });
     }
     let everyone = users(model.active_peers());
     if !everyone.is_empty() {
-        let port = model.server().dns.port;
+        let mut own: Vec<Ipv4Net> = [model.shim_address(), model.proxy_address()]
+            .into_iter()
+            .filter_map(|a| routes.iter().find(|r| r.contains(&a)).copied())
+            .collect();
+        own.sort();
+        own.dedup();
         out.push(Entry {
-            comment: "Parallax's DNS server, which answers each device for its own grants".into(),
+            comment: "Parallax's DNS server and proxy, which answer each device for its own grants"
+                .into(),
             src: everyone.clone(),
-            dst: vec![Ipv4Net::from(model.shim_address()).to_string()],
-            ip: vec![format!("tcp:{port}"), format!("udp:{port}")],
+            dst: own.iter().map(ToString::to_string).collect(),
+            ip: vec!["*".into()],
         });
         out.push(Entry {
             comment: "A user's own devices reach each other, as on any tailnet; no one else's"
@@ -140,8 +141,9 @@ fn list(items: &[String]) -> String {
 pub fn policy(model: &Model<'_>) -> String {
     let mut s = format!(
         "{MARKER} from its grants. Don't edit it here: Parallax puts it back.\n\
-         // Each Tailscale peer is a Headscale user. Its devices reach what its grants\n\
-         // reach, as they address it, and Parallax's DNS server. Nothing else is allowed.\n\
+         // Each Tailscale peer is a Headscale user. Its devices may send into the routes\n\
+         // its grants reach (Parallax's firewall checks hosts and ports there), to\n\
+         // Parallax's DNS server and proxy, and to each other. Nothing else is allowed.\n\
          {{\n  \"grants\": ["
     );
     let entries = entries(model);
@@ -326,5 +328,36 @@ mod tests {
         config.server.headscale.dns = DnsMode::None;
         let text = dns_env(&Model::resolve(&config, today()).unwrap());
         assert!(!text.contains("HEADSCALE_DNS_"), "{text}");
+    }
+
+    #[test]
+    fn a_user_gets_only_the_routes_its_grants_reach_into() {
+        let mut config = canonical_config();
+        let mut lab = config.networks[0].clone();
+        lab.name = "lab".into();
+        lab.subnet = "192.168.2.0/24".parse().unwrap();
+        lab.mapped_to = Some("198.18.2.0/24".parse().unwrap());
+        lab.domains = vec!["lab.mydomain.net".into()];
+        config.networks.push(lab);
+        // Family reaches one service on home; personal every network.
+        config.peers.push(tailscale("grandma", &["family"]));
+        config.peers.push(tailscale("owner", &["personal"]));
+        let text = policy_for(&config);
+        assert!(
+            text.contains(r#"{"src": ["grandma@"], "dst": ["198.18.1.0/24"], "ip": ["*"]}"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"{"src": ["owner@"], "dst": ["198.18.1.0/24", "198.18.2.0/24"], "ip": ["*"]}"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"{"src": ["grandma@", "owner@"], "dst": ["autogroup:self"], "ip": ["*"]}"#
+            ),
+            "{text}"
+        );
     }
 }
