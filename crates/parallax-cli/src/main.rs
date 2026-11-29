@@ -1184,8 +1184,11 @@ pub(crate) fn find_tailnet(config: &Config) -> Result<Option<Tailnet>, String> {
     }
     // Without a daemon (or in it): the configuration is this process's own.
     let api = headscale::Api::new(&config.server, owner::ConfigFiles::default());
-    parallax_core::headscale::nodes(&config.server.headscale, &api)
-        .map(|nodes| Some(parallax_core::headscale::tailnet(&nodes)))
+    let server = &config.server.headscale;
+    // The users too: a name two users share counts for neither.
+    let users = parallax_core::headscale::users(server, &api).map_err(|e| e.to_string())?;
+    parallax_core::headscale::nodes(server, &api)
+        .map(|nodes| Some(parallax_core::headscale::tailnet(&nodes, &users)))
         .map_err(|e| e.to_string())
 }
 
@@ -1735,6 +1738,7 @@ fn add_tailscale_peer(
 
     let api = headscale::Api::new(&config.server, ctx.config_files());
     let server = &config.server.headscale;
+    let mut created = false;
     match (parallax_core::headscale::existing_user(server, &api, user)?, existing) {
         (Some((_, nodes)), false) => bail!(
             "Headscale at {} already has a user '{user}' with {nodes} device(s); pass --existing to give it this peer's grants, or --user to pick another name",
@@ -1750,16 +1754,33 @@ fn add_tailscale_peer(
         (None, false) => {
             parallax_core::headscale::create_user(server, &api, user)?;
             eoutln!("created Headscale user '{user}'");
+            created = true;
         }
     }
 
-    let ((), saved) = ctx.update(|config| {
-        if config.peer(name).is_some() {
+    let saved = ctx.update(|latest| {
+        if latest.peer(name).is_some() {
             bail!("a peer named '{name}' already exists");
         }
-        config.peers.push(peer.clone());
+        // The user was looked at in this Headscale; another one's user of
+        // the same name is someone else.
+        if latest.server.headscale.server_url != server.server_url {
+            bail!(
+                "server.headscale.server_url changed to {} meanwhile",
+                latest.server.headscale.server_url
+            );
+        }
+        latest.peers.push(peer.clone());
         Ok(())
-    })?;
+    });
+    let ((), saved) = match saved {
+        Ok(saved) => saved,
+        Err(e) if created => bail!(
+            "{e:#}. Headscale user '{user}' at {} was created but no peer has it; check the configuration, then run this again with --existing",
+            server.server_url
+        ),
+        Err(e) => return Err(e),
+    };
     eoutln!(
         "added peer '{name}' (grants {}, tailscale, Headscale user {user})",
         if grants.is_empty() {

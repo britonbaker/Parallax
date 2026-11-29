@@ -345,10 +345,12 @@ impl Holders {
             let (Some(ts), Some(tailnet)) = (&p.tailscale, model.tailnet()) else {
                 continue;
             };
+            // The user too: a node that changed hands is another device.
             for (id, addr) in crate::headscale::nodes_of(tailnet, &ts.user) {
+                let user = tailnet.get(&id).map_or(0, |m| m.user_id);
                 held.entry(addr)
                     .or_default()
-                    .insert(format!("tailscale node {id}"));
+                    .insert(format!("tailscale node {id} of user {user}"));
             }
         }
         Holders(held)

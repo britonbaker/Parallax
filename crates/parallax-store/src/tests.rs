@@ -770,10 +770,11 @@ async fn templates_become_grants_with_the_same_access() {
         log: None,
         log_dns: None,
         transport: TransportKind::Tailscale,
-        enabled: true,
+        // Migration 0009: no node or address, the user of its own name,
+        // disabled until someone checks that user is theirs.
+        enabled: false,
         expires: None,
         wireguard: None,
-        // Migration 0009: no node or address, the user of its own name.
         tailscale: Some(TailscalePeer { user: "tv".into() }),
     });
     expected.server.headscale.dns = DnsMode::TunnelWide;

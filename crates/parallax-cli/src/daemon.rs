@@ -1606,7 +1606,7 @@ impl Engine {
                 Msg::Tailnet(asked, _) if asked != tailnet_inputs(&self.view.config) => {}
                 Msg::Tailnet(_, found) => {
                     if self.note_tailnet(found) {
-                        why.get_or_insert("Headscale gave a Tailscale node another address");
+                        why.get_or_insert("Headscale's users' nodes changed");
                     }
                 }
                 Msg::Shutdown { .. } => {}

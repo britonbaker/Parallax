@@ -363,11 +363,14 @@ pub fn approve_routes(
 }
 
 /// The nodes that can be peers: those with a user, no tags and an IPv4
-/// address.
-pub fn tailnet(nodes: &[Node]) -> Tailnet {
+/// address, whose user's name no other user in `users` has. A second user
+/// of the same name (possible with OIDC logins) may have no nodes at all,
+/// so the node list alone can't tell.
+pub fn tailnet(nodes: &[Node], users: &[User]) -> Tailnet {
+    let unique = |name: &str| users.iter().filter(|u| u.name == name).count() == 1;
     nodes
         .iter()
-        .filter(|n| n.tags.is_empty())
+        .filter(|n| n.tags.is_empty() && unique(&n.user))
         .filter_map(|n| {
             let member = Member {
                 user_id: n.user_id?,
@@ -388,6 +391,10 @@ pub fn changes(before: Option<&Tailnet>, after: &Tailnet) -> Vec<String> {
         let (user, address) = (&m.user, m.address);
         match before.get(id) {
             Some(old) if old == m => {}
+            Some(old) if old.user_id == m.user_id && old.user != m.user => lines.push(format!(
+                "Headscale node {id}: its user {} is now called {user}",
+                old.user
+            )),
             Some(old) if old.user_id != m.user_id => lines.push(format!(
                 "Headscale node {id} moved from user {} to user {user}, at {address}",
                 old.user
@@ -736,7 +743,7 @@ mod tests {
             "v0.29.1-0.20261125200334-d9bf885c4911"
         );
         assert_eq!(
-            tailnet(&nodes),
+            tailnet(&nodes, &sister()),
             Tailnet::from([(1, member(1, "sister", Ipv4Addr::new(100, 64, 0, 1)))])
         );
     }
@@ -747,7 +754,7 @@ mod tests {
         let api = FakeHeadscale::new().reply("/api/v1/node", 200, &body);
         let nodes = nodes(&server(), &api).unwrap();
         assert_eq!(nodes[0].address, None);
-        assert!(tailnet(&nodes).is_empty());
+        assert!(tailnet(&nodes, &sister()).is_empty());
     }
 
     #[test]
@@ -760,7 +767,10 @@ mod tests {
             (nodes[0].id, nodes[0].user.as_str(), nodes[0].user_id),
             (1, "", None)
         );
-        assert!(tailnet(&nodes).is_empty(), "no user: never a peer");
+        assert!(
+            tailnet(&nodes, &sister()).is_empty(),
+            "no user: never a peer"
+        );
     }
 
     #[test]
@@ -769,7 +779,27 @@ mod tests {
         let api = FakeHeadscale::new().reply("/api/v1/node", 200, &body);
         let nodes = nodes(&server(), &api).unwrap();
         assert_eq!(nodes[0].tags, vec!["tag:server"]);
-        assert!(tailnet(&nodes).is_empty());
+        assert!(tailnet(&nodes, &sister()).is_empty());
+    }
+
+    /// The users in [`USERS`].
+    fn sister() -> Vec<User> {
+        vec![User {
+            id: 1,
+            name: "sister".into(),
+        }]
+    }
+
+    #[test]
+    fn a_name_another_user_shares_has_no_nodes_even_if_that_one_has_none() {
+        let api = FakeHeadscale::new().reply("/api/v1/node", 200, NODES);
+        let nodes = nodes(&server(), &api).unwrap();
+        let mut users = sister();
+        users.push(User {
+            id: 2,
+            name: "sister".into(),
+        });
+        assert!(tailnet(&nodes, &users).is_empty());
     }
 
     fn member(user_id: u64, user: &str, address: Ipv4Addr) -> Member {
@@ -864,6 +894,14 @@ mod tests {
             ]
         );
         assert!(changes(Some(&after), &after).is_empty());
+        let renamed = Tailnet::from([(1, member(4, "granny", a))]);
+        assert_eq!(
+            changes(
+                Some(&Tailnet::from([(1, member(4, "grandma", a))])),
+                &renamed
+            ),
+            vec!["Headscale node 1: its user grandma is now called granny"]
+        );
     }
 
     /// The canonical scenario plus a Tailscale peer that is Headscale user

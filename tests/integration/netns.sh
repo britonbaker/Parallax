@@ -1352,10 +1352,12 @@ PY
     HS_USER=$(hs_api GET /api/v1/user | python3 -c '
 import json, sys
 print(next(u["id"] for u in json.load(sys.stdin)["users"] if u["name"] == "family"))')
-    # A user that exists already is never taken without --existing.
-    inns gw $P peer add twin --transport tailscale --grant family --user family > /dev/null 2> "$WORK/ts-twin.err" \
+    # Someone else's user in the same Headscale, which no peer has: never taken
+    # without --existing.
+    STRANGER=$(hs_api POST /api/v1/user '{"name":"stranger"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["user"]["id"])')
+    inns gw $P peer add strangers --transport tailscale --grant family --user stranger > /dev/null 2> "$WORK/ts-twin.err" \
         && fail "(u) peer add took an existing Headscale user without --existing"
-    grep -q "already has a user 'family' with 0 device(s); pass --existing" "$WORK/ts-twin.err" \
+    grep -q "already has a user 'stranger' with 0 device(s); pass --existing" "$WORK/ts-twin.err" \
         || { cat "$WORK/ts-twin.err"; fail "(u) peer add did not say the user exists"; }
     ts_node() { # name, socket dir: a userspace tailscaled in the gateway's namespace
         mkdir -p "$HS/$1"
@@ -1401,14 +1403,20 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a))' "$1"
     wait_set "$LAPTOP_IP" in || fail "(u) the laptop, the user's second device, never reached the firewall"
     in_set "$NODE_IP" || fail "(u) the tablet lost its access when the laptop joined"
     # Someone else's device in the same tailnet gets nothing.
-    STRANGER=$(hs_api POST /api/v1/user '{"name":"stranger"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["user"]["id"])')
     S_AUTH=$(hs_api POST /api/v1/preauthkey "{\"user\":\"$STRANGER\",\"reusable\":false,\"expiration\":\"2099-01-01T00:00:00Z\"}" \
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["preAuthKey"]["key"])')
     ts_node stranger
     printf '%s' "$S_AUTH" | inns gw timeout 30 "$TAILSCALE" --socket="$HS/stranger/sock" up --login-server=http://127.0.0.1:18080 \
         --auth-key=file:/dev/stdin --hostname=stranger >/dev/null 2>&1 || { tail -20 "$HS/stranger.log"; fail "(u) the stranger did not log in"; }
-    read -r _ STRANGER_IP < <(node_ip stranger)
-    sleep 12
+    read -r STRANGER_NODE STRANGER_IP < <(node_ip stranger)
+    # Once the daemon has seen it, and applied what it saw.
+    for _ in $(seq 40); do
+        $P status | grep "^Headscale node $STRANGER_NODE: user stranger, $STRANGER_IP$" >/dev/null && break
+        sleep 0.5
+    done
+    $P status | grep "^Headscale node $STRANGER_NODE: user stranger, $STRANGER_IP$" >/dev/null \
+        || { $P status; fail "(u) the daemon never saw the stranger's device"; }
+    sleep 2
     in_set "$STRANGER_IP" && fail "(u) another Headscale user's device got the peer's access"
     inns gw $P headscale status > "$WORK/hs-status"
     grep -q "^user family (id $HS_USER): peer family-devices, 2 nodes$" "$WORK/hs-status" \
@@ -1416,6 +1424,14 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a))' "$1"
         && grep -q "^user stranger (id $STRANGER): no peer, 1 node$" "$WORK/hs-status" \
         || { cat "$WORK/hs-status"; fail "(u) headscale status did not show the users and their nodes"; }
     $P status | grep "^Headscale node $NODE: user family, $NODE_IP$" >/dev/null || { $P status; fail "(u) the daemon's status lacks the node"; }
+    # Taken with --existing, the user's device gets the grant; removed, it loses it.
+    inns gw $P peer add strangers --transport tailscale --grant family --user stranger --existing > /dev/null 2> "$WORK/ts-adopt.err" \
+        || { cat "$WORK/ts-adopt.err"; fail "(u) peer add --existing did not take the stranger's user"; }
+    grep -q "Headscale user 'stranger' exists with 1 device(s)" "$WORK/ts-adopt.err" \
+        || { cat "$WORK/ts-adopt.err"; fail "(u) peer add --existing did not say how many devices the user has"; }
+    wait_set "$STRANGER_IP" in || fail "(u) the adopted user's device never got the grant"
+    $P peer remove strangers > /dev/null 2>&1 || fail "(u) could not remove the adopted peer"
+    wait_set "$STRANGER_IP" out || fail "(u) the removed peer's device kept the grant"
     HS_PID=$(cat "$HS/headscale.pid")
     kill "$HS_PID"
     # Gone before the restart below, so that one can't be answered by this one.
@@ -1428,11 +1444,11 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a))' "$1"
     wait_set "$NODE_IP" out || fail "(u) a deleted node kept its peer's access"
     in_set "$LAPTOP_IP" || fail "(u) deleting the tablet took the laptop's access too"
     # Back to one device of the user (the phone in (w)), none of the stranger's.
-    for n in "$LAPTOP" "$(node_ip stranger | cut -d' ' -f1)"; do
+    for n in "$LAPTOP" "$STRANGER_NODE"; do
         hs_api DELETE "/api/v1/node/$n" >/dev/null || fail "(u) could not delete node $n"
     done
     wait_set "$LAPTOP_IP" out || fail "(u) the deleted laptop kept its access"
-    pass "(u) a Tailscale peer is a Headscale user: peer add creates it and prints a key, peer register approves an app login, every device of it gets the grant and nobody else's does, kept while Headscale is down, lost with the node"
+    pass "(u) a Tailscale peer is a Headscale user: peer add creates it and prints a key, peer register approves an app login, every device of it gets the grant and nobody else's does unless taken with --existing, kept while Headscale is down, lost with the node"
 
     # (w) The subnet router. Parallax's own tailscaled (kernel tun, as the image
     # and parallax-tailscaled.service run it), logged out; the daemon logs it in,
