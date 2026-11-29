@@ -26,7 +26,7 @@ Names need two pieces:
 | WireGuard, Linux systemd-resolved | native  | `PostUp = resolvectl dns %i <shim>; resolvectl domain %i ~zone`, `PreDown = resolvectl revert %i` |
 | WireGuard, macOS                | via OS    | comment recipe: `/etc/resolver/<zone>` with `nameserver <shim>` |
 | WireGuard, Windows              | via OS    | comment recipe: `Add-DnsClientNrptRule -Namespace ".zone" -NameServers "<shim>"` |
-| WireGuard, iOS/Android official app | **no** | `DNS = <shim>` tunnel-wide; the shim answers other names only with `dns.public` |
+| WireGuard, iOS/Android official app | **no** | `DNS = <shim>` tunnel-wide; the shim answers other names only with `public_dns` |
 | Tailscale                       | native    | Headscale pushes per-zone restricted nameservers; the client resolver does the split on every OS, including phones and Apple TV (Android through its on-device resolver) |
 
 The macOS and Windows recipes change system-wide settings that outlive the

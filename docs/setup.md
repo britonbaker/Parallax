@@ -69,11 +69,17 @@ to both.
   sudo ufw allow in on tailscale0 to <DNS address, e.g. 10.8.0.1> port 53 proto udp
   sudo ufw allow in on tailscale0 to <DNS address, e.g. 10.8.0.1> port 53 proto tcp
   sudo ufw allow in on tailscale0 to <proxy address, e.g. 10.8.0.1> port 8443 proto tcp
+
+  # Forwarded traffic from tunnels to each LAN interface (needed when ufw's default routed policy is deny)
+  sudo ufw route allow in on wg0 out on <LAN interface, e.g. eth0>
+  sudo ufw route allow in on tailscale0 out on <LAN interface, e.g. eth0>
   ```
 
-  If you run Headscale with embedded DERP on the same host, also allow
-  `3478/udp` (STUN) and whatever port your reverse proxy listens on for
-  Headscale HTTPS.
+  If you also grant `internet` to any peers, add the same `ufw route allow`
+  rules out your WAN interface. Parallax's own nftables table still enforces
+  each peer's grants on every forwarded packet. If you run Headscale with
+  embedded DERP on the same host, also allow `3478/udp` (STUN) and whatever
+  port your reverse proxy listens on for Headscale HTTPS.
 
   The DNS server and the HTTPS proxy run in the host network namespace, so
   `ufw` sees their tunnel traffic as incoming to the host. TCP carries DNS
@@ -133,13 +139,15 @@ sudo docker compose run --rm headscale check config -f /etc/headscale/config.yam
 
 ### 2. Start Headscale, create its API key, and start Parallax
 
-Bring Headscale up first so you can mint the API key Parallax needs:
+From the `docker/` directory, bring Headscale up first, wait until it answers,
+mint the API key Parallax needs (checking that a key was printed before writing
+the file), and then start Parallax:
 
 ```sh
-cd docker
 sudo docker compose up -d headscale
-sudo docker compose exec headscale headscale apikeys create --expiration 365d \
-    | sudo sh -c 'umask 077; cat > config/headscale-api.key'
+until sudo docker compose exec headscale headscale users list >/dev/null 2>&1; do sleep 1; done
+key=$(sudo docker compose exec headscale headscale apikeys create --expiration 365d | tail -n 1)
+test -n "$key" && printf '%s\n' "$key" | sudo sh -c 'umask 077; cat > config/headscale-api.key'
 sudo docker compose up -d parallax
 sudo docker compose logs -f parallax
 ```
@@ -201,7 +209,7 @@ accepts the device as soon as the command returns. Use `--platform` with
 **Tailscale (phones, tablets, TVs, desktops):**
 
 ```sh
-sudo docker compose exec parallax parallax peer add sister-phone --transport tailscale --grant family
+sudo docker compose exec parallax parallax peer add grandma --transport tailscale --grant family
 ```
 
 That creates a Headscale user of the same name (`--user` picks another) and
@@ -214,21 +222,21 @@ a `tailscale up --accept-routes` command for desktop/CLI login.
   it on the gateway:
 
   ```sh
-  sudo docker compose exec parallax parallax peer register sister-phone hskey-authreq-0123456789abcdef01234567
+  sudo docker compose exec parallax parallax peer register grandma hskey-authreq-0123456789abcdef01234567
   ```
 
-- **Apple TV (tvOS):** Apple TV has no browser for the interactive
-  `peer register` flow. Instead, generate a single-use pre-auth key on the
-  gateway:
+- **Apple TV (tvOS):** generate a single-use pre-auth key on the gateway (for
+  example for a `living-room-tv` peer, or another device under an existing
+  Tailscale peer):
 
   ```sh
-  sudo docker compose exec parallax parallax export sister-phone
+  sudo docker compose exec parallax parallax export living-room-tv
   ```
 
-  Then on the Apple TV, open **Settings → Apps → Tailscale → Alternate
-  Coordination Server URL**, enter your Headscale `server_url`, open the
-  Tailscale app, and sign in with that pre-auth key. tvOS accepts Parallax's
-  advertised mapped routes and split DNS automatically.
+  On the Apple TV, open **Settings → Apps → Tailscale → Alternate Coordination
+  Server URL**, enter your Headscale `server_url`, open the Tailscale app, and
+  sign in with that pre-auth key. tvOS accepts Parallax's advertised mapped
+  routes and split DNS automatically.
 
 ## Upgrading (Docker)
 
@@ -238,7 +246,8 @@ does not. Database migrations run automatically on startup and are one-way — a
 older binary refuses a database migrated by a newer one.
 
 Before upgrading across a minor version, take a manual backup so you can roll
-back if needed ([backup.md](backup.md)):
+back if needed ([backup.md](backup.md)), and back up Headscale's data volume if
+you may also roll back `parallax-headscale`:
 
 ```sh
 cd docker
@@ -250,16 +259,16 @@ share a version because Parallax's Headscale client targets that pinned
 Headscale build):
 
 - **Using released GHCR images:** if you pinned `PARALLAX_VERSION` in
-  `docker/.env`, update it to the new version, then pull and recreate:
+  `docker/.env`, update it to the new version, then pull and recreate (from
+  `docker/`):
 
   ```sh
-  cd docker
   sudo docker compose pull
   sudo docker compose up -d
   ```
 
-- **Building from a git checkout:** pull the repo, then rebuild and recreate
-  with `compose.build.yml`:
+- **Building from a git checkout:** from the repository root, pull the repo,
+  then rebuild and recreate with `compose.build.yml`:
 
   ```sh
   git pull --ff-only
@@ -267,8 +276,8 @@ Headscale build):
   sudo docker compose -f compose.yml -f compose.build.yml up -d --build
   ```
 
-  Note that plain `docker compose up -d --build` without `-f compose.build.yml`
-  pulls from GHCR instead of building locally.
+  Plain `docker compose up -d --build` without `-f compose.build.yml` does not
+  build from your checkout (it only pulls missing GHCR images).
 
 After the containers start, check the logs and run `doctor` and `status`:
 
@@ -277,9 +286,25 @@ sudo docker compose exec parallax parallax doctor
 sudo docker compose exec parallax parallax status
 ```
 
-To roll back a minor upgrade, stop the stack, restore the pre-upgrade backup on
-the previous `PARALLAX_VERSION` ([backup.md](backup.md#restore)), and start it
-again.
+To roll back a minor upgrade, stop the stack, switch `PARALLAX_VERSION` in
+`docker/.env` back to the previous release, move the migrated `parallax.db*`
+files aside inside `parallax-state` (an older binary refuses to open a migrated
+database), restore the pre-upgrade backup offline, and start the stack again:
+
+```sh
+sudo docker compose down
+# set PARALLAX_VERSION in docker/.env back to the previous version, then:
+sudo docker compose run --rm --no-deps --entrypoint sh parallax -c \
+    'mkdir -p /var/lib/parallax/pre-rollback && mv /var/lib/parallax/parallax.db* /var/lib/parallax/pre-rollback/'
+sudo docker compose run --rm --no-deps parallax backup restore /var/lib/parallax/backups/parallax-backup-<time>.tar
+sudo docker compose up -d
+```
+
+A restore leaves `logs.db` alone: if the newer release migrated `logs.db` too,
+the older daemon logs a warning and runs with activity logging off until
+`logs.db*` is moved aside. Changing `PARALLAX_VERSION` back also downgrades
+`parallax-headscale`; restore your separate Headscale backup before `up -d` if
+Headscale's database changed.
 
 ## Rootful Docker, not rootless
 
@@ -332,7 +357,7 @@ fails ("no database at ..."); the host checks still run.
 | configuration | there's no database yet, or the configuration in it is invalid | import one ([Quick start](#quick-start-docker)), or fix the listed errors with `parallax config edit` |
 | user namespace | running under rootless Docker or `userns-remap` | use a rootful daemon (above) |
 | CAP_NET_ADMIN | the container lacks the capability; or, not running as root, it isn't ambient, so `nft`, `ip` and `wg` start without it | `cap_add: [NET_ADMIN]`; natively, `AmbientCapabilities=` as in `packaging/systemd/parallax.service` |
-| CAP_NET_BIND_SERVICE | the DNS or proxy port is below `net.ipv4.ip_unprivileged_port_start` and the capability is missing (only checked then) | run as root, or use the native unit's capabilities |
+| CAP_NET_BIND_SERVICE | the DNS, proxy or WireGuard listen port is below `net.ipv4.ip_unprivileged_port_start` and the capability is missing (only checked then) | run as root, or use the native unit's capabilities |
 | CAP_NET_RAW (`iptables-nft` backend only) | the capability is missing, or, not running as root, it isn't ambient; `iptables-restore` needs it to look up ipsets | Docker grants it by default; natively, the drop-in in [native.md](native.md#the-iptables-nft-backend) |
 | ip_forward | `net.ipv4.ip_forward` is 0 | `/etc/sysctl.d/` (above) |
 | tools | `nft`, `wg` or `ip` is missing; for `iptables-nft`, `iptables`, `iptables-restore` or `ipset` is missing, or `iptables` is the legacy variant | the image ships them; natively, install them (and `update-alternatives --set iptables /usr/sbin/iptables-nft`) |
@@ -340,12 +365,12 @@ fails ("no database at ..."); the host checks still run.
 | wireguard | a WireGuard interface can't be created | `/etc/modules-load.d/` (above) |
 | NETMAP | the kernel or `nft` rejects prefix NAT (`nftables` backend only) | a newer kernel or nftables |
 | backups (warns) | automatic backups are off, the directory isn't writable, no passphrase is set, or unencrypted backups go to a network filesystem | [backup.md](backup.md) |
-| byte counts (warns; only when a peer logs at `detailed`) | `net.netfilter.nf_conntrack_acct` is 0 | [logging.md](logging.md) |
+| byte counts (warns; when `server.logs.level = "detailed"` or any enabled peer logs at `detailed`) | `net.netfilter.nf_conntrack_acct` is 0 | [logging.md](logging.md) |
 | public IP (warns; only when a peer has `internet` without `all_networks`) | the home's public IP couldn't be determined yet | [The home's public IP](#the-homes-public-ip-guests-with-internet) |
-| headscale (warns; when Headscale is configured) | Headscale's API is unreachable or the API key is missing/expired | [Headscale](#headscale) |
-| headscale policy (warns) | Headscale holds a non-Parallax policy or isn't in `policy.mode: database` | `parallax headscale policy --take-over` or `config.yaml` ([Headscale's policy](#headscales-policy)) |
+| headscale (warns; while any peer uses Tailscale) | Headscale's API is unreachable or the API key is missing/expired | [Headscale](#headscale) |
+| headscale policy (warns) | Headscale holds a non-Parallax policy, isn't in `policy.mode: database`, or a user's own subnet route overlaps Parallax's routes and was left out | `parallax headscale policy --take-over` or `config.yaml` ([Headscale's policy](#headscales-policy)) |
 | headscale dns (warns) | Headscale's live DNS settings don't match `server.headscale.dns` | check `headscale-dns` volume or `parallax headscale dns` ([DNS for Tailscale devices](#dns-for-tailscale-devices)) |
-| headscale features (warns) | MagicDNS/zone clash, or a user's own subnet router route overlaps Parallax's routes | [Tailscale's own features](#tailscales-own-features) |
+| headscale features (warns) | MagicDNS/zone clash (also reports MagicDNS, certificates and Taildrop state) | [Tailscale's own features](#tailscales-own-features) |
 | tailscale router (warns) | the subnet router isn't logged in, or its advertised/approved routes don't match | [The subnet router](#the-subnet-router) |
 
 ## Choosing the endpoint
@@ -466,9 +491,9 @@ parallax grant show                          # every grant, its rules, who has i
 
 Rules are written `all_networks`, `internet`, `public_dns`, `network:<name>`,
 `service:<name>` or `host:<address or name>[:<ports>]`, ports as `ufw` writes
-them. With the daemon running, the firewall, WireGuard and Headscale policy are
-updated by the time the command returns, and the DNS server and HTTPS proxy
-reload right after; without it, run `parallax apply`. Adding what's already
+them. With the daemon running, the firewall and WireGuard are updated by the
+time the command returns, and the DNS server, HTTPS proxy and Headscale policy
+follow right after; without it, run `parallax apply`. Adding what's already
 there does nothing and says so; removing a rule or detaching a grant that
 isn't there is refused, since a typo would otherwise leave the access in
 place. `grant remove` asks for `--force` while anyone has the grant. Renaming
@@ -575,8 +600,8 @@ with an admin API key. Create one and put it where
 which is `docker/config/` on the host):
 
 ```sh
-sudo docker compose exec headscale headscale apikeys create --expiration 365d \
-    | sudo sh -c 'umask 077; cat > config/headscale-api.key'
+key=$(sudo docker compose exec headscale headscale apikeys create --expiration 365d | tail -n 1)
+test -n "$key" && printf '%s\n' "$key" | sudo sh -c 'umask 077; cat > config/headscale-api.key'
 ```
 
 A key expires (90 days without `--expiration`); Parallax then keeps the
@@ -607,10 +632,9 @@ with it. `parallax export grandma` prints a fresh one.
   parallax peer register grandma hskey-authreq-0123456789abcdef01234567
   ```
 
-- **Apple TV (tvOS):** tvOS has no browser for `peer register`. Generate a
-  single-use key with `parallax export <peer>`, set **Settings → Apps →
-  Tailscale → Alternate Coordination Server URL** to your `server_url`, and
-  sign in with the key in the Tailscale app.
+- **Apple TV (tvOS):** generate a single-use key with `parallax export <peer>`,
+  set **Settings → Apps → Tailscale → Alternate Coordination Server URL** to
+  your `server_url`, and sign in with that key in the Tailscale app.
 
 To give grants to a Headscale user that exists already (one you made before, or
 one whose devices are logged in), add `--existing`; without it, `peer add`

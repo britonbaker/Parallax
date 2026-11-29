@@ -79,7 +79,17 @@ configuration changes while you're looking at the diff, nothing is restored
 either: run it again.
 
 If the database is damaged and won't open, move `parallax.db*` aside and
-restore as on a fresh install (below).
+restore offline: in Docker, follow the fresh-install command below; natively,
+stop `parallax` and run the restore as the `parallax` user (since
+`/var/lib/parallax` already belongs to `parallax`, root refuses to open it
+while the daemon is stopped):
+
+```sh
+sudo systemctl stop parallax
+sudo -u parallax sh -c 'mkdir -p /var/lib/parallax/damaged && mv /var/lib/parallax/parallax.db* /var/lib/parallax/damaged/'
+sudo -u parallax parallax backup restore /var/lib/parallax/backups/parallax-backup-20261124T153000Z.tar
+sudo systemctl start parallax
+```
 
 A backup from an older Parallax is brought up to date as it's restored. One
 from a newer Parallax is refused, naming the version needed.
@@ -104,7 +114,10 @@ sudo parallax backup restore ~/parallax-backup-20261124T153000Z.tar
 sudo systemctl enable --now parallax
 ```
 
-It asks for the passphrase and saves it again for the next backups.
+It asks for the passphrase and saves it again for the next backups. If you use
+Tailscale peers, also restore or recreate `/etc/parallax/headscale-api.key`
+(see below and [setup.md](setup.md#headscale)) before expecting Tailscale
+grants to sync.
 
 ## Before an upgrade
 
@@ -140,13 +153,22 @@ still need the old one.
   would keep who-went-where records past `server.logs.keep`, in every copy
   of it, and they aren't needed to rebuild the gateway. A restore leaves
   the current `logs.db` alone.
+- **The Headscale API key** (`/etc/parallax/headscale-api.key`): the restored
+  configuration keeps the path, not the key file. After a fresh-machine
+  restore, restore that file or mint a new key with `headscale apikeys create`
+  ([setup.md](setup.md#headscale)) so Tailscale devices receive their grants.
+- **The subnet router's Tailscale state** (`tailscale-state` Docker volume or
+  `/var/lib/parallax-tailscale` natively): if not restored, Parallax logs in a
+  fresh router node on start; remove any stale router node in Headscale
+  (`headscale nodes delete`).
 - **Headscale's own data** (`headscale-data` volume and
   `docker/headscale/config.yaml`): Parallax does not pack Headscale's files
-  into its backup archive yet. Back up `/var/lib/headscale/db.sqlite` (while
-  Headscale is stopped, or with `sqlite3 db.sqlite ".backup ..."`) together
-  with `noise_private.key`, `derp_server_private.key` (when embedded DERP is
-  on), and `config.yaml`. Losing `noise_private.key` forces every Tailscale
-  device to log in again.
+  into its backup archive yet. Stop Headscale before copying
+  `/var/lib/headscale/db.sqlite` (or take a consistent copy from the host with
+  `sqlite3 db.sqlite ".backup ..."`; the `parallax-headscale` image does not
+  include `sqlite3`) together with `noise_private.key`,
+  `derp_server_private.key` (when embedded DERP is on), and `config.yaml`.
+  Losing `noise_private.key` forces every Tailscale device to log in again.
 
 ## Opening one by hand
 

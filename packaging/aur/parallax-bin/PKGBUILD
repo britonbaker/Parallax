@@ -32,10 +32,11 @@ noextract=(
   "parallax-${pkgver}-linux-amd64"
   "parallax-${pkgver}-linux-arm64"
 )
-# Update with real hashes from SHA256SUMS and v${pkgver}.tar.gz after cutting v${pkgver} (docs/releasing.md).
-sha256sums=('SKIP' 'SKIP')
-sha256sums_x86_64=('SKIP')
-sha256sums_aarch64=('SKIP')
+# Populated with real SHA-256 hashes from SHA256SUMS and v${pkgver}.tar.gz once v${pkgver} is published (docs/releasing.md).
+# Intentionally fails closed instead of using SKIP so makepkg never installs an unverified download.
+sha256sums=('REPLACE_WITH_SHA256_AFTER_RELEASE' 'REPLACE_WITH_SHA256_AFTER_RELEASE')
+sha256sums_x86_64=('REPLACE_WITH_SHA256_AFTER_RELEASE')
+sha256sums_aarch64=('REPLACE_WITH_SHA256_AFTER_RELEASE')
 
 package() {
   local bin_arch

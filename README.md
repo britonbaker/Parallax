@@ -58,7 +58,7 @@ What works today:
   activity logging into a separate `logs.db` covering WireGuard, Tailscale
   devices, the proxy and DNS (`docs/logging.md`), rootful Docker images
   (`docs/setup.md`), and native unprivileged systemd packages for
-  Debian/Ubuntu, Arch and the AUR (`docs/native.md`).
+  Debian/Ubuntu, Arch and an AUR `PKGBUILD` (`docs/native.md`).
 
 ## Where it's going
 
