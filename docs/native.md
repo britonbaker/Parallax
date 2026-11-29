@@ -33,13 +33,27 @@ gh attestation verify parallax_<version>-1_amd64.deb --repo ninbura/Parallax
 sudo apt install ./parallax_<version>-1_amd64.deb
 ```
 
-**Arch:**
+**Arch (prebuilt package from GitHub Releases):**
 
 ```sh
 sudo pacman -U parallax-<version>-1-x86_64.pkg.tar.zst
 ```
 
-Either one installs:
+**Arch (AUR `PKGBUILD`, `parallax-bin`):**
+
+`packaging/aur/parallax-bin/` ships a `PKGBUILD` that installs the same static
+release binary, systemd units, sysusers/tmpfiles/sysctl configs and license
+files (with licenses placed under `/usr/share/licenses/parallax-bin/`). Its
+`sha256sums*` arrays are populated from each release's `SHA256SUMS` once
+published ([releasing.md](releasing.md)). Build and install it with `makepkg`
+(or your AUR helper once published):
+
+```sh
+cd packaging/aur/parallax-bin
+makepkg -si
+```
+
+Each package installs:
 
 | Path | What |
 |---|---|
@@ -247,9 +261,69 @@ suggests.
 
 ## Upgrading and removing
 
-Install the new package the same way. On Debian and Ubuntu a running
-service restarts onto the new binary. On Arch, restart it yourself:
-`sudo systemctl restart parallax` (which restarts `parallax-tailscaled` too).
+Semantic versioning (`0.x` for now): a minor bump (`0.1.x` → `0.2.0`) can
+change the database schema or configuration; a patch bump does not. Migrations
+run automatically when the daemon starts and are one-way: an older binary
+refuses a database migrated by a newer one.
+
+Before upgrading across a minor version, take a manual backup
+([backup.md](backup.md)):
+
+```sh
+sudo parallax backup create
+```
+
+Verify the new package with `gh attestation verify` or `SHA256SUMS`
+([releasing.md](releasing.md)), then install it:
+
+- **Debian, Ubuntu:** `sudo apt install ./parallax_<version>-1_<arch>.deb`. A
+  running `parallax` (and `parallax-tailscaled`) restarts onto the new binary
+  automatically.
+- **Arch (`.pkg.tar.zst` or AUR):** install the new package with
+  `sudo pacman -U ...` or rebuild `packaging/aur/parallax-bin` (`makepkg -si`),
+  then restart the service yourself:
+
+  ```sh
+  sudo systemctl restart parallax
+  ```
+
+  Restarting `parallax` restarts `parallax-tailscaled` too. Switching between
+  `parallax` and `parallax-bin` removes the other package first (they conflict),
+  which stops and disables `parallax.service`, so re-enable it afterwards with
+  `sudo systemctl enable --now parallax` (and `parallax-tailscaled` if used).
+- **Static binary:** replace `/usr/bin/parallax` and any updated files under
+  `packaging/`, then re-run `systemd-sysusers` and `systemd-tmpfiles` if those
+  files changed, followed by `sudo systemctl daemon-reload && sudo systemctl restart parallax`.
+
+If you run `parallax-headscale` alongside a native install, update
+`PARALLAX_VERSION` in `docker/.env` and pull/recreate the Headscale container
+at the same time so both stay on the same release. Back up Headscale's data
+before upgrading if you may need to roll back ([backup.md](backup.md)). Check
+the upgraded gateway:
+
+```sh
+sudo parallax doctor
+sudo parallax status
+```
+
+To roll back a minor upgrade, stop the service and reinstall the previous
+package, then move the migrated database files aside before restoring the
+pre-upgrade backup as the `parallax` user (an older binary refuses to open a
+migrated database, and running `parallax` directly as root is refused while
+`/var/lib/parallax` belongs to `parallax` and the daemon is stopped):
+
+```sh
+sudo systemctl stop parallax
+# reinstall the previous parallax package here
+sudo -u parallax sh -c 'mkdir -p /var/lib/parallax/pre-rollback && mv /var/lib/parallax/parallax.db* /var/lib/parallax/pre-rollback/'
+sudo -u parallax parallax backup restore /var/lib/parallax/backups/parallax-backup-<time>.tar
+sudo systemctl start parallax
+```
+
+A restore leaves `logs.db` alone: if a newer version migrated `logs.db` as
+well, the older daemon logs a warning and runs with activity logging off until
+`logs.db*` is moved aside. If you also downgraded `parallax-headscale`, restore
+its separate Headscale backup before starting it.
 
 Removing the package (`apt remove`, `pacman -R`) stops the service, which
 takes `wg0` and the firewall table down with it. Even `apt purge` keeps

@@ -3,3 +3,9 @@
 *.key
 /dev/staging/state/
 /docker/.env
+/packaging/aur/*/src/
+/packaging/aur/*/pkg/
+/packaging/aur/*/*.pkg.tar.*
+/packaging/aur/*/*.tar.gz
+/packaging/aur/*/parallax-*-linux-*
+/packaging/aur/*/parallax-*-THIRD-PARTY-LICENSES
