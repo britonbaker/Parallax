@@ -58,6 +58,12 @@ Golden files: after an intended generator change, run
   netns integration tests for packet behaviour.
 - `unsafe` is forbidden.
 
+## Logo, icons and branding
+
+`assets/README.md` says what the project needs (logo, app and tray icons,
+favicons, the README banner) and the rules for those files. Read it before
+adding or changing anything under `assets/`.
+
 ## Commits and PRs
 
 - Commit subjects: `area: what changed`, lower case (`validate: reject ...`).
