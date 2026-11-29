@@ -1463,7 +1463,7 @@ PY
     inns gw $P peer add family-devices --transport tailscale --grant family --user family > "$WORK/ts-add.out" 2> "$WORK/ts-add.err" \
         || { cat "$WORK/ts-add.err"; fail "(u) peer add --transport tailscale failed"; }
     grep -q "created Headscale user 'family'" "$WORK/ts-add.err" || { cat "$WORK/ts-add.err"; fail "(u) peer add did not create the Headscale user"; }
-    AUTH=$(sed -n 's/^tailscale up --login-server http:\/\/127.0.0.1:18080 --auth-key \(hskey-auth-[^ ]*\)$/\1/p' "$WORK/ts-add.out")
+    AUTH=$(sed -n 's/^tailscale up --login-server http:\/\/127.0.0.1:18080 --accept-routes --auth-key \(hskey-auth-[^ ]*\)$/\1/p' "$WORK/ts-add.out")
     [ -n "$AUTH" ] || { cat "$WORK/ts-add.out"; fail "(u) peer add printed no login key"; }
     # The daemon gives Headscale the policy from the grants: the user may send
     # into the routes its grant reaches, and to the DNS server.
@@ -1782,7 +1782,7 @@ if [ -n "$HS_ON" ]; then
     # without one. Its key from `parallax export`, on stdin, as Parallax
     # passes its own.
     inns gw $P peer add phone --transport tailscale --grant family > /dev/null 2>&1 || fail "(w) could not add the phone's peer"
-    PHONE_AUTH=$(inns gw $P export phone 2>/dev/null | sed -n 's/^tailscale up .* --auth-key \(hskey-auth-[^ ]*\)$/\1/p')
+    PHONE_AUTH=$(inns gw $P export phone 2>/dev/null | sed -n 's/^tailscale up .* --accept-routes --auth-key \(hskey-auth-[^ ]*\)$/\1/p')
     [ -n "$PHONE_AUTH" ] || fail "(w) parallax export printed no login key for the Tailscale peer"
     mkdir -p "$HS/phone"
     no_host_dns tsc "$TAILSCALED" --tun=tailscale0 --state=mem: --socket="$HS/phone/sock" --statedir="$HS/phone" \
