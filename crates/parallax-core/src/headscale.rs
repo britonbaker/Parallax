@@ -498,30 +498,76 @@ pub fn keep_policy(
 /// of the same name (possible with OIDC logins) may have no nodes at all,
 /// so the node list alone can't tell.
 pub fn tailnet(nodes: &[Node], users: &[User]) -> Tailnet {
-    // The one user of the node's name must be the node's own: the users
-    // were listed before the nodes, and another of that name may have come
-    // since.
-    let unique = |n: &Node| {
-        let mut named = users.iter().filter(|u| u.name == n.user);
-        match (named.next(), named.next()) {
-            (Some(only), None) => n.user_id == Some(only.id),
-            _ => false,
-        }
-    };
+    let is_member = |n: &Node| member_of(n, users).is_some();
     nodes
         .iter()
-        .filter(|n| n.tags.is_empty() && unique(n))
         .filter_map(|n| {
-            let member = Member {
-                user_id: n.user_id?,
-                user: n.user.clone(),
-                address: n.address?,
-                name: n.name.clone(),
-                routes: served_routes(n),
-            };
+            let mut member = member_of(n, users)?;
+            // A route a node outside the map also serves isn't only this
+            // user's: Headscale may send it there (ADR 0018). Between members,
+            // generation decides, and says why.
+            member.routes.retain(|r| {
+                !nodes
+                    .iter()
+                    .filter(|o| o.id != n.id && !is_member(o))
+                    .any(|o| serves_overlapping(o, r))
+            });
             Some((n.id, member))
         })
         .collect()
+}
+
+/// `n` as a [`Member`], if it can be a peer's: a user, no tags, an IPv4
+/// address, and a user's name no other user in `users` has. The one user
+/// of the node's name must be the node's own: the users were listed before
+/// the nodes, and another of that name may have come since.
+fn member_of(n: &Node, users: &[User]) -> Option<Member> {
+    let mut named = users.iter().filter(|u| u.name == n.user);
+    let unique = match (named.next(), named.next()) {
+        (Some(only), None) => n.user_id == Some(only.id),
+        _ => false,
+    };
+    if !n.tags.is_empty() || !unique {
+        return None;
+    }
+    Some(Member {
+        user_id: n.user_id?,
+        user: n.user.clone(),
+        address: n.address?,
+        name: n.name.clone(),
+        routes: served_routes(n),
+    })
+}
+
+/// Whether `node` serves a route, other than an exit route, that
+/// overlaps `route`.
+fn serves_overlapping(node: &Node, route: &ipnet::IpNet) -> bool {
+    served_routes(node)
+        .iter()
+        .any(|o| o.prefix_len() > 0 && (o.contains(route) || route.contains(o)))
+}
+
+/// The routes members serve that [`tailnet`] leaves out because a node
+/// outside it (tagged, of a user whose name two users share, or without
+/// an IPv4 address) serves an overlapping one, as `parallax doctor` says.
+pub fn contested_routes(nodes: &[Node], users: &[User]) -> Vec<String> {
+    let mut out = Vec::new();
+    for n in nodes {
+        let Some(member) = member_of(n, users) else {
+            continue;
+        };
+        for route in &member.routes {
+            if let Some(o) = nodes.iter().find(|o| {
+                o.id != n.id && member_of(o, users).is_none() && serves_overlapping(o, route)
+            }) {
+                out.push(format!(
+                    "user {}'s node {:?} serves {route}, which node {:?} also serves (tagged, of an ambiguous user or without an IPv4 address), and Headscale sends a route to one node for everyone",
+                    member.user, member.name, o.name
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// The routes `node` serves: advertised and approved, parsed, sorted. An
@@ -760,9 +806,12 @@ pub fn check_policy(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
         Outcome::Ok("not asked: no peer is on Tailscale".into())
     } else {
         let wanted = crate::generate::headscale::policy(model);
-        match policy(server, api).and_then(|live| Ok((live, nodes(server, api)?))) {
+        match policy(server, api)
+            .and_then(|live| Ok((live, users(server, api)?)))
+            .and_then(|(live, users)| Ok((live, users, nodes(server, api)?)))
+        {
             Err(e) => Outcome::Warn(e.to_string()),
-            Ok((live, nodes)) => {
+            Ok((live, users, nodes)) => {
                 let mut problems = Vec::new();
                 if live != wanted {
                     problems.push(if live.trim().is_empty() {
@@ -787,6 +836,22 @@ pub fn check_policy(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
                     })
                     .map(|n| n.name.as_str())
                     .collect();
+                let peer_users: Vec<&str> = config
+                    .peers
+                    .iter()
+                    .filter_map(|p| p.tailscale.as_ref())
+                    .map(|t| t.user.as_str())
+                    .collect();
+                problems.extend(
+                    contested_routes(&nodes, &users)
+                        .into_iter()
+                        .filter(|p| {
+                            peer_users
+                                .iter()
+                                .any(|u| p.starts_with(&format!("user {u}'s ")))
+                        })
+                        .map(|p| format!("has a route Parallax leaves out of the policy: {p}")),
+                );
                 problems.extend(
                     crate::generate::headscale::own_routes(model)
                         .1
@@ -1322,6 +1387,41 @@ mod tests {
     }
 
     /// The users in [`USERS`].
+    #[test]
+    fn a_route_a_node_outside_the_tailnet_also_serves_is_no_ones_own() {
+        let node = |id, user: &str, tags: &[&str], routes: &[&str]| Node {
+            id,
+            name: format!("node-{id}"),
+            user: user.into(),
+            user_id: Some(1),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            address: Some(Ipv4Addr::new(100, 64, 0, id as u8)),
+            online: true,
+            node_key: String::new(),
+            available_routes: routes.iter().map(|r| r.to_string()).collect(),
+            approved_routes: routes.iter().map(|r| r.to_string()).collect(),
+        };
+        let nodes = vec![
+            node(1, "sister", &[], &["192.168.50.0/24", "192.168.60.0/24"]),
+            // Tagged, so not in the tailnet, but Headscale may pick it.
+            node(
+                2,
+                "sister",
+                &["tag:lab"],
+                &["192.168.50.128/25", "0.0.0.0/0"],
+            ),
+        ];
+        let net = tailnet(&nodes, &sister());
+        assert_eq!(
+            net[&1].routes,
+            vec!["192.168.60.0/24".parse::<ipnet::IpNet>().unwrap()]
+        );
+        assert_eq!(
+            contested_routes(&nodes, &sister()),
+            ["user sister's node \"node-1\" serves 192.168.50.0/24, which node \"node-2\" also serves (tagged, of an ambiguous user or without an IPv4 address), and Headscale sends a route to one node for everyone"]
+        );
+    }
+
     fn sister() -> Vec<User> {
         vec![User {
             id: 1,
@@ -1793,6 +1893,7 @@ mod tests {
         let with = |p: &str| {
             FakeHeadscale::new()
                 .reply("/api/v1/policy", 200, &reply(p))
+                .reply("/api/v1/user", 200, r#"{"users": []}"#)
                 .reply("/api/v1/node", 200, r#"{"nodes": []}"#)
         };
         assert!(matches!(
@@ -1836,6 +1937,7 @@ mod tests {
                 200,
                 &serde_json::json!({ "policy": wanted }).to_string(),
             )
+            .reply("/api/v1/user", 200, r#"{"users": []}"#)
             .reply("/api/v1/node", 200, &nodes.to_string());
         let Outcome::Warn(w) = check_policy(&model, &api).outcome else {
             panic!()

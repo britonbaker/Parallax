@@ -361,18 +361,19 @@ fn tunnel_peers_are_checked_on_every_packet() {
             .iter()
             .position(|l| l.contains("meta nfproto ipv6 iifname { \"wg0\", \"tailscale0\" } drop"))
             .unwrap_or_else(|| panic!("{body:#?}"));
-        // Only the node's own tailnet address comes first (ADR 0018).
-        assert!(
-            body[2..v6_drop]
-                .iter()
-                .all(|l| l.contains("iifname \"tailscale0\"") && l.contains("own tailnet address")),
-            "{body:#?}"
-        );
-        assert_eq!(
-            v6_drop,
-            if chain == "chain input" { 4 } else { 2 },
-            "{body:#?}"
-        );
+        // Before it, only the invalid-state drop and, in input, IPv6 to the
+        // node's own tailnet address (ADR 0018).
+        let before: Vec<&str> = body[2..v6_drop].to_vec();
+        if chain == "chain input" {
+            assert_eq!(before.len(), 2, "{body:#?}");
+            assert!(before[0].contains("ct state invalid"), "{body:#?}");
+            assert!(
+                before[1].contains("iifname \"tailscale0\" ip6 daddr fd7a:115c:a1e0::/48 accept"),
+                "{body:#?}"
+            );
+        } else {
+            assert!(before.is_empty(), "{body:#?}");
+        }
         assert!(body.iter().any(|l| l.contains("ct direction reply accept")));
         assert!(body.iter().any(|l| l.contains("ct state related accept")));
     }
