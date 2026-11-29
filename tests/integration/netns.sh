@@ -7,13 +7,20 @@
 # NETNS_DAEMON=unit runs the daemon (and a doctor) as an unprivileged user under
 # packaging/systemd/parallax.service's sandbox and capabilities, as a native
 # install does; needs systemd. The default, root, is how the Docker image runs it.
-# NETNS_SUITE picks the sections, each suite on the same fresh setup, so CI runs
-# them side by side: all (the default: every section, in order), wg (doctor, the
-# unit's first start, and (a) to (v) and (ab): WireGuard, DNS, the proxy, grants,
-# logging), and, each after a Headscale with a subnet router and a phone on it,
-# hs-core ((u), (w), (x)), hs-lifecycle ((aa), (ac), (z), (y)), hs-features ((ad))
-# and hs-parity ((ae)). The hs- suites need HEADSCALE, TAILSCALED and TAILSCALE;
-# all without them skips the Headscale sections.
+# NETNS_SUITE picks the sections, each suite on the same fresh setup:
+#   all          (the default) every section, in order
+#   parallel     all shards concurrently on this machine, sharing one binary copy
+#   wg-core      doctor, the unit's first start, and (a) to (m)
+#   wg-dynamic   (p), (o), (n), (q), (r), (ab), (s), (t), (v)
+#   hs-users     (u) (Headscale users, policy, split DNS; no subnet router)
+#   hs-router    (w), (x) (subnet router, phone, logging, clean teardown)
+#   hs-stop      (aa), (ac) (unclean stop, failed first apply, host tailscaled)
+#   hs-edge      (z), (y) (hidden socket, moved Headscale, expired node)
+#   hs-features  (ad) part 1: Taildrop, Tailscale SSH, MagicDNS, own subnet router, Pebble certs
+#   hs-host      (ad) part 2: gateway host's own Tailscale over IPv4 and IPv6
+#   hs-parity    (ae) (Tailscale parity with WireGuard)
+# The hs- suites need HEADSCALE, TAILSCALED and TAILSCALE; all and parallel
+# without them skip the Headscale sections.
 #
 # Topology (every namespace is fresh; names below are without the prefix):
 #   home    192.168.1.5   "nginx" (TLS, picks the site by Host: immich and a sibling
@@ -86,13 +93,16 @@ set -euo pipefail
 # First, so a misspelt suite fails before anything is set up, never runs less.
 SUITE="${NETNS_SUITE:-all}"
 case $SUITE in
-    all | wg | hs-core | hs-lifecycle | hs-features | hs-parity) ;;
-    *) echo "NETNS_SUITE is all, wg, hs-core, hs-lifecycle, hs-features or hs-parity, not '$SUITE'"; exit 2 ;;
+    all | parallel | wg-core | wg-dynamic | hs-users | hs-router | hs-stop | hs-edge | hs-features | hs-host | hs-parity) ;;
+    *) echo "NETNS_SUITE is all, parallel, wg-core, wg-dynamic, hs-users, hs-router, hs-stop, hs-edge, hs-features, hs-host or hs-parity, not '$SUITE'"; exit 2 ;;
 esac
 HS_ON=
 if [ -n "${HEADSCALE:-}" ] && [ -n "${TAILSCALED:-}" ] && [ -n "${TAILSCALE:-}" ]; then
-    [ "$SUITE" = wg ] || HS_ON=1
-elif [ "$SUITE" != all ] && [ "$SUITE" != wg ]; then
+    case $SUITE in
+        wg-core | wg-dynamic) ;;
+        *) HS_ON=1 ;;
+    esac
+elif [ "$SUITE" != all ] && [ "$SUITE" != parallel ] && [ "$SUITE" != wg-core ] && [ "$SUITE" != wg-dynamic ]; then
     echo "NETNS_SUITE=$SUITE needs HEADSCALE, TAILSCALED and TAILSCALE (tests/integration/headscale-binaries.sh)"; exit 2
 fi
 runs() { [ "$SUITE" = all ] || [ "$SUITE" = "$1" ]; } # suite: whether its sections run
@@ -105,12 +115,6 @@ for t in nft wg ip dnsmasq dig curl openssl ping python3; do command -v $t >/dev
 
 PREFIX="${NETNS_PREFIX-pxit$$-}"
 [[ $PREFIX =~ ^[A-Za-z0-9_-]*$ ]] || { echo "NETNS_PREFIX may hold only letters, digits, _ and -"; exit 2; }
-NAMESPACES=""
-for ns in home gw client foreign net ctr tsc lab tsp tsf; do NAMESPACES+=" $PREFIX$ns"; done
-# Cleanup kills everything in these namespaces, so never adopt ones that already exist.
-for ns in $NAMESPACES; do
-    ip netns list | grep >/dev/null "^$ns\( \|$\)" && { echo "namespace $ns already exists; delete it first"; exit 2; }
-done
 
 MODE="${NETNS_DAEMON:-root}"
 case $MODE in
@@ -123,16 +127,107 @@ case $MODE in
           done ;;
     *) echo "NETNS_DAEMON is root or unit"; exit 2 ;;
 esac
-UNIT_FILE="$(cd "$(dirname "$0")/../.." && pwd)/packaging/systemd/parallax.service"
 
 # The unit's private /tmp would hide one under /tmp.
 WORK_IN=$([ "$MODE" = unit ] && echo /run || echo /tmp)
-# The run copies the binary (and Tailscale's) in, and both are often RAM-backed
-# tmpfs: a full one fails a case halfway with "No space left on device". Say so
-# first: the copies, and 256 MiB for databases, logs and Headscale.
-need=$(stat -L -c %s "$PARALLAX")
-[ -z "$HS_ON" ] || need=$((need + $(stat -L -c %s "$TAILSCALE") + $(stat -L -c %s "$TAILSCALED")))
-need=$((need / 1024 + 256 * 1024))
+
+# Parallel mode: copy the binaries once into $WORK_IN (so every shard hardlinks
+# them without duplicating tmpfs RAM) and run all shards side by side.
+if [ "$SUITE" = parallel ]; then
+    PWORK=$(mktemp -d "$WORK_IN/parallax-par.XXXXXX")
+    chmod 0755 "$PWORK"
+    mkdir -m 0755 "$PWORK/bin"
+    cp "$PARALLAX" "$PWORK/bin/parallax"
+    chmod 0755 "$PWORK/bin/parallax"
+    SHARDS=(wg-core wg-dynamic)
+    PENV=(PARALLAX="$PWORK/bin/parallax" NETNS_DAEMON="$MODE")
+    if [ -n "$HS_ON" ]; then
+        cp "$HEADSCALE" "$PWORK/bin/headscale"
+        cp "$TAILSCALED" "$PWORK/bin/tailscaled"
+        cp "$TAILSCALE" "$PWORK/bin/tailscale"
+        chmod 0755 "$PWORK/bin/headscale" "$PWORK/bin/tailscaled" "$PWORK/bin/tailscale"
+        PENV+=(HEADSCALE="$PWORK/bin/headscale" TAILSCALED="$PWORK/bin/tailscaled" TAILSCALE="$PWORK/bin/tailscale")
+        if [ -n "${PEBBLE:-}" ]; then
+            cp "$PEBBLE" "$PWORK/bin/pebble"
+            chmod 0755 "$PWORK/bin/pebble"
+            PENV+=(PEBBLE="$PWORK/bin/pebble")
+        fi
+        # Start the longest shards first so they finish together.
+        SHARDS=(hs-features hs-parity wg-core wg-dynamic hs-router hs-users hs-stop hs-edge hs-host)
+    fi
+    PPIDS=()
+    pclean() {
+        trap '' INT TERM HUP
+        set +e
+        for p in "${PPIDS[@]:-}"; do [ -n "$p" ] && kill -TERM "$p" 2>/dev/null; done
+        for p in "${PPIDS[@]:-}"; do [ -n "$p" ] && wait "$p" 2>/dev/null; done
+        rm -rf "$PWORK"
+    }
+    trap pclean EXIT
+    trap 'exit 130' INT TERM HUP
+    T0=$SECONDS
+    declare -A SPID=()
+    for s in "${SHARDS[@]}"; do
+        (
+            st=$SECONDS
+            rc=0
+            env "${PENV[@]}" NETNS_SUITE="$s" NETNS_PREFIX="${PREFIX}${s}-" "$0" >"$PWORK/$s.log" 2>&1 || rc=$?
+            echo "$((SECONDS - st))" > "$PWORK/$s.sec"
+            exit "$rc"
+        ) &
+        SPID[$s]=$!
+        PPIDS+=($!)
+        sleep 0.2
+    done
+    FAILED=()
+    for s in "${SHARDS[@]}"; do
+        if wait "${SPID[$s]}"; then
+            echo "PASS suite $s ($(cat "$PWORK/$s.sec" 2>/dev/null || echo '?')s)"
+        else
+            echo "FAIL suite $s ($(cat "$PWORK/$s.sec" 2>/dev/null || echo '?')s)"
+            FAILED+=("$s")
+        fi
+    done
+    if [ "${#FAILED[@]}" -gt 0 ]; then
+        for s in "${FAILED[@]}"; do
+            echo "=== log: $s ==="
+            cat "$PWORK/$s.log"
+        done
+        exit 1
+    fi
+    if [ -z "$HS_ON" ]; then
+        echo "SKIP: (u), (w), (x), (z), (aa), (ac), (ad), (ae) and (y), Headscale (set HEADSCALE, TAILSCALED and TAILSCALE; see tests/integration/headscale-binaries.sh)"
+    fi
+    echo "ALL PASS ($((SECONDS - T0))s)"
+    exit 0
+fi
+
+NAMESPACES=""
+for ns in home gw client foreign net ctr tsc lab tsp tsf; do NAMESPACES+=" $PREFIX$ns"; done
+# Cleanup kills everything in these namespaces, so never adopt ones that already exist.
+for ns in $NAMESPACES; do
+    ip netns list | grep >/dev/null "^$ns\( \|$\)" && { echo "namespace $ns already exists; delete it first"; exit 2; }
+done
+UNIT_FILE="$(cd "$(dirname "$0")/../.." && pwd)/packaging/systemd/parallax.service"
+
+# Hardlink when the source is already on $WORK_IN's filesystem (e.g. parallel
+# mode's shared binary copy), so concurrent shards don't multiply tmpfs usage.
+copy_bin() { ln "$1" "$2" 2>/dev/null || cp "$1" "$2"; }
+bin_copy_bytes() {
+    if [ "$(stat -L -c %d "$1")" = "$(stat -L -c %d "$WORK_IN")" ]; then
+        echo 0
+    else
+        stat -L -c %s "$1"
+    fi
+}
+
+# The run copies the binary (and Tailscale's) in when they sit on another
+# filesystem, and both are often RAM-backed tmpfs: a full one fails a case
+# halfway with "No space left on device". Say so first: any copied bytes, plus
+# 128 MiB for databases, logs and Headscale.
+need=$(bin_copy_bytes "$PARALLAX")
+[ -z "$HS_ON" ] || need=$((need + $(bin_copy_bytes "$TAILSCALE") + $(bin_copy_bytes "$TAILSCALED")))
+need=$((need / 1024 + 128 * 1024))
 free=$(df --output=avail -k "$WORK_IN" | tail -n1)
 [ "$free" -ge "$need" ] || { echo "only $((free / 1024)) MiB free in $WORK_IN; a run needs about $((need / 1024)) MiB"; exit 2; }
 WORK=$(mktemp -d "$WORK_IN/parallax-it.XXXXXX")
@@ -384,13 +479,13 @@ SOCK="$WORK/run/parallax.sock"
 # A copy every user can run. Root runs this one too in unit mode, as it
 # would /usr/bin/parallax: it starts the CLI again as the service's user for
 # the service's files, and that user can't reach a build under a home.
-cp "$PARALLAX" "$WORK/parallax"
+copy_bin "$PARALLAX" "$WORK/parallax"
 # The subnet router's socket, (w); the daemon runs `tailscale` from PATH.
 TS_SOCK="$WORK/tsr/sock"
 mkdir -p "$WORK/bin" "$WORK/tsr" "$WORK/hs-dns"
 if [ -n "$HS_ON" ]; then
-    cp "$TAILSCALE" "$WORK/bin/tailscale"
-    cp "$TAILSCALED" "$WORK/bin/tailscaled"
+    copy_bin "$TAILSCALE" "$WORK/bin/tailscale"
+    copy_bin "$TAILSCALED" "$WORK/bin/tailscaled"
 fi
 export PATH="$WORK/bin:$PATH"
 if [ "$MODE" = unit ]; then
@@ -407,7 +502,7 @@ $P peer add guest --grant family --dns tunnel_wide --allowed-ips grants_only --k
 $P peer add friend --grant friend --allowed-ips full_tunnel --keep-private-key --platform linux \
     > "$WORK/friend.conf" 2>/dev/null
 $P validate >/dev/null
-if runs wg; then
+if runs wg-core; then
     inns gw $P doctor > "$WORK/doctor" || { cat "$WORK/doctor"; fail "doctor rejects the gateway namespace"; }
     # Root in a user namespace (as under rootless Docker) must be refused. That root
     # maps only uid 0, so run a copy it can reach (not one under someone's home).
@@ -437,7 +532,7 @@ if [ "$MODE" = unit ]; then
         "${SANDBOX[@]}")
     chown -R nobody "$WORK"
 fi
-if [ "$MODE" = unit ] && runs wg; then
+if [ "$MODE" = unit ] && runs wg-core; then
     # A first start from nothing: the unit's own ExecStartPre lines, in order,
     # pointed at a fresh directory.
     for d in first bad none; do mkdir "$WORK/$d"; done
@@ -616,12 +711,15 @@ sleep 1
 curl_as() { # src, [curl args...], url  -> body or "BLOCKED"
     local src=$1; shift
     # A local veth and WireGuard: an open port connects in milliseconds, so a
-    # dropped one is known in a second, not three (most checks expect drops).
-    inns client curl -s --connect-timeout 1 -m 3 --interface "$src" "$@" || echo BLOCKED
+    # dropped one is known in 1.5 s, not three (most checks expect drops).
+    # Not 1: a SYN lost once is sent again after Linux's 1 s initial RTO.
+    inns client curl -s --connect-timeout 1.5 -m 3 --interface "$src" "$@" || echo BLOCKED
 }
 https_as() { # src, name, address, [curl args...]  -> body or "BLOCKED"
     local src=$1 name=$2 addr=$3; shift 3
-    curl_as "$src" --cacert "$WORK/ca/client-ca.pem" --resolve "$name:443:$addr" "$@" "https://$name/"
+    # curl's connect timeout covers the TLS handshake too, which a busy
+    # runner can stretch past a bare connect's. The later option wins.
+    curl_as "$src" --connect-timeout 3 --cacert "$WORK/ca/client-ca.pem" --resolve "$name:443:$addr" "$@" "https://$name/"
 }
 
 LAPTOP=10.8.0.2 GUEST=10.8.0.3 FRIEND=10.8.0.4
@@ -635,7 +733,16 @@ log_settings() {
     inns gw sysctl -qw net.netfilter.nf_conntrack_tcp_timeout_time_wait=1
 }
 
-if runs wg; then
+status_as() { # src, name, [dig args...]  -> the response status, e.g. NOERROR
+    local src=$1 name=$2; shift 2
+    inns client dig +time=2 +tries=1 -b "$src" @10.8.0.1 "$name" "$@" | sed -n 's/.*status: \([A-Z]*\).*/\1/p'
+}
+short_as() { # src, name, [dig args...]
+    local src=$1 name=$2; shift 2
+    inns client dig +short +time=2 +tries=1 -b "$src" @10.8.0.1 "$name" "$@" || true
+}
+
+if runs wg-core; then
     # (a) mapped virtual IP lands on the real host
     [ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(a) personal -> 198.18.1.5:8080"
     [ "$(https_as $LAPTOP immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(a) personal -> immich directly"
@@ -862,14 +969,6 @@ PY
     pass "(k) a revoked grant cuts open connections (LAN, gateway host, proxy) and the name; others survive"
 
     # (l) DNS answers each tier only the names it may reach
-    status_as() { # src, name, [dig args...]  -> the response status, e.g. NOERROR
-        local src=$1 name=$2; shift 2
-        inns client dig +time=2 +tries=1 -b "$src" @10.8.0.1 "$name" "$@" | sed -n 's/.*status: \([A-Z]*\).*/\1/p'
-    }
-    short_as() { # src, name, [dig args...]
-        local src=$1 name=$2; shift 2
-        inns client dig +short +time=2 +tries=1 -b "$src" @10.8.0.1 "$name" "$@" || true
-    }
     [ "$(short_as $LAPTOP example.org)" = 9.9.9.9 ] || fail "(l) personal (public_dns) could not look up a public name"
     [ -z "$(short_as $LAPTOP rebind.example.org)" ] || fail "(l) a public name answered with a private address"
     [ "$(status_as $LAPTOP rebind.example.org)" = NOERROR ] || fail "(l) rebind.example.org: wanted an empty NOERROR"
@@ -893,7 +992,9 @@ PY
         || fail "(m) the 512-byte UDP answer was not truncated"
     [ "$(short_as $LAPTOP big.mydomain.com +tcp | grep -c '^198\.18\.1\.')" = 40 ] || fail "(m) big.mydomain.com over TCP"
     pass "(m) a 40-address answer truncates over UDP and arrives whole over TCP, rewritten"
+fi
 
+if runs wg-dynamic; then
     # (p) a host granted by name: looked up through its network's resolver when the change
     # is saved; the tier reaches that port and may look the name up. A name that doesn't
     # resolve is refused, and so is one that resolves outside every configured network.
@@ -1536,7 +1637,7 @@ else:
         || { hs_dns; cat "$WORK/hs-dns/dns.env"; fail "(u) Headscale did not load the split DNS settings the daemon wrote"; }
 fi
 
-if hs_runs hs-core; then
+if hs_runs hs-users; then
     # Someone else's user in the same Headscale, which no peer has: never taken
     # without --existing.
     STRANGER=$(hs_api POST /api/v1/user '{"name":"stranger"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["user"]["id"])')
@@ -1636,6 +1737,17 @@ if hs_runs hs-core; then
         || { cat "$WORK/doctor-policy"; fail "(u) doctor does not see Parallax's policy and DNS settings in place"; }
     HS_PID=$(cat "$HS/headscale.pid")
     # The entrypoint's restarts may have been seen as Headscale down already.
+    # The daemon warns once per run of the same failure, so a failure not yet
+    # followed by an answer would hide the one below: wait for that answer.
+    hs_answered() {
+        case $(grep -E "keeping the addresses it gave last|get no access until it answers|Headscale answers again" \
+            "$WORK/daemon.log" | tail -n 1) in
+            '' | *"Headscale answers again"*) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    for _ in $(seq 60); do hs_answered && break; sleep 0.5; done
+    hs_answered || { tail -20 "$WORK/daemon.log"; fail "(u) the daemon never saw Headscale answer again before the outage"; }
     kept=$(grep -c "keeping the addresses it gave last" "$WORK/daemon.log" || true)
     kill "$HS_PID"
     # Gone before the restart below, so that one can't be answered by this one.
@@ -1700,8 +1812,8 @@ PY
     pass "(u) a Tailscale peer is a Headscale user: peer add creates it and prints a key, peer register approves an app login, every device of it gets the grant and nobody else's does unless taken with --existing, kept while Headscale is down, lost with the node; the policy follows the grants, keeps users' devices apart, is put back after a hand edit, leaves the operator's alone until --take-over; split DNS reaches Headscale through the entrypoint"
 fi
 
-# The subnet router and the phone of (w), for every hs- suite.
-if [ -n "$HS_ON" ]; then
+# The subnet router and the phone of (w), for every hs- suite except hs-users.
+if [ -n "$HS_ON" ] && [ "$SUITE" != hs-users ]; then
     # (w) The subnet router. Parallax's own tailscaled (kernel tun, as the image
     # and parallax-tailscaled.service run it), logged out; the daemon logs it in,
     # advertises the mapped network and the DNS address, and approves them. A
@@ -1775,13 +1887,17 @@ if [ -n "$HS_ON" ]; then
         fi
         return 0
     }
-    start_router
-
-    # The phone is a peer of its own, added now that the router is there: a
-    # saved change also wakes the router's look from the backoff it was in
-    # without one. Its key from `parallax export`, on stdin, as Parallax
-    # passes its own.
-    inns gw $P peer add phone --transport tailscale --grant family > /dev/null 2>&1 || fail "(w) could not add the phone's peer"
+    # In a standalone hs- suite (where (u) didn't run), add the phone before
+    # starting the router so the save can't land mid-look and drop the router's
+    # login log line (#150). In `all`, (u) left the router look in backoff, so
+    # adding the phone after `start_router` wakes it at once.
+    if [ "$SUITE" != all ]; then
+        inns gw $P peer add phone --transport tailscale --grant family > /dev/null 2>&1 || fail "(w) could not add the phone's peer"
+        start_router
+    else
+        start_router
+        inns gw $P peer add phone --transport tailscale --grant family > /dev/null 2>&1 || fail "(w) could not add the phone's peer"
+    fi
     PHONE_AUTH=$(inns gw $P export phone 2>/dev/null | sed -n 's/^tailscale up .* --accept-routes --auth-key \(hskey-auth-[^ ]*\)$/\1/p')
     [ -n "$PHONE_AUTH" ] || fail "(w) parallax export printed no login key for the Tailscale peer"
     mkdir -p "$HS/phone"
@@ -1801,6 +1917,11 @@ import json, sys
 for n in json.load(sys.stdin)["nodes"]:
     if n["givenName"] == "parallax-gateway" and n["user"]["name"] == "parallax":
         print(",".join(sorted(n["approvedRoutes"])), ",".join(sorted(n["availableRoutes"])))'
+    }
+    parallax_keys() {
+        hs_api GET /api/v1/preauthkey | python3 -c '
+import json, sys
+print(sum(k["user"]["name"] == "parallax" for k in json.load(sys.stdin)["preAuthKeys"]))'
     }
     for _ in $(seq 60); do
         [ "$(router_routes)" = "10.8.0.1/32,198.18.1.0/24 10.8.0.1/32,198.18.1.0/24" ] && break
@@ -1895,7 +2016,7 @@ print(" ".join(r.get("Addr", "") for r in routes.get("mydomain.com.") or routes.
     }
 fi
 
-if hs_runs hs-core; then
+if hs_runs hs-router; then
     grep -q "logged the router in to Headscale" "$WORK/daemon.log" || fail "(w) the router's login was not logged"
     inns gw tailscale --socket="$TS_SOCK" debug prefs | python3 -c '
 import json, sys
@@ -1979,7 +2100,7 @@ assert not json.load(sys.stdin)["AdvertiseRoutes"]' || fail "(x) the router stil
 
 fi
 
-if hs_runs hs-lifecycle; then
+if hs_runs hs-stop; then
     # (aa) After an unclean stop (SIGKILL, a crash, power loss) nothing took
     # the router's routes away (#120). A daemon whose first apply then fails
     # withdraws them before it removes what it added; a router restarted (as
@@ -2088,11 +2209,6 @@ assert s["BackendState"] == "Stopped", s["BackendState"]' || fail "(aa) the rest
     # older Parallax logged in (here: the router, restarted as the host's own)
     # has its routes taken away once the daemon runs, so after the next unclean
     # stop it routes nothing; logged out, it stays so.
-    parallax_keys() {
-        hs_api GET /api/v1/preauthkey | python3 -c '
-import json, sys
-print(sum(k["user"]["name"] == "parallax" for k in json.load(sys.stdin)["preAuthKeys"]))'
-    }
     # Read, and empty: a failed read is no proof of no routes.
     no_routes() { local r; r=$(advertises) && [ -z "$r" ]; }
     unclean_stop "(ac)"
@@ -2348,51 +2464,6 @@ sys.exit(0 if any(sys.argv[1] in (p.get("AllowedIPs") or []) for p in peers) els
     hs_api DELETE "/api/v1/node/$LAB_NODE" >/dev/null || fail "(ad) could not delete the lab router"
     phone_back "(ad)"
 
-    # The gateway host's own Tailscale, logged in by the operator as the
-    # phone's user: Parallax's firewall leaves its own tailnet traffic to
-    # Tailscale's policy, IPv4 and IPv6, on a port no grant opens. Not for a
-    # WireGuard peer, nor another user's device.
-    stop_daemon "(ad)"
-    inns gw tailscale --socket="$TS_SOCK" logout >/dev/null 2>&1 || fail "(ad) could not log the router out"
-    stop_router
-    start_router host
-    user_key "$PHONE_USER" | inns gw timeout 30 tailscale --socket="$TS_SOCK" up --reset \
-        --login-server=http://127.0.0.1:18080 --auth-key=file:/dev/stdin --hostname=gateway-host \
-        --netfilter-mode=off --accept-dns=false --operator=nobody >/dev/null 2>&1 \
-        || { tail -20 "$HS/router.log"; fail "(ad) the host's tailscaled did not log in as the phone's user"; }
-    start_daemon 3600
-    GWH=$(hs_api GET /api/v1/node | python3 -c '
-import json, sys
-n = next(n for n in json.load(sys.stdin)["nodes"] if n["givenName"] == "gateway-host")
-print(n["id"], next(a for a in n["ipAddresses"] if "." in a), next(a for a in n["ipAddresses"] if ":" in a))')
-    read -r GWH_NODE GWH_IP GWH_IP6 <<<"$GWH"
-    ip netns exec "${PREFIX}gw" python3 -I -m http.server --bind :: 9097 --directory "$WORK/gwts" >/dev/null 2>&1 &
-    GWTS=$!
-    PIDS+=($GWTS)
-    ad_wait 30 eval '[ "$(inns gw curl -s -m 1 http://127.0.0.1:9097/ || true)" = gw-tailnet ]' || fail "(ad) the host's listener did not start"
-    ad_wait 40 eval '[ "$(phone "http://$GWH_IP:9097/")" = gw-tailnet ]' \
-        || fail "(ad) the phone did not reach the gateway host's own Tailscale address over IPv4"
-    [ "$(phone -g "http://[$GWH_IP6]:9097/")" = gw-tailnet ] \
-        || fail "(ad) the phone did not reach the gateway host's own Tailscale address over IPv6"
-    [ "$(curl_as $GUEST "http://$GWH_IP:9097/")" = BLOCKED ] \
-        || fail "(ad) a WireGuard peer reached the gateway host's Tailscale address"
-    # Only the tailnet address: the same listener on the host's other
-    # addresses stays the firewall's.
-    [ "$(phone http://10.8.0.1:9097/)" = BLOCKED ] \
-        || fail "(ad) the phone reached the gateway host's DNS address on a port no grant opens"
-    printf 'GET / HTTP/1.0\r\n\r\n' | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/outsider/sock" nc "$GWH_IP" 9097 2>/dev/null \
-        | grep >/dev/null gw-tailnet && fail "(ad) another user's device reached the gateway host's Tailscale address"
-    kill "$GWTS" 2>/dev/null || true
-    # Parallax's own router again, for what follows, as in (ac).
-    stop_daemon "(ad)"
-    inns gw tailscale --socket="$TS_SOCK" logout >/dev/null 2>&1 || fail "(ad) could not log the host's tailscaled out"
-    stop_router
-    start_router
-    start_daemon 3600
-    wait_router_back "(ad)"
-    phone_back "(ad)"
-    hs_api DELETE "/api/v1/node/$GWH_NODE" >/dev/null || fail "(ad) could not delete the host's node"
-
     if [ -n "${PEBBLE:-}" ]; then
         # Certificates on, through acmedns, with the laptop's registration;
         # the propagation check off, as nothing here is public.
@@ -2440,15 +2511,68 @@ sys.exit(0 if "phone-laptop.ts.mydomain.com" in domains else 1)'
         inns gw $P doctor > "$WORK/doctor-features" 2>&1 || true
         grep -q "^ok    headscale features: .*certificates on" "$WORK/doctor-features" \
             || { cat "$WORK/doctor-features"; fail "(ad) doctor does not report certificates on"; }
-        wait_router_back "(ad)"
-        phone_back "(ad)"
+        if [ "$SUITE" = all ]; then
+            wait_router_back "(ad)"
+            phone_back "(ad)"
+        fi
     else
         echo "SKIP: (ad) tailscale cert (set PEBBLE; see tests/integration/headscale-binaries.sh)"
     fi
     CERT_SAID=
     [ -n "${PEBBLE:-}" ] && CERT_SAID="; tailscale cert works through Headscale's DNS-01 provider"
-    pass "(ad) Tailscale works as it normally would: a user's own devices reach each other, with Taildrop, Tailscale SSH and MagicDNS names; the gateway host's own Tailscale is reachable from them over IPv4 and IPv6; a user's own subnet router serves that user, and one into Parallax's routes is left out$CERT_SAID; another user's device, same grant, gets none of it"
+    pass "(ad) Tailscale works as it normally would: a user's own devices reach each other, with Taildrop, Tailscale SSH and MagicDNS names; a user's own subnet router serves that user, and one into Parallax's routes is left out$CERT_SAID; another user's device, same grant, gets none of it"
 
+fi
+
+if hs_runs hs-host; then
+    # (ad) part 2: the gateway host's own Tailscale, logged in by the operator
+    # as the phone's user: Parallax's firewall leaves its own tailnet traffic
+    # to Tailscale's policy, IPv4 and IPv6, on a port no grant opens. Not for a
+    # WireGuard peer, nor another user's device.
+    [ -S "$HS/outsider/sock" ] || ts_device tsc outsider "$HS_USER" http://10.114.0.1:18080
+    stop_daemon "(ad)"
+    inns gw tailscale --socket="$TS_SOCK" logout >/dev/null 2>&1 || fail "(ad) could not log the router out"
+    stop_router
+    start_router host
+    user_key "$PHONE_USER" | inns gw timeout 30 tailscale --socket="$TS_SOCK" up --reset \
+        --login-server=http://127.0.0.1:18080 --auth-key=file:/dev/stdin --hostname=gateway-host \
+        --netfilter-mode=off --accept-dns=false --operator=nobody >/dev/null 2>&1 \
+        || { tail -20 "$HS/router.log"; fail "(ad) the host's tailscaled did not log in as the phone's user"; }
+    start_daemon 3600
+    GWH=$(hs_api GET /api/v1/node | python3 -c '
+import json, sys
+n = next(n for n in json.load(sys.stdin)["nodes"] if n["givenName"] == "gateway-host")
+print(n["id"], next(a for a in n["ipAddresses"] if "." in a), next(a for a in n["ipAddresses"] if ":" in a))')
+    read -r GWH_NODE GWH_IP GWH_IP6 <<<"$GWH"
+    ip netns exec "${PREFIX}gw" python3 -I -m http.server --bind :: 9097 --directory "$WORK/gwts" >/dev/null 2>&1 &
+    GWTS=$!
+    PIDS+=($GWTS)
+    ad_wait 30 eval '[ "$(inns gw curl -s -m 1 http://127.0.0.1:9097/ || true)" = gw-tailnet ]' || fail "(ad) the host's listener did not start"
+    ad_wait 40 eval '[ "$(phone "http://$GWH_IP:9097/")" = gw-tailnet ]' \
+        || fail "(ad) the phone did not reach the gateway host's own Tailscale address over IPv4"
+    [ "$(phone -g "http://[$GWH_IP6]:9097/")" = gw-tailnet ] \
+        || fail "(ad) the phone did not reach the gateway host's own Tailscale address over IPv6"
+    [ "$(curl_as $GUEST "http://$GWH_IP:9097/")" = BLOCKED ] \
+        || fail "(ad) a WireGuard peer reached the gateway host's Tailscale address"
+    # Only the tailnet address: the same listener on the host's other
+    # addresses stays the firewall's.
+    [ "$(phone http://10.8.0.1:9097/)" = BLOCKED ] \
+        || fail "(ad) the phone reached the gateway host's DNS address on a port no grant opens"
+    printf 'GET / HTTP/1.0\r\n\r\n' | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/outsider/sock" nc "$GWH_IP" 9097 2>/dev/null \
+        | grep >/dev/null gw-tailnet && fail "(ad) another user's device reached the gateway host's Tailscale address"
+    kill "$GWTS" 2>/dev/null || true
+    if [ "$SUITE" = all ]; then
+        # Parallax's own router again, for what follows, as in (ac).
+        stop_daemon "(ad)"
+        inns gw tailscale --socket="$TS_SOCK" logout >/dev/null 2>&1 || fail "(ad) could not log the host's tailscaled out"
+        stop_router
+        start_router
+        start_daemon 3600
+        wait_router_back "(ad)"
+        phone_back "(ad)"
+        hs_api DELETE "/api/v1/node/$GWH_NODE" >/dev/null || fail "(ad) could not delete the host's node"
+    fi
+    pass "(ad) the gateway host's own Tailscale is reachable from its user's device over IPv4 and IPv6, not from WireGuard or another user"
 fi
 
 if hs_runs hs-parity; then
@@ -2807,11 +2931,11 @@ PY
     inns gw ip link del wan2
     for ns in tsp tsf; do ip netns del "$PREFIX$ns"; done
     wait_policy 'desk@' out || { hs_policy; fail "(ae) the removed desktop's user stayed in the policy"; }
-    phone_back "(ae)"
+    [ "$SUITE" = all ] && phone_back "(ae)"
 
 fi
 
-if hs_runs hs-lifecycle; then
+if hs_runs hs-edge; then
     # (z) A stopping daemon that can't confirm its router stopped routing
     # keeps the firewall (#119): with the router's socket hidden (a stale bind
     # mount), and with the configuration moved to a Headscale that doesn't

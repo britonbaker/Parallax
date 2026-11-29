@@ -26,6 +26,9 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      # No DWARF debug info: smaller rust-cache and faster test linking.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
       - run: rustup install # the version in rust-toolchain.toml
@@ -55,7 +58,9 @@ jobs:
   headscale-bins:
     # The Headscale docker/headscale.Dockerfile pins, a Tailscale client and
     # Pebble (tests/integration/headscale-binaries.sh), built only when either
-    # file changes and kept in the cache for the shards.
+    # file changes and kept in the cache between runs. The shards take them
+    # from this run's artifact, which a cache that failed to save, was
+    # evicted or belongs to another attempt can't take away.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,12 +76,19 @@ jobs:
           cache: false
       - if: steps.cache.outputs.cache-hit != 'true'
         run: ./tests/integration/headscale-binaries.sh ~/.cache/parallax-headscale
+      - uses: actions/upload-artifact@v4
+        with:
+          name: headscale-bins # not parallax-*: release.yml publishes those
+          path: ~/.cache/parallax-headscale
+          retention-days: 1
+          if-no-files-found: error
 
+  # Ubuntu confines `wg` with AppArmor (files only under /etc/wireguard);
+  # apply pipes the config, so the latest Ubuntu is the one to test on.
+  # Each job runs all shards of tests/integration/netns.sh concurrently on one
+  # runner (NETNS_SUITE=parallel, sharing one binary copy in tmpfs), keeping
+  # CI fast without multiplying GitHub jobs.
   integration:
-    # Ubuntu confines `wg` with AppArmor (files only under /etc/wireguard);
-    # apply pipes the config, so the latest Ubuntu is the one to test on.
-    # tests/integration/netns.sh in shards (NETNS_SUITE), each on its own
-    # runner and fresh namespaces; together they are the whole test.
     runs-on: ubuntu-latest
     needs: [netns-bin, headscale-bins]
     strategy:
@@ -85,36 +97,29 @@ jobs:
         # root: as the Docker image runs it. unit: as the native service
         # (packaging/systemd/parallax.service), unprivileged and sandboxed.
         daemon: [root, unit]
-        suite: [wg, hs-core, hs-lifecycle, hs-features, hs-parity]
-    name: integration (${{ matrix.daemon }}, ${{ matrix.suite }})
+    name: integration (${{ matrix.daemon }})
     env:
       NETNS_DAEMON: ${{ matrix.daemon }}
-      NETNS_SUITE: ${{ matrix.suite }}
+      NETNS_SUITE: parallel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: netns-bin
           path: ${{ runner.temp }}/netns-bin
-      - if: matrix.suite != 'wg'
-        uses: actions/cache/restore@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: ~/.cache/parallax-headscale
-          key: headscale-bins-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('docker/headscale.Dockerfile', 'tests/integration/headscale-binaries.sh') }}
-          fail-on-cache-miss: true
+          name: headscale-bins
+          path: ${{ runner.temp }}/headscale-bins
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nftables wireguard-tools dnsmasq-base dnsutils curl openssl iputils-ping iptables ipset
-      - shell: bash
-        run: |
+      - run: |
           # An artifact keeps no file modes.
-          chmod +x "$RUNNER_TEMP/netns-bin/parallax"
-          if [ "$NETNS_SUITE" != wg ]; then
-            hs=~/.cache/parallax-headscale
-            export HEADSCALE=$hs/headscale TAILSCALED=$hs/tailscaled TAILSCALE=$hs/tailscale PEBBLE=$hs/pebble
-          fi
+          hs=$RUNNER_TEMP/headscale-bins
+          chmod +x "$RUNNER_TEMP/netns-bin/parallax" "$hs/headscale" "$hs/tailscaled" "$hs/tailscale" "$hs/pebble"
           sudo env PATH="$PATH" NETNS_SUITE="$NETNS_SUITE" NETNS_DAEMON="$NETNS_DAEMON" \
-            PARALLAX="$RUNNER_TEMP/netns-bin/parallax" HEADSCALE="${HEADSCALE:-}" TAILSCALED="${TAILSCALED:-}" \
-            TAILSCALE="${TAILSCALE:-}" PEBBLE="${PEBBLE:-}" ./tests/integration/netns.sh
-      - if: matrix.daemon == 'unit' && matrix.suite == 'wg'
+            PARALLAX="$RUNNER_TEMP/netns-bin/parallax" HEADSCALE="$hs/headscale" TAILSCALED="$hs/tailscaled" \
+            TAILSCALE="$hs/tailscale" PEBBLE="$hs/pebble" ./tests/integration/netns.sh
+      - if: matrix.daemon == 'unit'
         run: |
           systemd-analyze security --offline=true --threshold=20 packaging/systemd/parallax.service
           systemd-analyze security --offline=true --threshold=30 packaging/systemd/parallax-tailscaled.service
@@ -123,8 +128,12 @@ jobs:
     # The image as release.yml builds it, from the package job's amd64
     # binary (--target release), and the Headscale image; both cached
     # layer by layer, then run as docker/compose.yml runs them.
+    # It only reads the cache: images (amd64) writes the same scopes, and
+    # two writers of one scope fight over its entries.
     runs-on: ubuntu-latest
     needs: package
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: false # an artifact per build, which nothing reads
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -132,12 +141,16 @@ jobs:
           name: parallax-amd64
           path: dist/parallax-amd64
       - uses: docker/setup-buildx-action@v4
-      # The cache's URL and token, which buildx needs in the run steps.
-      - uses: crazy-max/ghaction-github-runtime@v4
-      - run: |
-          docker buildx build --load -t parallax:ci -f docker/Dockerfile --target release \
-            --cache-from type=gha,scope=parallax-release-amd64 \
-            --cache-to type=gha,mode=max,scope=parallax-release-amd64 .
+      # build-push-action hands buildx the cache's token itself, so no later
+      # step sees it.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: release
+          load: true
+          tags: parallax:ci
+          cache-from: type=gha,scope=parallax-release-amd64
       - run: docker run --rm --entrypoint parallax parallax:ci --version
       # The image's own tailscaled must take the start-up settings it ships
       # with (#120): stopped and advertising nothing, still open to changes.
@@ -155,10 +168,13 @@ jobs:
           docker run --rm -v "$PWD/docker:/var/run/tailscale:ro" --entrypoint sh parallax:ci -c \
             'mountpoint -q /var/run/tailscale && ! mountpoint -q /var/lib'
       # The Headscale image, and the configuration we ship, which it must accept.
-      - run: |
-          docker buildx build --load -t parallax-headscale:ci -f docker/headscale.Dockerfile \
-            --cache-from type=gha,scope=headscale-amd64 \
-            --cache-to type=gha,mode=max,scope=headscale-amd64 docker
+      - uses: docker/build-push-action@v6
+        with:
+          context: docker
+          file: docker/headscale.Dockerfile
+          load: true
+          tags: parallax-headscale:ci
+          cache-from: type=gha,scope=headscale-amd64
       - run: docker run --rm -v "$PWD/docker/headscale:/etc/headscale:ro" parallax-headscale:ci check config -f /etc/headscale/config.yaml
       - run: sudo modprobe wireguard
       - run: sudo sysctl -w net.ipv4.ip_forward=1
@@ -240,12 +256,20 @@ jobs:
       - if: steps.nfpm.outputs.cache-hit != 'true'
         run: GOBIN=~/.cache/nfpm go install github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM_VERSION
       - run: echo ~/.cache/nfpm >> "$GITHUB_PATH"
+      # The licenses of the crates in the binary (about.toml), cached per
+      # Cargo.lock and template so unchanged dependencies skip the scan.
+      - id: licenses
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/licenses
+          key: licenses-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_ABOUT_VERSION }}-${{ hashFiles('Cargo.lock', 'about.toml', 'about.hbs') }}
       - id: about
+        if: steps.licenses.outputs.cache-hit != 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/cargo-about
           key: cargo-about-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_ABOUT_VERSION }}-${{ matrix.about_sha256 }}
-      - if: steps.about.outputs.cache-hit != 'true'
+      - if: steps.licenses.outputs.cache-hit != 'true' && steps.about.outputs.cache-hit != 'true'
         shell: bash
         run: |
           tarball=cargo-about-$CARGO_ABOUT_VERSION-${{ matrix.about }}.tar.gz
@@ -254,13 +278,14 @@ jobs:
           mkdir -p ~/.cache/cargo-about
           tar xzf "$tarball" --strip-components 1 -C ~/.cache/cargo-about "${tarball%.tar.gz}/cargo-about"
           rm "$tarball"
-      # The licenses of the crates in the binary (about.toml), which their
-      # licenses ask copies of it to carry.
       - name: THIRD-PARTY-LICENSES
         shell: bash
         run: |
-          mkdir dist
-          ~/.cache/cargo-about/cargo-about generate --locked --fail about.hbs -o dist/THIRD-PARTY-LICENSES
+          mkdir -p dist ~/.cache/licenses
+          if [ ! -s ~/.cache/licenses/THIRD-PARTY-LICENSES ]; then
+            ~/.cache/cargo-about/cargo-about generate --locked --fail about.hbs -o ~/.cache/licenses/THIRD-PARTY-LICENSES
+          fi
+          cp ~/.cache/licenses/THIRD-PARTY-LICENSES dist/THIRD-PARTY-LICENSES
           grep -q '^  - ring ' dist/THIRD-PARTY-LICENSES
       - shell: bash # with pipefail
         run: |
@@ -278,44 +303,74 @@ jobs:
           if-no-files-found: error
 
   images:
-    # The release images as release.yml builds them, for both architectures,
-    # without pushing: parallax from the package job's binaries, Headscale
-    # cross-compiled. Each one is loaded and run, arm64 under QEMU.
+    # The release images as release.yml builds them, without pushing:
+    # parallax from the package job's binaries, Headscale cross-compiled.
+    # Each one is loaded and run, arm64 under QEMU. The only writer of
+    # their caches; a cache that won't save fails nothing.
     needs: package
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    name: images (${{ matrix.arch }})
+    env:
+      DOCKER_BUILD_RECORD_UPLOAD: false # an artifact per build, which nothing reads
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      # amd64 takes both, to compare their licenses.
+      - if: matrix.arch == 'amd64'
+        uses: actions/download-artifact@v4
         with:
           pattern: parallax-*
           path: dist
-      - uses: docker/setup-qemu-action@v4
-      - uses: docker/setup-buildx-action@v4
-      # The cache's URL and token, which buildx needs in the run step.
-      - uses: crazy-max/ghaction-github-runtime@v4
+      - if: matrix.arch != 'amd64'
+        uses: actions/download-artifact@v4
+        with:
+          name: parallax-${{ matrix.arch }}
+          path: dist/parallax-${{ matrix.arch }}
       # release.yml attaches one copy for both architectures.
-      - run: cmp dist/parallax-amd64/THIRD-PARTY-LICENSES dist/parallax-arm64/THIRD-PARTY-LICENSES
-      - shell: bash
-        run: |
+      - if: matrix.arch == 'amd64'
+        run: cmp dist/parallax-amd64/THIRD-PARTY-LICENSES dist/parallax-arm64/THIRD-PARTY-LICENSES
+      - if: matrix.arch != 'amd64'
+        uses: docker/setup-qemu-action@v4
+      # build-push-action hands buildx the cache's token itself, so no later
+      # step sees it.
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: release
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: parallax:${{ matrix.arch }}
+          cache-from: type=gha,scope=parallax-release-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=parallax-release-${{ matrix.arch }},ignore-error=true
+      - run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           test -n "$version"
-          for arch in amd64 arm64; do
-            docker buildx build --platform linux/$arch --load -t parallax:$arch \
-              --cache-from type=gha,scope=parallax-release-$arch \
-              --cache-to type=gha,mode=max,scope=parallax-release-$arch \
-              -f docker/Dockerfile --target release .
-            docker run --rm --platform linux/$arch --entrypoint parallax parallax:$arch --version \
-              | grep -Fx "parallax $version"
-            docker run --rm --platform linux/$arch --entrypoint ls parallax:$arch \
-              /usr/share/licenses/parallax/THIRD-PARTY-LICENSES
-            docker buildx build --platform linux/$arch --load -t parallax-headscale:$arch \
-              --cache-from type=gha,scope=headscale-$arch \
-              --cache-to type=gha,mode=max,scope=headscale-$arch \
-              -f docker/headscale.Dockerfile docker
-            docker run --rm --platform linux/$arch parallax-headscale:$arch version
-            docker run --rm --platform linux/$arch --entrypoint ls parallax-headscale:$arch \
-              /usr/share/licenses/headscale/tailscale.com/LICENSE
-          done
+          docker run --rm --platform linux/$ARCH --entrypoint parallax parallax:$ARCH --version \
+            | grep -Fx "parallax $version"
+          docker run --rm --platform linux/$ARCH --entrypoint ls parallax:$ARCH \
+            /usr/share/licenses/parallax/THIRD-PARTY-LICENSES
+        env:
+          ARCH: ${{ matrix.arch }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: docker
+          file: docker/headscale.Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: parallax-headscale:${{ matrix.arch }}
+          cache-from: type=gha,scope=headscale-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=headscale-${{ matrix.arch }},ignore-error=true
+      - run: |
+          docker run --rm --platform linux/$ARCH parallax-headscale:$ARCH version
+          docker run --rm --platform linux/$ARCH --entrypoint ls parallax-headscale:$ARCH \
+            /usr/share/licenses/headscale/tailscale.com/LICENSE
+        env:
+          ARCH: ${{ matrix.arch }}
 
   install-deb:
     # The .deb on a fresh Ubuntu, run as the real service: the user, the

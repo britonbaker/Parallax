@@ -16,10 +16,10 @@ sudo ./tests/integration/netns.sh   # after changes to generate/ or apply
 The netns test needs Linux, root, and `nft`, `wg`, `ip`, `dnsmasq`, `dig`,
 `curl`, `openssl`, `ping` and `python3`; `NETNS_DAEMON=unit` also needs
 `iptables` and `ipset`. CI runs all of these. Each run makes
-its own namespaces, so two can share a machine. CI runs the netns test as
-shards side by side; `NETNS_SUITE=<suite>` runs one of them (the script's
-header lists them), and without it the whole test runs. The toolchain is pinned in
-`rust-toolchain.toml`.
+its own namespaces, so two can share a machine. `NETNS_SUITE=parallel`
+runs all shards side by side on one machine (as CI does); `NETNS_SUITE=<suite>`
+runs one of them (the script's header lists them), and without it the whole
+test runs in order. The toolchain is pinned in `rust-toolchain.toml`.
 
 Golden files: after an intended generator change, run
 `UPDATE_GOLDEN=1 cargo test -p parallax-core --test golden` and review the diff.
