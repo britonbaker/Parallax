@@ -1485,49 +1485,70 @@ fn check_certificates(
     }
 }
 
-/// Everything short of writing: validate, generate, check certificates.
-/// The daemon refuses a change that fails here before saving it; `applied`
-/// as for [`check_certificates`]. Its warnings come with the apply that
-/// follows.
-pub(crate) fn preview(
-    config: &Config,
-    today: Date,
-    learned: &Learned,
-    applied: Option<&ProxyRoutes>,
-) -> anyhow::Result<()> {
+/// Everything short of writing: validate and generate. The daemon refuses
+/// a change that fails here before saving it. Missing certificates don't
+/// refuse it: the apply holds back the proxied access they'd serve, and
+/// removals in the same change still go live (#131). Its warnings come
+/// with the apply that follows.
+pub(crate) fn preview(config: &Config, today: Date, learned: &Learned) -> anyhow::Result<()> {
     check(config)?;
     let model = model_for(config, today, learned)?;
     generate::generate_all(&model, &RealFs)?;
-    check_certificates(&model, applied)?;
     Ok(())
 }
 
+/// What [`apply_config`] did.
+pub(crate) struct Applied {
+    pub warnings: Vec<String>,
+    /// The apply log.
+    pub log: Vec<String>,
+    /// Why the proxied access the change adds is held back: the
+    /// certificate check failed. The rest of the change is live; refusing
+    /// it whole would keep its removals from going live too, and a daemon
+    /// whose saved change can't pass from starting at all (#131).
+    pub held_back: Option<String>,
+}
+
 /// Generate, write and reconcile the live gateway with what the gateway
-/// learned. Returns the warnings and the apply log.
-/// `before_live` runs before anything is written or changed; its error
-/// stops the apply there. `applied` as for [`check_certificates`].
+/// learned. `before_live` runs before anything is written or changed, told
+/// whether the proxied access the change adds is held back; its error
+/// stops the apply there. `applied` as for [`check_certificates`]. A
+/// failed certificate check refuses the apply unless `hold_back` (the
+/// daemon, which serves what it may and retries).
 pub(crate) fn apply_config(
     config: &Config,
     out: &Path,
     today: Date,
     learned: &Learned,
     applied: Option<&ProxyRoutes>,
-    before_live: impl FnOnce(&Model<'_>) -> anyhow::Result<()>,
-) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    hold_back: bool,
+    before_live: impl FnOnce(&Model<'_>, bool) -> anyhow::Result<()>,
+) -> anyhow::Result<Applied> {
     let model = model_for(config, today, learned)?;
     let mut bundle = generate::generate_all(&model, &RealFs)?;
     let mut warnings = std::mem::take(&mut bundle.warnings);
     warnings.extend(public_ip_unknown(config, model.public_ip()));
     warnings.extend(model.name_problems());
-    warnings.extend(check_certificates(&model, applied)?);
+    let held_back = match check_certificates(&model, applied) {
+        Ok(more) => {
+            warnings.extend(more);
+            None
+        }
+        Err(e) if hold_back => Some(format!("{e:#}")),
+        Err(e) => return Err(e),
+    };
     let runner = RealRunner;
     let sys = System {
         fs: &RealFs,
         runner: &runner,
     };
-    before_live(&model)?;
+    before_live(&model, held_back.is_some())?;
     let report = parallax_core::apply::apply(&model, &bundle, out, sys)?;
-    Ok((warnings, report.log))
+    Ok(Applied {
+        warnings,
+        log: report.log,
+        held_back,
+    })
 }
 
 /// Look up the home's public IP ([`parallax_core::public_ip`]). Blocks
@@ -1685,10 +1706,12 @@ fn run() -> anyhow::Result<()> {
                     };
                     // No daemon, so no proxy is running to hand routes to,
                     // nor a last apply to let a missing certificate through.
-                    let (warnings, log) =
-                        apply_config(&config, &out.out, today(), &learned, None, |_| Ok(()))?;
-                    notes.extend(warnings);
-                    anyhow::Ok((notes, log))
+                    let applied =
+                        apply_config(&config, &out.out, today(), &learned, None, false, |_, _| {
+                            Ok(())
+                        })?;
+                    notes.extend(applied.warnings);
+                    anyhow::Ok((notes, applied.log))
                 })?;
                 print_warnings(&warnings);
                 for line in log {

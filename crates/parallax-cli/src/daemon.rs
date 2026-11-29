@@ -1331,7 +1331,8 @@ struct Engine {
     /// What the proxy's certificate check covered at the last apply that
     /// changed the firewall, narrowed by every failed one since to what
     /// both grant: a change granting no more goes through without its CA
-    /// bundle or a certificate (#116).
+    /// bundle or a certificate (#116). One that held back what it adds
+    /// counts only what the proxy then got (#131).
     applied_proxy: Option<ProxyRoutes>,
     /// Who may hold each tunnel address live: what a good apply set up,
     /// and what every apply since may have, failed ones too. Narrowing
@@ -1531,6 +1532,50 @@ fn narrow_proxy(
     }
 }
 
+/// The routes an apply hands the proxy, and what the certificate check
+/// counts them as from then on: `new` and `checked` in full, or, when the
+/// proxied access the change adds is held back (#131), only what they and
+/// the last apply's `applied` both grant (nothing, with no apply before),
+/// on `new`'s listeners. Firewall, WireGuard and DNS take the change in
+/// full meanwhile: the proxy refuses who it doesn't serve.
+fn proxy_for(
+    applied: Option<&ProxyRoutes>,
+    new: ProxyRoutes,
+    checked: ProxyRoutes,
+    held_back: bool,
+) -> (ProxyRoutes, ProxyRoutes) {
+    if !held_back {
+        return (new, checked);
+    }
+    // The certificates and CA bundle stay the last apply's, as while
+    // narrowing (#104); the listeners are where the firewall now sends.
+    let both = |routes: &ProxyRoutes| match applied {
+        Some(applied) => ProxyRoutes {
+            listen: routes.listen,
+            also_listen: routes.also_listen.clone(),
+            ..generate::proxy::overlap(applied, routes, &[])
+        },
+        None => ProxyRoutes {
+            sites: Vec::new(),
+            ..routes.clone()
+        },
+    };
+    let mut counted = both(&checked);
+    // The last apply's placeholders (sites no one could use yet) for
+    // hostnames the change keeps: they grant nothing, and dropping them
+    // would hold back a change back to that configuration too.
+    for a in applied.into_iter().flat_map(|a| &a.sites) {
+        let kept = checked
+            .sites
+            .iter()
+            .any(|s| s.hostname == a.hostname && s.service == a.service);
+        if a.allowed.is_empty() && kept && !counted.sites.iter().any(|s| s.hostname == a.hostname) {
+            counted.sites.push(a.clone());
+        }
+    }
+    (both(&new), counted)
+}
+
 /// After a good apply: the proxy serves the new `routes` in full, recorded
 /// in `served`. Waits only until they're in force, not for open
 /// connections, which they grant at least as much as the narrowed ones.
@@ -1632,10 +1677,12 @@ impl Engine {
         self.publish.send_replace(Some(self.view.clone()));
     }
 
+    /// Fails only if the gateway isn't up: proxied access held back for a
+    /// missing certificate (#131) is retried like any failed apply.
     fn first_apply(&mut self) -> anyhow::Result<()> {
         match self.apply("startup") {
-            (_, None) => Ok(()),
-            (_, Some(e)) => bail!("the first apply failed: {e}"),
+            (_, Some(e)) if self.view.applied.is_none() => bail!("the first apply failed: {e}"),
+            _ => Ok(()),
         }
     }
 
@@ -1769,17 +1816,22 @@ impl Engine {
         let (servers, rt) = (&self.servers, &self.rt);
         let (served, dns_served) = (&mut self.proxy_routes, &mut self.dns_routes);
         let (confirmed, dns_confirmed) = (&mut self.proxy_confirmed, &mut self.dns_confirmed);
-        let holders = &self.holders;
+        let (holders, applied_proxy) = (&self.holders, self.applied_proxy.as_ref());
         let mut headscale = None;
         let applied = crate::apply_config(
             &self.view.config,
             &self.out,
             today,
             &self.view.learned(),
-            self.applied_proxy.as_ref(),
-            |model| {
-                let checked = generate::proxy::certificate_check(model);
-                let new = generate::proxy::build(model);
+            applied_proxy,
+            true,
+            |model, held_back| {
+                let (new, checked) = proxy_for(
+                    applied_proxy,
+                    generate::proxy::build(model),
+                    generate::proxy::certificate_check(model),
+                    held_back,
+                );
                 let new_dns = generate::dns::build(model);
                 let new_holders = Holders::of(model);
                 narrow_proxy(
@@ -1806,11 +1858,12 @@ impl Engine {
             },
         );
         match applied {
-            Ok((warnings, applied)) => {
-                let lines: Vec<String> = warnings
+            Ok(applied) => {
+                let lines: Vec<String> = applied
+                    .warnings
                     .into_iter()
                     .map(|w| format!("warning: {w}"))
-                    .chain(applied)
+                    .chain(applied.log)
                     .collect();
                 lines.iter().for_each(log);
                 let server = &self.view.config.server;
@@ -1822,15 +1875,30 @@ impl Engine {
                     self.applied_proxy = Some(checked);
                     if let Some(servers) = &self.servers {
                         let dns_failed = widen_dns(&self.rt, &servers.dns, &dns).err();
-                        let proxy_failed =
-                            widen_proxy(&self.rt, &servers.proxy, &mut self.proxy_routes, routes)
-                                .err();
                         // In force, and wider than anything older an open
                         // connection or query may still hold.
                         self.dns_confirmed = dns_failed.is_none();
-                        self.proxy_confirmed = proxy_failed.is_none();
                         failed.extend(dns_failed);
-                        failed.extend(proxy_failed);
+                        // Held back, a proxy already serving the held routes
+                        // keeps them: without the CA bundle a reload fails
+                        // and refuses everyone. One that isn't (its routes
+                        // failed to load, or listeners to close) reloads.
+                        let serving = self.proxy_confirmed
+                            && self
+                                .proxy_routes
+                                .as_ref()
+                                .is_some_and(|served| served.serves_alike(&routes));
+                        if applied.held_back.is_none() || !serving {
+                            let proxy_failed = widen_proxy(
+                                &self.rt,
+                                &servers.proxy,
+                                &mut self.proxy_routes,
+                                routes,
+                            )
+                            .err();
+                            self.proxy_confirmed = proxy_failed.is_none();
+                            failed.extend(proxy_failed);
+                        }
                     } else {
                         self.proxy_routes = Some(routes);
                     }
@@ -1841,6 +1909,11 @@ impl Engine {
                 // What the activity log attributes by from now on.
                 self.view.applied = Some(Arc::clone(&self.view.config));
                 self.view.applied_tailnet = self.view.tailnet.clone();
+                failed.extend(applied.held_back.map(|e| {
+                    anyhow!(
+                        "{e}; proxied access the last apply didn't give waits until that's fixed"
+                    )
+                }));
                 if let Some((policy, dns)) = headscale {
                     self.view.headscale = Some(Arc::new(HeadscaleWanted {
                         config: Arc::clone(&self.view.config),
@@ -2072,7 +2145,7 @@ impl Engine {
         self.view.revision = self.view.revision.wrapping_add(1);
     }
 
-    /// Validate, look up names it adds, generate and check certificates;
+    /// Validate, look up names it adds and generate;
     /// only then save. Returns the reply refusing the change. Warnings come
     /// with the apply that follows.
     fn save(&mut self, config: Config, revision: u64) -> Result<(), Reply> {
@@ -2136,13 +2209,7 @@ impl Engine {
             names: resolved,
             tailnet: self.tailnet_for(&config).as_deref().cloned(),
         };
-        crate::preview(
-            &config,
-            crate::today(),
-            &learned,
-            self.applied_proxy.as_ref(),
-        )
-        .map_err(refuse)?;
+        crate::preview(&config, crate::today(), &learned).map_err(refuse)?;
         self.rt
             .block_on(self.store.save(&config))
             .map_err(|e| refuse(e.into()))?;
@@ -2368,6 +2435,109 @@ mod tests {
         let mut elsewhere = applied.clone();
         elsewhere.upstream_ca = "/nonexistent/other.pem".into();
         assert!(crate::check_certificates(&narrow, Some(&elsewhere)).is_err());
+    }
+
+    /// #131: without its CA bundle, a change that takes one peer's proxied
+    /// access away and gives another some isn't refused whole. The proxy
+    /// serves neither, and counts as serving that for the next check, so
+    /// a retry is held back alike until the bundle is back.
+    #[test]
+    fn a_missing_ca_holds_back_the_additions_not_the_removals() {
+        use parallax_core::testing::{canonical_config, keypair, today};
+        use parallax_core::Model;
+        let mut before = canonical_config();
+        before.services[0].hostnames = vec!["immich.mydomain.com".into()];
+        before.server.proxy.upstream_ca = "/nonexistent/ca.pem".into();
+        let mut after = before.clone();
+        let sister = after.peers.iter().position(|p| p.name == "sister-phone");
+        let mut cousin = after.peers.remove(sister.unwrap());
+        cousin.name = "cousin-phone".into();
+        let wg = cousin.wireguard.as_mut().unwrap();
+        wg.public_key = keypair(4).public;
+        wg.private_key = Some(keypair(4).private);
+        wg.address = Some("10.8.2.2".parse().unwrap());
+        after.peers.push(cousin);
+        let (before, after) = (
+            Model::resolve(&before, today()).unwrap(),
+            Model::resolve(&after, today()).unwrap(),
+        );
+        let applied = generate::proxy::certificate_check(&before);
+        let allowed = |routes: &ProxyRoutes, addr: &str| {
+            routes.sites.iter().any(|s| s.allows(addr.parse().unwrap()))
+        };
+        assert!(allowed(&applied, "10.8.2.1"));
+        assert!(crate::check_certificates(&after, Some(&applied)).is_err());
+
+        let (new, checked) = (
+            generate::proxy::build(&after),
+            generate::proxy::certificate_check(&after),
+        );
+        let (served, counted) = proxy_for(Some(&applied), new.clone(), checked.clone(), true);
+        assert!(
+            !allowed(&served, "10.8.2.1"),
+            "the removed peer kept Immich"
+        );
+        assert!(!allowed(&served, "10.8.2.2"), "the added peer got Immich");
+        assert!(counted.grants_no_more_than(&applied));
+        assert!(crate::check_certificates(&after, Some(&counted)).is_err());
+        assert_eq!(
+            proxy_for(Some(&counted), new.clone(), checked.clone(), true).0,
+            served
+        );
+        // Not held back: the change in full.
+        let full = proxy_for(Some(&applied), new.clone(), checked.clone(), false).0;
+        assert!(allowed(&full, "10.8.2.2"));
+        // Nothing applied yet (a restart): nothing served, but listening
+        // where the firewall sends.
+        let (none, counted) = proxy_for(None, new.clone(), checked.clone(), true);
+        assert!(none.sites.is_empty() && counted.sites.is_empty());
+        assert_eq!(none.listens(), new.listens());
+        // Moved to another port meanwhile: the old one isn't held open.
+        let mut elsewhere = applied.clone();
+        elsewhere.listen.set_port(9443);
+        let (served, _) = proxy_for(Some(&elsewhere), new.clone(), checked, true);
+        assert_eq!(served.listens(), new.listens());
+    }
+
+    /// #131: a held-back apply keeps the placeholder of a site no one may
+    /// use yet, so going back to the last apply's configuration isn't
+    /// held back too.
+    #[test]
+    fn a_held_back_apply_keeps_placeholders() {
+        use parallax_core::testing::{canonical_config, keypair, today};
+        use parallax_core::Model;
+        let mut before = canonical_config();
+        before.services[0].hostnames = vec!["immich.mydomain.com".into()];
+        before.server.proxy.upstream_ca = "/nonexistent/ca.pem".into();
+        let sister = before.peers.iter().position(|p| p.name == "sister-phone");
+        let sister = &mut before.peers[sister.unwrap()];
+        sister.enabled = false;
+        let mut cousin = sister.clone();
+        cousin.name = "cousin-phone".into();
+        cousin.enabled = true;
+        let wg = cousin.wireguard.as_mut().unwrap();
+        wg.public_key = keypair(4).public;
+        wg.private_key = Some(keypair(4).private);
+        wg.address = Some("10.8.2.2".parse().unwrap());
+        let mut after = before.clone();
+        after.peers.push(cousin);
+        let (before, after) = (
+            Model::resolve(&before, today()).unwrap(),
+            Model::resolve(&after, today()).unwrap(),
+        );
+        let applied = generate::proxy::certificate_check(&before);
+        assert!(
+            applied.sites.iter().all(|s| s.allowed.is_empty()),
+            "{applied:?}"
+        );
+        assert!(!applied.sites.is_empty(), "no placeholder to keep");
+        let (_, counted) = proxy_for(
+            Some(&applied),
+            generate::proxy::build(&after),
+            generate::proxy::certificate_check(&after),
+            true,
+        );
+        assert!(crate::check_certificates(&before, Some(&counted)).is_ok());
     }
 
     /// `immich.mydomain.com` for `allowed`, or no site for none; neither
