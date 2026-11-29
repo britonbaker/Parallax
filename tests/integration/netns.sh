@@ -514,7 +514,8 @@ start_daemon() { # reconcile interval in seconds
         PIDS+=($!)
     fi
     for _ in $(seq 100); do
-        if $P status >/dev/null 2>&1 && inns gw ss -Hltn 'sport = :53' | grep >/dev/null . \
+        # Up once it answers, even about a failed apply ((ab) restarts it so).
+        if { $P status 2>&1 || true; } | grep >/dev/null 'last apply' && inns gw ss -Hltn 'sport = :53' | grep >/dev/null . \
             && inns gw ss -Hltn 'sport = :8443' | grep >/dev/null .; then
             if [ "$MODE" = unit ]; then
                 # 0 would mean it already exited, and `kill 0` hits this whole test.
