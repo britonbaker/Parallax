@@ -1274,8 +1274,9 @@ pub(crate) fn withdraw_router(
         interfaces.dedup();
     }
     if !tailscaled_reachable(socket, &interfaces, TAILSCALED_BACK)? {
-        // Gone for now, but Parallax's own router comes back with the
-        // routes it saved when its tailscaled restarts.
+        // Gone for now, but a router Parallax logged in may come back with
+        // the routes it saved when its tailscaled restarts: the host's own
+        // does (Parallax's own starts with none, #120).
         if known.is_some() {
             return Err(format!(
                 "can't reach Parallax's router at {socket}; restarted, it would route again"

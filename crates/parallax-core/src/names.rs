@@ -28,8 +28,9 @@
 //!   Problems that were already there don't block unrelated changes, so a
 //!   resolver being down never stops removing a peer or a grant. They're
 //!   told apart by what they're about (a name, or what a rule opens), not
-//!   their message, and a rule is refused only if its grant didn't have it
-//!   or the change moved its name's answer.
+//!   their message. A rule that gives nothing on the home's public IP is
+//!   refused unless each peer it gives nothing held it before and its name
+//!   gave nothing there then too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -146,6 +147,31 @@ pub fn lookup(
     resolver: &dyn Resolver,
     name: &str,
 ) -> Result<Vec<Ipv4Addr>, String> {
+    ask(config, resolver, name).and_then(|answer| answer.allowed(config, public_ip, name))
+}
+
+/// What a resolver said for a name, before [`refused`] has its say.
+struct Answer {
+    addresses: Vec<Ipv4Addr>,
+    upstream: Ipv4Addr,
+}
+
+impl Answer {
+    fn allowed(
+        self,
+        config: &Config,
+        public_ip: Option<Ipv4Addr>,
+        name: &str,
+    ) -> Result<Vec<Ipv4Addr>, String> {
+        match refused(config, public_ip, name, &self.addresses) {
+            Some(why) => Err(format!("{why} (asked {})", self.upstream)),
+            None => Ok(self.addresses),
+        }
+    }
+}
+
+/// [`lookup`] without judging the answer.
+fn ask(config: &Config, resolver: &dyn Resolver, name: &str) -> Result<Answer, String> {
     let network = network_of(config, name)
         .ok_or_else(|| format!("{name} is not under any network's domains"))?;
     let mut failures = Vec::new();
@@ -154,10 +180,10 @@ pub fn lookup(
             Ok(mut addresses) => {
                 addresses.sort();
                 addresses.dedup();
-                return match refused(config, public_ip, name, &addresses) {
-                    Some(why) => Err(format!("{why} (asked {upstream})")),
-                    None => Ok(addresses),
-                };
+                return Ok(Answer {
+                    addresses,
+                    upstream: *upstream,
+                });
             }
             Err(e) => failures.push(format!("{upstream}: {e}")),
         }
@@ -309,17 +335,10 @@ impl<'a> Opens<'a> {
 /// What each grant's rules open at named hosts, by grant name.
 type Openings<'a> = BTreeMap<&'a str, BTreeSet<Opening<'a>>>;
 
-/// Only grants someone holds: a rule in a grant nobody had yet (created,
-/// then attached) is new to whoever gets it.
 fn openings(config: &Config) -> Openings<'_> {
-    let held: BTreeSet<&str> = tier::tiers(config)
-        .iter()
-        .flat_map(|t| t.grants.iter().map(|g| g.name.as_str()))
-        .collect();
     config
         .grants
         .iter()
-        .filter(|g| held.contains(g.name.as_str()))
         .map(|g| {
             let opens = g
                 .rules
@@ -332,21 +351,107 @@ fn openings(config: &Config) -> Openings<'_> {
         .collect()
 }
 
-/// Whether `map` has `opening` for `grant` of the new configuration: under
-/// its own name in `opened` (the old configuration), or for a grant new
-/// by name, under any old grant that's gone from `kept` (a rename).
-fn held<'a>(
-    map: &Openings<'a>,
-    opened: &Openings<'a>,
-    kept: &BTreeSet<&'a str>,
-    grant: &'a str,
-    opening: &Opening<'a>,
-) -> bool {
-    let has = |g: &str| map.get(g).is_some_and(|set| set.contains(opening));
-    if opened.contains_key(grant) {
-        return has(grant);
+/// Each peer's grants (its own and every `everyone` grant), by peer name;
+/// none for a peer without any.
+fn holdings(config: &Config) -> BTreeMap<&str, BTreeSet<&str>> {
+    config
+        .peers
+        .iter()
+        .map(|p| {
+            let grants = tier::grant_names(config, p).into_iter().collect();
+            (p.name.as_str(), grants)
+        })
+        .collect()
+}
+
+/// What `old` had, for telling whether a rule's problem in `new` is old.
+struct Before<'a> {
+    openings: Openings<'a>,
+    holdings: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    /// Grants of `old` that `new` doesn't have: one may have been renamed.
+    gone: BTreeSet<&'a str>,
+    /// `old`'s `everyone` grants.
+    everyone: BTreeSet<&'a str>,
+    /// Grants a tier of `old` that doesn't reach everything held.
+    limited: BTreeSet<&'a str>,
+    /// Names that didn't resolve under `old`, or whose answer it refused.
+    broken: BTreeSet<&'a str>,
+}
+
+impl<'a> Before<'a> {
+    fn of(
+        old: &'a Config,
+        old_public_ip: Option<Ipv4Addr>,
+        resolved: &Resolved,
+        new: &Config,
+    ) -> Before<'a> {
+        Before {
+            openings: openings(old),
+            holdings: holdings(old),
+            everyone: old
+                .grants
+                .iter()
+                .filter(|g| g.everyone)
+                .map(|g| g.name.as_str())
+                .collect(),
+            limited: tier::tiers(old)
+                .into_iter()
+                .filter(|t| !t.reaches_everything())
+                .flat_map(|t| t.grants.into_iter().map(|g| g.name.as_str()))
+                .collect(),
+            broken: used(old)
+                .into_iter()
+                .filter(|name| {
+                    resolved.get(*name).is_none_or(|addresses| {
+                        refused(old, old_public_ip, name, addresses).is_some()
+                    })
+                })
+                .collect(),
+            gone: old
+                .grants
+                .iter()
+                .map(|g| g.name.as_str())
+                .filter(|g| new.grant(g).is_none())
+                .collect(),
+        }
     }
-    opened.keys().filter(|g| !kept.contains(*g)).any(|g| has(g))
+
+    /// The grants of `old` that `grant` of `new` carries on: itself, or
+    /// for a grant new by name, any that's gone (a rename).
+    fn was<'g>(&'g self, grant: &'g str) -> Vec<&'g str> {
+        if self.openings.contains_key(grant) {
+            vec![grant]
+        } else {
+            self.gone.iter().copied().collect()
+        }
+    }
+
+    fn opened(&self, grant: &str, opening: &Opening<'_>) -> bool {
+        self.openings
+            .get(grant)
+            .is_some_and(|set| set.contains(opening))
+    }
+
+    /// `peer` held `opening` through `grant` of `new` before. A peer new
+    /// by name (or renamed) has no before of its own. It counts as having
+    /// held it if a limited peer held it (the caller checks its name gave
+    /// nothing there then, so it gave that peer nothing too), or `grant` is
+    /// for everyone now and was before, held by a peer: adding a peer isn't
+    /// refused for what an `everyone` grant had all along (#85), but giving
+    /// a new peer a grant only the owner held is.
+    fn held(&self, peer: &str, grant: &str, opening: &Opening<'_>, everyone: bool) -> bool {
+        let was = self.was(grant);
+        match self.holdings.get(peer) {
+            Some(grants) => was
+                .into_iter()
+                .any(|g| grants.contains(g) && self.opened(g, opening)),
+            None => was.into_iter().any(|g| {
+                self.opened(g, opening)
+                    && (self.limited.contains(g)
+                        || (everyone && self.everyone.contains(g) && !self.holdings.is_empty()))
+            }),
+        }
+    }
 }
 
 /// [`problems`], each with what it's about.
@@ -404,8 +509,11 @@ fn problems_about<'a>(
 /// new to the configuration, or asked through other resolvers than in `old`
 /// (its `upstream_dns` changed, or its zone moved to another network).
 pub fn asked_on_save<'a>(old: Option<&Config>, new: &'a Config) -> BTreeSet<&'a str> {
-    fn resolvers<'c>(config: &'c Config, name: &str) -> Option<&'c [Ipv4Addr]> {
-        network_of(config, name).map(|n| n.upstream_dns.as_slice())
+    // A zone moved to another network is asked again even through the
+    // same resolver addresses: on another network they may be another
+    // server.
+    fn resolvers<'c>(config: &'c Config, name: &str) -> Option<(&'c str, &'c [Ipv4Addr])> {
+        network_of(config, name).map(|n| (n.name.as_str(), n.upstream_dns.as_slice()))
     }
     let Some(old) = old else {
         return used(new);
@@ -417,7 +525,30 @@ pub fn asked_on_save<'a>(old: Option<&Config>, new: &'a Config) -> BTreeSet<&'a 
         .collect()
 }
 
-/// Before saving `new` over `old`: look up the names [`asked_on_save`], and
+/// The names a save of `new` over `old` looks up ([`check_save`]): those
+/// [`asked_on_save`], those nothing is known of (just started, a restore,
+/// or never found), so a rule is judged by an answer rather than none, and
+/// those whose known answer `new` refuses with `public_ip` as the home's
+/// public IP (a network renumbered under it).
+pub fn asked_by_save<'a>(
+    old: Option<&Config>,
+    new: &'a Config,
+    public_ip: Option<Ipv4Addr>,
+    known: &Resolved,
+) -> BTreeSet<&'a str> {
+    let fresh = asked_on_save(old, new);
+    used(new)
+        .into_iter()
+        .filter(|name| {
+            fresh.contains(name)
+                || known
+                    .get(*name)
+                    .is_none_or(|addresses| refused(new, public_ip, name, addresses).is_some())
+        })
+        .collect()
+}
+
+/// Before saving `new` over `old`: look up the names [`asked_by_save`], and
 /// refuse the change if one doesn't resolve or the change adds a problem.
 /// `old_public_ip` and `public_ip` are the home's public IP in effect under
 /// each. Returns the names to use from now on.
@@ -429,42 +560,48 @@ pub fn check_save(
     resolver: &dyn Resolver,
     known: &Resolved,
 ) -> Result<Resolved, Vec<String>> {
+    // What `old`'s names had: `known`, and for one nothing is known of,
+    // what `old`'s resolvers say now. Without it, a cold cache would make
+    // every rule on the name look broken before, so old.
+    let mut had_then = known.clone();
     let mut resolved = known.clone();
     let mut failed = Vec::new();
-    // Names `old` already had, through the same resolvers, keep what they
-    // have; one never found is an old problem, and the regular lookups keep
-    // trying it. The others ([`asked_on_save`]) are asked now and must
-    // resolve, even if an answer for one is lying around (from a
+    // Names `old` had, through the same resolvers, with an answer `new`
+    // allows, keep it. The others are asked now. Those [`asked_on_save`]
+    // must resolve, even if an answer for one is lying around (from a
     // configuration a restore replaced, or from the resolvers this change
-    // replaces). A known answer `new` no longer allows (its network was
-    // renumbered in this change) is asked again too.
+    // replaces); for the rest, whether this change made them worse is for
+    // the comparison of problems below.
     let fresh = asked_on_save(old, new);
     let had = old.map(used).unwrap_or_default();
-    for name in used(new) {
-        let still_fine = match known.get(name) {
-            Some(addresses) => refused(new, public_ip, name, addresses).is_none(),
-            None => true,
+    for name in asked_by_save(old, new, public_ip, known) {
+        let cold = had.contains(name) && !known.contains_key(name);
+        let then = match old {
+            Some(old) if cold => Some(ask(old, resolver, name)),
+            _ => None,
         };
-        if !fresh.contains(name) && still_fine {
-            continue;
+        if let Some(Ok(answer)) = &then {
+            had_then.insert(name.to_string(), answer.addresses.clone());
         }
-        match lookup(new, public_ip, resolver, name) {
+        // Through the same resolvers, one answer does for both.
+        let now = match then {
+            Some(then) if !fresh.contains(name) => then,
+            _ => ask(new, resolver, name),
+        };
+        match now.and_then(|answer| answer.allowed(new, public_ip, name)) {
             Ok(addresses) => {
                 resolved.insert(name.to_string(), addresses);
             }
-            // A name kept from `old`: whether this change made it worse is
-            // for the comparison of problems below, not the lookup.
             Err(_) if !fresh.contains(name) => {}
             // New resolvers that can't answer for a name nothing knows an
             // answer for. If `old`'s resolvers can't either, it's an old
             // problem (a resolver change mustn't need every broken name
-            // fixed first); if they can, this change breaks it. Nothing
-            // known may also mean nothing has asked yet (just started, a
-            // restore), so `old`'s are asked rather than assumed broken.
-            Err(why) if had.contains(name) && !known.contains_key(name) => {
-                let answers_before =
-                    old.is_some_and(|old| lookup(old, old_public_ip, resolver, name).is_ok());
-                if answers_before {
+            // fixed first); if they can, this change breaks it.
+            Err(why) if cold => {
+                let answered_then = had_then.get(name).zip(old).is_some_and(|(addresses, old)| {
+                    refused(old, old_public_ip, name, addresses).is_none()
+                });
+                if answered_then {
                     failed.push(why);
                 }
             }
@@ -474,39 +611,41 @@ pub fn check_save(
     if !failed.is_empty() {
         return Err(failed);
     }
-    // A name that was broken stays an old problem. A grant's rule that gives
-    // nothing on the home's public IP is old if the grant had the rule
-    // before (or, for a grant new by name, one that's gone did: a rename)
-    // and either it gave nothing before too, or this change didn't move the
-    // name's answer. So taking access away (a grant from a peer that reached
-    // everything), a rename or a new public IP is never refused for what it
-    // reveals, while a rule added to a grant, or a resolver change that
-    // moves a working rule's name onto the public IP, is.
-    let before = old
-        .map(|old| problems_about(old, old_public_ip, known))
-        .unwrap_or_default();
-    let mut broken: BTreeSet<&str> = BTreeSet::new();
-    let mut gave_nothing: Openings<'_> = BTreeMap::new();
-    for (about, _) in before {
-        match about {
-            About::Name(name) => {
-                broken.insert(name);
-            }
-            About::Opening(grant, opening) => {
-                gave_nothing.entry(grant).or_default().insert(opening);
-            }
-        }
-    }
-    let opened = old.map(openings).unwrap_or_default();
-    let kept_grants: BTreeSet<&str> = new.grants.iter().map(|g| g.name.as_str()).collect();
+    // A name that was broken stays an old problem. A grant's rule that
+    // gives nothing on the home's public IP is old if its name gave nothing
+    // there before too (broken, or on the public IP already) and every peer
+    // it now gives nothing held the rule before ([`Before::held`]). So
+    // taking access away (a grant from a peer that reached everything), a
+    // rename or a new public IP is never refused for what it reveals, while
+    // a rule added to a grant, a grant given to a peer it gives nothing, or
+    // a change that moves a working rule's name onto the public IP is.
+    let before = old.map(|old| Before::of(old, old_public_ip, &had_then, new));
+    let broken = |name: &str| before.as_ref().is_some_and(|b| b.broken.contains(name));
+    let at_home_then = |name: &str| {
+        had_then
+            .get(name)
+            .zip(old_public_ip)
+            .is_some_and(|(addresses, home)| addresses.contains(&home))
+    };
+    let limited: Vec<_> = tier::tiers(new)
+        .into_iter()
+        .filter(|t| !t.reaches_everything())
+        .collect();
     let added: Vec<String> = problems_about(new, public_ip, &resolved)
         .into_iter()
         .filter(|(about, _)| match about {
-            About::Name(name) => !broken.contains(name),
+            About::Name(name) => !broken(name),
             About::Opening(grant, opening) => {
-                let same_answer = resolved.get(opening.name) == known.get(opening.name);
-                let held = |map: &Openings<'_>| held(map, &opened, &kept_grants, grant, opening);
-                !(held(&opened) && (same_answer || held(&gave_nothing)))
+                let gave_nothing = broken(opening.name) || at_home_then(opening.name);
+                let everyone = new.grant(grant).is_some_and(|g| g.everyone);
+                let all_held = before.as_ref().is_some_and(|before| {
+                    limited
+                        .iter()
+                        .filter(|t| t.grants.iter().any(|g| g.name == *grant))
+                        .flat_map(|t| &t.peers)
+                        .all(|p| before.held(&p.name, grant, opening, everyone))
+                });
+                !(gave_nothing && all_held)
             }
         })
         .map(|(_, problem)| problem)
@@ -949,7 +1088,8 @@ mod tests {
 
     #[test]
     fn old_problems_dont_block_other_changes() {
-        // The name was never found (its resolver was down at startup).
+        // The name was never found (its resolver was down at startup). It's
+        // asked once, for both configurations, and still isn't there.
         let old = named();
         let mut new = old.clone();
         new.peers.pop();
@@ -958,7 +1098,7 @@ mod tests {
             check_save(Some(&old), None, &new, None, &r, &Resolved::new()),
             Ok(Resolved::new())
         );
-        assert!(r.asked.borrow().is_empty());
+        assert_eq!(*r.asked.borrow(), [(NAS.to_string(), home_dns())]);
     }
 
     #[test]
@@ -1082,6 +1222,175 @@ mod tests {
             ports: Vec::new(),
         });
         (old, [(NAS.to_string(), vec![HOME])].into())
+    }
+
+    #[test]
+    fn attaching_a_grant_only_an_owner_tier_held_is_refused() {
+        let mut old = named();
+        old.grants[0].rules = vec![Rule::AllNetworks, Rule::Internet];
+        let mut web = old.grants[1].clone();
+        web.name = "web".into();
+        web.rules = vec![Rule::Host {
+            host: Host::Name(NAS.into()),
+            ports: vec![PortSpec::one(Proto::Tcp, 443)],
+        }];
+        old.grants.push(web);
+        old.peers[0].grants.push("web".into());
+        let known: Resolved = [(NAS.to_string(), vec![HOME])].into();
+        assert!(problems(&old, Some(HOME), &known).is_empty());
+        let r = FakeResolver::new();
+        let mut attached = old.clone();
+        attached.peers[2].grants.push("web".into());
+        assert!(check_save(Some(&old), Some(HOME), &attached, Some(HOME), &r, &known).is_err());
+        let mut everyone = old.clone();
+        everyone.grants[2].everyone = true;
+        assert!(check_save(Some(&old), Some(HOME), &everyone, Some(HOME), &r, &known).is_err());
+    }
+
+    #[test]
+    fn renaming_one_grant_doesnt_bless_one_nobody_held() {
+        let mut old = named();
+        old.grants[0].rules = vec![
+            Rule::AllNetworks,
+            Rule::Internet,
+            Rule::Host {
+                host: Host::Name(NAS.into()),
+                ports: vec![PortSpec::one(Proto::Tcp, 443)],
+            },
+        ];
+        let mut unheld = old.grants[1].clone();
+        unheld.name = "unheld".into();
+        unheld.rules = vec![Rule::Host {
+            host: Host::Name(NAS.into()),
+            ports: vec![PortSpec::one(Proto::Tcp, 443)],
+        }];
+        old.grants.push(unheld);
+        let known: Resolved = [(NAS.to_string(), vec![HOME])].into();
+        assert!(problems(&old, Some(HOME), &known).is_empty());
+        let mut new = old.clone();
+        new.grants[0].name = "owner".into();
+        for g in new.peers.iter_mut().flat_map(|p| &mut p.grants) {
+            if g == "personal" {
+                *g = "owner".into();
+            }
+        }
+        new.peers[2].grants.push("unheld".into());
+        let r = FakeResolver::new();
+        assert!(check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &known).is_err());
+    }
+
+    #[test]
+    fn with_nothing_known_adding_raw_web_is_still_refused() {
+        let old = named();
+        let r = FakeResolver::new().answer(NAS, home_dns(), &[HOME]);
+        let mut raw_web = old.clone();
+        raw_web.grants[1].rules.push(Rule::Host {
+            host: Host::Name(NAS.into()),
+            ports: vec![PortSpec::one(Proto::Tcp, 443)],
+        });
+        assert!(check_save(
+            Some(&old),
+            Some(HOME),
+            &raw_web,
+            Some(HOME),
+            &r,
+            &Resolved::new()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn setting_the_public_ip_to_a_working_hosts_address_is_refused() {
+        let mut old = named();
+        old.networks[0].subnet = "5.6.7.0/24".parse().unwrap();
+        old.services[0].host = Host::Ip(Ipv4Addr::new(5, 6, 7, 5));
+        old.grants[1].rules.push(Rule::Host {
+            host: Host::Name(NAS.into()),
+            ports: vec![PortSpec::one(Proto::Tcp, 443)],
+        });
+        let at = Ipv4Addr::new(5, 6, 7, 8);
+        let known: Resolved = [(NAS.to_string(), vec![at])].into();
+        assert!(problems(&old, Some(HOME), &known).is_empty());
+        let r = FakeResolver::new();
+        assert!(check_save(Some(&old), Some(HOME), &old, Some(at), &r, &known).is_err());
+    }
+
+    #[test]
+    fn a_stale_refused_answer_doesnt_block_removing_a_peer() {
+        let (old, known) = every_port_at_home();
+        let moved = Ipv4Addr::new(5, 6, 7, 8);
+        let mut drop_peer = old.clone();
+        drop_peer.peers.remove(1);
+        let r = FakeResolver::new().answer(NAS, home_dns(), &[moved]);
+        assert!(check_save(Some(&old), Some(moved), &drop_peer, Some(moved), &r, &known).is_ok());
+    }
+
+    #[test]
+    fn one_gone_grant_doesnt_make_two_new_ones_old() {
+        let (old, known) = every_port_at_home();
+        let mut new = old.clone();
+        new.grants[1].name = "relatives".into();
+        let mut clone = new.grants[1].clone();
+        clone.name = "guest-web".into();
+        new.grants.push(clone);
+        for p in &mut new.peers {
+            for g in &mut p.grants {
+                if g == "family" {
+                    *g = "relatives".into();
+                }
+            }
+        }
+        // laptop: guest-web in place of personal.
+        new.peers[1].grants = vec!["guest-web".into()];
+        let r = FakeResolver::new();
+        assert!(check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &known).is_err());
+    }
+
+    #[test]
+    fn a_cold_cache_and_a_resolver_change_with_the_same_answer_is_fine() {
+        let (old, _) = every_port_at_home();
+        let mut new = old.clone();
+        let other = Ipv4Addr::new(192, 168, 1, 53);
+        new.networks[0].upstream_dns = vec![other];
+        let r = FakeResolver::new().answer(NAS, home_dns(), &[HOME]).answer(
+            NAS,
+            Nameserver::Plain(other),
+            &[HOME],
+        );
+        let empty = Resolved::new();
+        assert!(check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &empty).is_ok());
+    }
+
+    #[test]
+    fn a_cold_cache_doesnt_let_a_proxied_service_go_raw() {
+        let mut old = canonical_config();
+        old.services[0].host = Host::Name(NAS.into());
+        old.services[0].hostnames = vec!["immich.mydomain.com".into()];
+        let mut new = old.clone();
+        new.services[0].hostnames = Vec::new();
+        let r = FakeResolver::new().answer(NAS, home_dns(), &[HOME]);
+        let cached: Resolved = [(NAS.to_string(), vec![HOME])].into();
+        let cold = check_save(
+            Some(&old),
+            Some(HOME),
+            &new,
+            Some(HOME),
+            &r,
+            &Resolved::new(),
+        );
+        let warm = check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &cached);
+        assert_eq!(cold.is_err(), warm.is_err(), "cold {cold:?}, warm {warm:?}");
+    }
+
+    #[test]
+    fn a_zone_moved_with_the_same_resolvers_is_asked_again() {
+        let old = named();
+        let mut new = old.clone();
+        let mut lab = new.networks[0].clone();
+        lab.name = "lab".into();
+        lab.domains = vec![NAS.into()];
+        new.networks.push(lab);
+        assert_eq!(asked_on_save(Some(&old), &new), BTreeSet::from([NAS]));
     }
 
     #[test]
@@ -1293,5 +1602,139 @@ mod tests {
         new.services[0].ports = vec!["443/tcp".parse().unwrap(), "443/udp".parse().unwrap()];
         let saved = check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &known);
         assert!(saved.is_ok(), "{saved:?}");
+    }
+
+    /// `named()` with an owner-only `web` grant: `personal` reaches
+    /// everything and holds `web`'s raw web port on the home's public IP.
+    fn owner_only_web() -> (Config, Resolved) {
+        let mut old = named();
+        old.grants[0].rules = vec![Rule::AllNetworks, Rule::Internet];
+        let mut web = old.grants[1].clone();
+        web.name = "web".into();
+        web.rules = vec![Rule::Host {
+            host: Host::Name(NAS.into()),
+            ports: vec![PortSpec::one(Proto::Tcp, 443)],
+        }];
+        old.grants.push(web);
+        old.peers[0].grants.push("web".into());
+        (old, [(NAS.to_string(), vec![HOME])].into())
+    }
+
+    #[test]
+    fn a_new_peer_given_a_grant_only_the_owner_held_is_refused() {
+        let (old, known) = owner_only_web();
+        assert!(problems(&old, Some(HOME), &known).is_empty());
+        let mut new = old.clone();
+        let mut guest = new.peers[2].clone();
+        guest.name = "guest".into();
+        guest.grants = vec!["web".into()];
+        new.peers.push(guest);
+        let r = FakeResolver::new();
+        let err = check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &known).unwrap_err();
+        assert!(err[0].starts_with("grant 'web': rule host"), "{err:?}");
+    }
+
+    #[test]
+    fn renaming_a_peer_keeps_its_old_problem_old() {
+        let (old, known) = every_port_at_home();
+        let mut new = old.clone();
+        new.peers[2].name = "sisters-phone".into();
+        let r = FakeResolver::new();
+        assert!(check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &known).is_ok());
+    }
+
+    #[test]
+    fn a_resolver_change_after_a_restore_dropped_the_answer_keeps_an_old_problem_old() {
+        // NAS answers on the LAN and on the home's public IP, and `family`
+        // has every port of it: a problem already. A restore renumbered the
+        // LAN, so the answer was dropped; this change puts the subnet back
+        // and changes the resolvers, and the answer is the same.
+        let (mut old, _) = every_port_at_home();
+        old.networks[0].subnet = "192.168.2.0/24".parse().unwrap();
+        old.services[0].host = Host::Ip(Ipv4Addr::new(192, 168, 2, 5));
+        let mut new = named();
+        new.grants[1] = old.grants[1].clone();
+        let other = Ipv4Addr::new(192, 168, 1, 53);
+        new.networks[0].upstream_dns = vec![other];
+        let both = [HOME, nas_addr()];
+        let r = FakeResolver::new().answer(NAS, home_dns(), &both).answer(
+            NAS,
+            Nameserver::Plain(other),
+            &both,
+        );
+        let saved = check_save(
+            Some(&old),
+            Some(HOME),
+            &new,
+            Some(HOME),
+            &r,
+            &Resolved::new(),
+        );
+        assert_eq!(saved, Ok([(NAS.to_string(), both.to_vec())].into()));
+    }
+
+    #[test]
+    fn a_save_asks_names_it_knows_nothing_of_or_now_refuses() {
+        let old = named();
+        assert_eq!(
+            asked_by_save(Some(&old), &old, None, &Resolved::new()),
+            BTreeSet::from([NAS])
+        );
+        let known: Resolved = [(NAS.to_string(), vec![nas_addr()])].into();
+        assert!(asked_by_save(Some(&old), &old, None, &known).is_empty());
+        let mut renumbered = old.clone();
+        renumbered.networks[0].subnet = "192.168.2.0/24".parse().unwrap();
+        assert_eq!(
+            asked_by_save(Some(&old), &renumbered, None, &known),
+            BTreeSet::from([NAS])
+        );
+        let at_home: Resolved = [(NAS.to_string(), vec![HOME])].into();
+        assert!(asked_by_save(Some(&old), &old, Some(HOME), &at_home).is_empty());
+        let moved = Some(Ipv4Addr::new(1, 2, 3, 5));
+        assert_eq!(
+            asked_by_save(Some(&old), &old, moved, &at_home),
+            BTreeSet::from([NAS])
+        );
+    }
+
+    #[test]
+    fn a_peer_without_grants_isnt_judged_as_new() {
+        // `family` gives every port of NAS, on the home's public IP: a
+        // problem for sister-phone already. The laptop had no grants.
+        let (mut old, known) = every_port_at_home();
+        old.peers[1].grants.clear();
+        let mut new = old.clone();
+        new.peers[1].grants = vec!["family".into()];
+        let r = FakeResolver::new();
+        assert!(check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &known).is_err());
+        let mut new = old.clone();
+        new.grants[1].everyone = true;
+        assert!(check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &known).is_err());
+    }
+
+    #[test]
+    fn renaming_a_peer_on_a_broken_name_keeps_its_problem_old() {
+        // The public IP moved; NAS's cached answer is the old one.
+        let (old, known) = every_port_at_home();
+        let moved = Ipv4Addr::new(5, 6, 7, 8);
+        let mut new = old.clone();
+        new.peers[2].name = "sisters-phone".into();
+        let r = FakeResolver::new().answer(NAS, home_dns(), &[moved]);
+        let saved = check_save(Some(&old), Some(moved), &new, Some(moved), &r, &known);
+        assert!(saved.is_ok(), "{saved:?}");
+    }
+
+    #[test]
+    fn the_first_peer_on_an_everyone_grant_is_judged_like_a_new_rule() {
+        // Nobody held `web` yet, so nobody had what it gives nothing.
+        let (mut old, known) = owner_only_web();
+        old.peers.clear();
+        old.grants[2].everyone = true;
+        let mut new = old.clone();
+        let mut guest = canonical_config().peers[2].clone();
+        guest.grants.clear();
+        new.peers.push(guest);
+        let r = FakeResolver::new();
+        assert!(check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &known).is_err());
     }
 }

@@ -48,6 +48,10 @@ contents:
     dst: /usr/lib/systemd/system/parallax-tailscaled.service
     file_info:
       mode: 0644
+  - src: packaging/tailscale/tailscaled.json
+    dst: /usr/share/parallax/tailscaled.json
+    file_info:
+      mode: 0644
   - src: packaging/sysusers.d/parallax.conf
     dst: /usr/lib/sysusers.d/parallax.conf
     file_info:

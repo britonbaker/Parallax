@@ -258,7 +258,30 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
         .context("starting the engine thread")?;
     let routes = match ready_rx.await {
         Ok(Ok(routes)) => routes,
-        Ok(Err(e)) => return Err(e),
+        Ok(Err(failed)) => {
+            if let Some((config, before)) = failed.added {
+                // The router may still route from a run before (a crash, or
+                // the host's own tailscaled): it stops first, as at shutdown,
+                // or what the apply added stays (#120).
+                let withdrawn = withdraw(
+                    &views,
+                    Some(Arc::clone(&config)),
+                    opts.tailscale_socket.clone(),
+                    None,
+                );
+                if withdrawn_in_time(tokio::time::timeout(ROUTER_STOP, withdrawn).await) {
+                    let removed = tokio::task::spawn_blocking(move || {
+                        reconcile::teardown_added(&config.server, before, sys())
+                    })
+                    .await;
+                    match removed {
+                        Ok(lines) => lines.into_iter().for_each(log),
+                        Err(e) => warn(format!("could not take down what the apply added: {e}")),
+                    }
+                }
+            }
+            return Err(failed.error);
+        }
         Err(_) => bail!("the engine stopped during startup"),
     };
 
@@ -667,6 +690,22 @@ fn public_ip_source(config: &Config) -> Source {
     )
 }
 
+/// The home's public IP a save judges names by: what its own lookup found,
+/// else the last one known. A save looks only when the last one wasn't
+/// found from the new settings (they moved, nothing needed it for a while,
+/// it's from before a restart), so when that lookup fails the last address
+/// mustn't vouch for a name at it as the home's (#98).
+fn judged_public_ip(
+    found: Option<&Result<Found, Vec<String>>>,
+    last: Option<Ipv4Addr>,
+) -> Option<Ipv4Addr> {
+    match found {
+        Some(Ok(found)) => Some(found.address),
+        Some(Err(_)) => None,
+        None => last,
+    }
+}
+
 /// What a public IP lookup depends on: where it comes from, and the last
 /// save that looked it up itself (its answer is newer than a lookup that
 /// started before it). A result for other inputs than the current ones is
@@ -1038,7 +1077,7 @@ fn engine_thread(
     out: PathBuf,
     publish: watch::Sender<Option<View>>,
     mut rx: mpsc::UnboundedReceiver<Msg>,
-    ready: oneshot::Sender<anyhow::Result<(ProxyRoutes, DnsRoutes)>>,
+    ready: oneshot::Sender<Result<(ProxyRoutes, DnsRoutes), FailedStart>>,
 ) {
     let (jobs, queue) = std::sync::mpsc::channel::<BackupJob>();
     let writer = match std::thread::Builder::new()
@@ -1047,14 +1086,14 @@ fn engine_thread(
     {
         Ok(writer) => writer,
         Err(e) => {
-            let _ = ready.send(Err(anyhow!("starting the backup thread: {e}")));
+            let _ = ready.send(Err(anyhow!("starting the backup thread: {e}").into()));
             return;
         }
     };
     let mut engine = match Engine::start(db, out, publish, jobs) {
         Ok(engine) => engine,
         Err(e) => {
-            let _ = ready.send(Err(e));
+            let _ = ready.send(Err(e.into()));
             return;
         }
     };
@@ -1070,20 +1109,22 @@ fn engine_thread(
     // A failed first apply takes down what it set up before failing: the
     // process exits, and nothing else would ever remove a table and an
     // interface left behind (#53). What was there before it started stays,
-    // whoever set it up. Docker or systemd starts it again.
+    // whoever set it up. Docker or systemd starts it again. The caller
+    // does it, once the router routes nothing (#120).
     let before = reconcile::parts_present(&engine.view.config.server, sys());
-    if let Err(e) = engine.first_apply() {
-        for line in reconcile::teardown_added(&engine.view.config.server, before, sys()) {
-            log(line);
-        }
-        let _ = ready.send(Err(e));
+    if let Err(error) = engine.first_apply() {
+        // Nothing added (it failed before touching the host): nothing to
+        // take down, and the router stays as it is.
+        let now = reconcile::parts_present(&engine.view.config.server, sys());
+        let added = (now != before).then(|| (Arc::clone(&engine.view.config), before));
+        let _ = ready.send(Err(FailedStart { error, added }));
         return;
     }
     let routes = engine
         .proxy_routes
         .clone()
         .zip(engine.dns_routes.clone())
-        .ok_or_else(|| anyhow!("the first apply made no proxy or DNS routes"));
+        .ok_or_else(|| anyhow!("the first apply made no proxy or DNS routes").into());
     let _ = ready.send(routes);
     // With its channel gone, nothing said otherwise.
     let mut teardown = true;
@@ -1103,6 +1144,21 @@ fn engine_thread(
     // Let a backup being written finish: the process ends when this returns.
     drop(engine);
     let _ = writer.join();
+}
+
+/// Why the engine didn't start. After a first apply that failed partway
+/// and added something, also the configuration and what was on the host
+/// before it: what it added comes down once the subnet router routes
+/// nothing (#120).
+struct FailedStart {
+    error: anyhow::Error,
+    added: Option<(Arc<Config>, reconcile::Parts)>,
+}
+
+impl From<anyhow::Error> for FailedStart {
+    fn from(error: anyhow::Error) -> Self {
+        FailedStart { error, added: None }
+    }
 }
 
 /// A backup whose database copy is taken, and who asked for it (`None`:
@@ -1861,8 +1917,14 @@ impl Engine {
 
     /// The configuration changed: remember it, for the caller to publish.
     /// Addresses from another Headscale than the new one's are forgotten.
+    /// A public IP found while the configuration didn't need one isn't
+    /// looked after: once nothing needs it, where it came from is
+    /// forgotten, so a change that needs it again looks first (#98).
     fn replace(&mut self, config: Config) {
         self.view.tailnet = self.tailnet_for(&config);
+        if !public_ip::needed(&config) {
+            self.public_ip_from = None;
+        }
         self.view.config = Arc::new(config);
         self.view.revision = self.view.revision.wrapping_add(1);
     }
@@ -1883,14 +1945,20 @@ impl Engine {
         let old_ip = public_ip::effective(&self.view.config.server, self.view.public_ip);
         // A name may point at the home's public IP. Look before telling
         // where a name points (a few seconds at most, and only then): when
-        // this change looks names up and the address known wasn't found
-        // from its settings (nothing looked while nothing needed it, an
-        // earlier change or a restore moved the endpoint, or it's from
-        // before a restart), and when this change moves the endpoint of a
-        // configuration that uses names. What it finds is kept only if the
-        // change is.
+        // this change looks names up ([`names::asked_by_save`]) and the
+        // address known wasn't found from its settings (nothing looked
+        // while nothing needed it, an earlier change or a restore moved the
+        // endpoint, or it's from before a restart), and when this change
+        // moves the endpoint of a configuration that uses names. What it
+        // finds is kept only if the change is.
         let source = public_ip_source(&config);
-        let asked = !names::asked_on_save(Some(&self.view.config), &config).is_empty();
+        let asked = !names::asked_by_save(
+            Some(&self.view.config),
+            &config,
+            public_ip::effective(&config.server, self.view.public_ip),
+            &self.view.names,
+        )
+        .is_empty();
         let unverified = public_ip::effective(&config.server, self.view.public_ip).is_none()
             || self.public_ip_from.as_ref() != Some(&source);
         let elsewhere = public_ip_source(&self.view.config) != source;
@@ -1900,22 +1968,23 @@ impl Engine {
             Some(Ok(found)) => Some(found.address),
             _ => self.view.public_ip,
         };
+        let judged_ip = judged_public_ip(found.as_ref(), self.view.public_ip);
         // Blocks this thread for those names' lookups only, up to a few
-        // seconds per resolver asked (a name the new resolvers can't answer
-        // and nothing knows is asked through the old ones too): known names
-        // aren't asked again.
+        // seconds per resolver asked (a name nothing knows is asked through
+        // the old resolvers too, when the change moved it): names with an
+        // answer known and still allowed aren't asked again.
         let resolved = names::check_save(
             Some(&self.view.config),
             old_ip,
             &config,
-            public_ip::effective(&config.server, known_ip),
+            public_ip::effective(&config.server, judged_ip),
             &crate::lookup(&config.server),
             &self.view.names,
         )
         .map_err(|mut problems| {
             // Why a name at the home's public IP may have been refused.
             if let Some(Err(why)) = &found {
-                problems.push(crate::public_ip_lookup_failed(why, self.view.public_ip));
+                problems.push(crate::public_ip_lookup_failed(why, judged_ip));
             }
             refuse(anyhow!("{}", problems.join("; ")))
         })?;
@@ -2082,6 +2151,24 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "test")]
 
     use super::*;
+
+    #[test]
+    fn a_failed_lookup_leaves_the_public_ip_unknown() {
+        let last = Some(Ipv4Addr::new(1, 2, 3, 4));
+        let found = Found {
+            address: Ipv4Addr::new(1, 2, 3, 5),
+            source: "the endpoint".into(),
+        };
+        let failed: Result<Found, Vec<String>> = Err(vec!["no answer".into()]);
+        // Not looked: the last address was found from these settings.
+        assert_eq!(judged_public_ip(None, last), last);
+        assert_eq!(
+            judged_public_ip(Some(&Ok(found.clone())), last),
+            Some(found.address)
+        );
+        // Looked, since the last address wasn't found from these settings.
+        assert_eq!(judged_public_ip(Some(&failed), last), None);
+    }
 
     #[test]
     fn the_router_backs_off_and_a_step_that_worked_ends_it() {

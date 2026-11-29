@@ -24,7 +24,11 @@ Type=notify
 # Clears what a crashed run left; a failure there mustn't stop the start.
 ExecStartPre=-/usr/sbin/tailscaled --cleanup
 # The socket is Tailscale's usual one, so `tailscale status` just works.
-ExecStart=/usr/sbin/tailscaled --state=/var/lib/parallax-tailscale/tailscaled.state --statedir=/var/lib/parallax-tailscale --socket=/run/tailscale/tailscaled.sock --tun=tailscale0 --port=41641
+# --config: it starts stopped and advertising nothing, whatever it saved, so
+# it routes only once a running daemon brings it up, after its firewall: an
+# unclean stop (a crash, power loss) skips taking its routes away, and at
+# boot this starts first (#120). Unlocked, so the daemon can still change it.
+ExecStart=/usr/sbin/tailscaled --config=/usr/share/parallax/tailscaled.json --state=/var/lib/parallax-tailscale/tailscaled.state --statedir=/var/lib/parallax-tailscale --socket=/run/tailscale/tailscaled.sock --tun=tailscale0 --port=41641
 # The `parallax` user may manage it: the daemon logs it in and changes its
 # routes. Kept by every `tailscale up` the daemon runs.
 ExecStartPost=/usr/bin/tailscale --socket=/run/tailscale/tailscaled.sock set --operator=parallax
