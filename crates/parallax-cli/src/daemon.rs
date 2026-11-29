@@ -140,8 +140,8 @@ struct View {
     public_ip_set: u64,
     /// What each host named by DNS name last resolved to.
     names: Resolved,
-    /// Bumped when a save or a restore sets `names` itself: lookups that
-    /// started before then are older than its answers.
+    /// Bumped when a save, a restore or a new public IP sets `names`
+    /// itself: lookups that started before then are older than its answers.
     names_set: u64,
     /// The addresses Headscale last gave its nodes; `None` until it answers.
     tailnet: Option<Tailnet>,
@@ -721,8 +721,9 @@ async fn refresh_public_ip(tx: mpsc::UnboundedSender<Msg>, mut views: Views) {
 
 /// What the name lookups depend on: the names, the networks that say which
 /// resolvers to ask and which answers are allowed, the home's public IP (an
-/// answer may be it), and the last time a save set the names (its answers
-/// are newer than lookups that started before it).
+/// answer may be it), and the last time a save, a restore or a new public
+/// IP set the names (its answers are newer than lookups that started
+/// before it).
 type NameInputs = (Vec<String>, Vec<Network>, Option<Ipv4Addr>, u64);
 
 fn name_inputs(view: &View) -> NameInputs {
@@ -1509,8 +1510,8 @@ impl Engine {
                     }
                 }
                 // The names, their resolvers or the networks changed while
-                // these lookups ran, or a save looked names up since: the
-                // lookups for the new ones are coming.
+                // these lookups ran, or a save, a restore or a new public IP
+                // set the names since: the lookups for the new ones are coming.
                 Msg::Names(asked, _) if asked != name_inputs(&self.view) => {}
                 Msg::Names(_, found) => {
                     if self.note_names(found) {
@@ -1654,8 +1655,13 @@ impl Engine {
 
     /// Take a lookup's result, from the settings `from`: a new address is
     /// published and remembered in the database; a failure is logged once.
+    /// Answers at the old address no longer count; the name lookups that
+    /// follow ask for them again.
     fn note_public_ip(&mut self, found: Result<Found, Vec<String>>, from: Source) {
         if self.record_public_ip(found, from) {
+            let config = &self.view.config;
+            let ip = public_ip::effective(&config.server, self.view.public_ip);
+            self.set_names_from_save(names::allowed(config, ip, &self.view.names), false);
             self.publish();
         }
     }
@@ -1713,8 +1719,10 @@ impl Engine {
         self.set_names(found.resolved)
     }
 
-    /// What a save or a restore found the names resolve to: newer than any
-    /// lookup still running, so those are dropped when they finish. `asked`:
+    /// What a save, a restore or a new public IP left the names resolving
+    /// to: newer than any lookup still running, so those are dropped when
+    /// they finish (even if the inputs they were asked for come back).
+    /// `asked`:
     /// it looked names up, so even an unchanged answer is newer.
     /// Doesn't publish: its caller does, once, with the rest of the change.
     fn set_names_from_save(&mut self, resolved: Resolved, asked: bool) {
@@ -1964,13 +1972,14 @@ impl Engine {
             // The rows just copied in: what the database now holds.
             anyhow::Ok((lines, restored))
         })?;
-        // What the restored configuration doesn't use, or asks other
-        // resolvers for, goes; the lookups for those follow.
-        let used = names::used(&config);
-        let elsewhere = names::asked_on_save(Some(before.as_ref()), &config);
-        let mut resolved = self.view.names.clone();
-        resolved
-            .retain(|name, _| used.contains(name.as_str()) && !elsewhere.contains(name.as_str()));
+        // What the restored configuration doesn't use, asks other resolvers
+        // for, or refuses goes; the lookups for those follow.
+        let resolved = names::kept_on_restore(
+            &before,
+            &config,
+            public_ip::effective(&config.server, self.view.public_ip),
+            &self.view.names,
+        );
         self.replace(config);
         self.set_names_from_save(resolved, false);
         self.publish();

@@ -514,9 +514,43 @@ pub fn check_save(
     if !added.is_empty() {
         return Err(added);
     }
+    // An answer `new` refuses grants nothing now, and mustn't come back
+    // as valid with a later change before the name is asked again.
     let still_used = used(new);
-    resolved.retain(|name, _| still_used.contains(name.as_str()));
+    resolved.retain(|name, addresses| {
+        still_used.contains(name.as_str()) && refused(new, public_ip, name, addresses).is_none()
+    });
     Ok(resolved)
+}
+
+/// What a restore of `new` over `old` keeps of `known` without asking:
+/// names `new` uses, through the same resolvers ([`asked_on_save`]), with
+/// an answer `new` allows. The refresh that follows asks for the rest. An
+/// answer `new` refuses (its network was renumbered) isn't kept, or
+/// restoring the old subnet before that refresh would grant it again.
+pub fn kept_on_restore(
+    old: &Config,
+    new: &Config,
+    public_ip: Option<Ipv4Addr>,
+    known: &Resolved,
+) -> Resolved {
+    let used = used(new);
+    let elsewhere = asked_on_save(Some(old), new);
+    let mut kept = allowed(new, public_ip, known);
+    kept.retain(|name, _| used.contains(name.as_str()) && !elsewhere.contains(name.as_str()));
+    kept
+}
+
+/// The answers of `resolved` that `config` allows with `public_ip` as the
+/// home's public IP ([`refused`]). Generation skips the others anyway;
+/// dropping them keeps a later change (a subnet or the public IP moving
+/// back) from making one count again before its name is asked.
+pub fn allowed(config: &Config, public_ip: Option<Ipv4Addr>, resolved: &Resolved) -> Resolved {
+    resolved
+        .iter()
+        .filter(|(name, addresses)| refused(config, public_ip, name, addresses).is_none())
+        .map(|(name, addresses)| (name.clone(), addresses.clone()))
+        .collect()
 }
 
 /// `a, b` for messages.
@@ -825,6 +859,72 @@ mod tests {
         assert_eq!(
             check_save(Some(&old), None, &new, None, &r, &known).unwrap()[NAS],
             [moved]
+        );
+    }
+
+    #[test]
+    fn a_restore_that_renumbers_a_network_drops_its_names_answers() {
+        let old = named();
+        let known: Resolved = [(NAS.to_string(), vec![nas_addr()])].into();
+        assert_eq!(kept_on_restore(&old, &old, None, &known), known);
+        let mut renumbered = old.clone();
+        renumbered.networks[0].subnet = "192.168.2.0/24".parse().unwrap();
+        renumbered.services[0].host = Host::Ip(Ipv4Addr::new(192, 168, 2, 5));
+        let kept = kept_on_restore(&old, &renumbered, None, &known);
+        assert!(kept.is_empty(), "{kept:?}");
+        // Restoring the old subnet before the refresh brings nothing back.
+        assert!(kept_on_restore(&renumbered, &old, None, &kept).is_empty());
+    }
+
+    #[test]
+    fn a_restore_drops_an_answer_off_the_home_public_ip() {
+        let old = named();
+        let known: Resolved = [(NAS.to_string(), vec![HOME])].into();
+        assert_eq!(kept_on_restore(&old, &old, Some(HOME), &known), known);
+        let moved = Some(Ipv4Addr::new(1, 2, 3, 5));
+        assert!(kept_on_restore(&old, &old, moved, &known).is_empty());
+    }
+
+    #[test]
+    fn a_restore_keeps_only_names_it_uses_through_the_same_resolvers() {
+        let old = named();
+        let known: Resolved = [(NAS.to_string(), vec![nas_addr()])].into();
+        let mut unused = old.clone();
+        unused.grants[1].rules.pop();
+        assert!(kept_on_restore(&old, &unused, None, &known).is_empty());
+        let mut elsewhere = old.clone();
+        elsewhere.networks[0].upstream_dns = vec![Ipv4Addr::new(192, 168, 1, 53)];
+        assert!(kept_on_restore(&old, &elsewhere, None, &known).is_empty());
+        // A name `old` didn't use is asked, whatever is lying around.
+        assert!(kept_on_restore(&unused, &old, None, &known).is_empty());
+    }
+
+    #[test]
+    fn with_no_public_ip_known_only_answers_on_a_network_count() {
+        const OTHER: &str = "other.mydomain.com";
+        let known: Resolved = [
+            (NAS.to_string(), vec![nas_addr()]),
+            (OTHER.to_string(), vec![HOME]),
+        ]
+        .into();
+        let lan: Resolved = [(NAS.to_string(), vec![nas_addr()])].into();
+        assert_eq!(allowed(&named(), None, &known), lan);
+        assert_eq!(allowed(&named(), Some(HOME), &known), known);
+    }
+
+    #[test]
+    fn a_save_doesnt_keep_an_answer_it_refuses() {
+        // The public IP moved and the name hasn't caught up: what it had
+        // gives nothing now, and isn't kept for the IP moving back.
+        let old = named();
+        let known: Resolved = [(NAS.to_string(), vec![HOME])].into();
+        let moved = Some(Ipv4Addr::new(1, 2, 3, 5));
+        let mut new = old.clone();
+        new.peers.pop();
+        let r = FakeResolver::new();
+        assert_eq!(
+            check_save(Some(&old), moved, &new, moved, &r, &known),
+            Ok(Resolved::new())
         );
     }
 
