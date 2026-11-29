@@ -52,7 +52,8 @@
 # node's address from Headscale, (w) the subnet router: the daemon logs Parallax's
 # tailscaled in to Headscale, advertises and approves the mapped routes, and a phone
 # on Tailscale reaches what its grant allows, DNS included, (x) a stopping daemon
-# withdraws the router's routes, (y) an operator's expired node, its tailscaled
+# withdraws the router's routes, (z) and keeps the firewall when it can't
+# tell they're gone, (y) an operator's expired node, its tailscaled
 # restarted, stays theirs. Every change goes through
 # the daemon and takes effect without SIGHUP.
 set -euo pipefail
@@ -1493,6 +1494,66 @@ assert not json.load(sys.stdin)["AdvertiseRoutes"]' || fail "(x) the router stil
         || { hs_api GET /api/v1/node; fail "(x) the restarted daemon did not advertise the router's routes again"; }
     pass "(x) a stopping daemon withdraws its router's routes (the phone loses them); a restart advertises them again"
 
+    # (z) A stopping daemon that can't confirm its router stopped routing
+    # keeps the firewall (#119): with the router's socket hidden (a stale bind
+    # mount), and with the configuration moved to a Headscale that doesn't
+    # know the router, which still routes for the first one.
+    wait_router_back() { # what for
+        for _ in $(seq 120); do
+            [ "$(router_routes)" = "10.8.0.1/32,198.18.1.0/24 10.8.0.1/32,198.18.1.0/24" ] \
+                && inns gw tailscale --socket="$TS_SOCK" debug prefs | grep >/dev/null '"198.18.1.0/24"' && return 0
+            sleep 0.5
+        done
+        hs_api GET /api/v1/node; fail "$1: the router's routes did not come back"
+    }
+    mv "$TS_SOCK" "$TS_SOCK.hidden"
+    stop_daemon "(z)"
+    inns gw nft list table inet parallax >/dev/null 2>&1 && inns gw ip link show wg0 >/dev/null 2>&1 \
+        || fail "(z) the firewall or wg0 went while the router's socket was hidden"
+    grep -q "could not withdraw its routes: can't reach" "$WORK/daemon.log" && grep -q "leaving the firewall and wg0 in place" "$WORK/daemon.log" \
+        || { tail -20 "$WORK/daemon.log"; fail "(z) a hidden router socket was not logged"; }
+    mv "$TS_SOCK.hidden" "$TS_SOCK"
+    start_daemon 3600
+    wait_router_back "(z)"
+    HS2="$WORK/hs2"
+    mkdir -p "$HS2"
+    sed -e "s#18080#18081#g" -e "s#$HS/#$HS2/#g" "$HS/config.yaml" > "$HS2/config.yaml"
+    cp "$HS/derp.yaml" "$HS2/derp.yaml"
+    inns gw sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$HS2/headscale.pid" \
+        "$HEADSCALE" serve -c "$HS2/config.yaml" >> "$HS2/headscale.log" 2>&1 &
+    PIDS+=($!)
+    for _ in $(seq 300); do inns gw curl -sf -m 1 http://127.0.0.1:18081/version >/dev/null && break; sleep 0.1; done
+    install -m 0600 /dev/null "$WORK/headscale2-api.key"
+    inns gw "$HEADSCALE" -c "$HS2/config.yaml" apikeys create 2>/dev/null | tail -n1 > "$WORK/headscale2-api.key"
+    [ "$MODE" = unit ] && chown nobody "$WORK/headscale2-api.key"
+    python3 - "$WORK/current.toml" "$WORK/moved.toml" "$WORK/headscale2-api.key" <<'PY'
+import re, sys
+src, dst, key = sys.argv[1:]
+s = open(src).read()
+s = re.sub(r'(?m)^server_url = ".*"$', 'server_url = "http://127.0.0.1:18081"', s, count=1)
+s = re.sub(r'(?m)^api_key_file = ".*"$', f'api_key_file = "{key}"', s, count=1)
+open(dst, "w").write(s)
+PY
+    apply "$WORK/moved.toml"
+    for _ in $(seq 60); do
+        grep -q "not as a node of Headscale at http://127.0.0.1:18081" "$WORK/daemon.log" && break
+        sleep 0.5
+    done
+    grep -q "not as a node of Headscale at http://127.0.0.1:18081" "$WORK/daemon.log" \
+        || { tail -20 "$WORK/daemon.log"; fail "(z) the router was not looked at after the move"; }
+    withdrew=$(grep -c "subnet router: withdrew its routes" "$WORK/daemon.log" || true)
+    stop_daemon "(z)"
+    [ "$(grep -c "subnet router: withdrew its routes" "$WORK/daemon.log" || true)" -gt "$withdrew" ] \
+        || { tail -20 "$WORK/daemon.log"; fail "(z) the daemon did not withdraw its router after Headscale moved"; }
+    inns gw tailscale --socket="$TS_SOCK" debug prefs | python3 -c '
+import json, sys
+assert not json.load(sys.stdin)["AdvertiseRoutes"]' || fail "(z) the router still advertises routes after Headscale moved"
+    kill "$(cat "$HS2/headscale.pid")" 2>/dev/null || true
+    start_daemon 3600
+    apply "$WORK/current.toml"
+    wait_router_back "(z)"
+    pass "(z) a stopping daemon keeps the firewall when its router's socket is hidden, and withdraws its router after Headscale moved"
+
     # (y) An operator's own node whose key expired, its tailscaled restarted, is
     # still theirs: no node key, but not logged out (#76). Parallax mints no key
     # and changes nothing, and says to log it in again.
@@ -1547,7 +1608,7 @@ assert p["Hostname"] == "operator-gw" and not p["AdvertiseRoutes"], p' \
         || fail "(y) Parallax changed the operator's expired node"
     pass "(y) an operator's expired node, its tailscaled restarted, stays theirs: no key minted, nothing changed, told to log it in again"
 else
-    echo "SKIP: (u), (w), (x) and (y), Headscale (set HEADSCALE, TAILSCALED and TAILSCALE; see tests/integration/headscale-binaries.sh)"
+    echo "SKIP: (u), (w), (x), (z) and (y), Headscale (set HEADSCALE, TAILSCALED and TAILSCALE; see tests/integration/headscale-binaries.sh)"
 fi
 
 echo "ALL PASS"
