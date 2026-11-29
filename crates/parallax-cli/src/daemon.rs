@@ -275,8 +275,7 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
         Err(e) => {
             // The router may still route from a run before (one that
             // crashed): take that away too before this teardown.
-            let config = views.borrow().as_ref().map(|v| Arc::clone(&v.config));
-            let withdrawn = withdraw(config, opts.tailscale_socket.clone(), None);
+            let withdrawn = withdraw(&views, None, opts.tailscale_socket.clone(), None);
             let teardown = withdrawn_in_time(tokio::time::timeout(ROUTER_STOP, withdrawn).await);
             stop_engine(&tx, &mut done_rx, teardown).await;
             return Err(e);
@@ -848,7 +847,8 @@ async fn keep_router(mut views: Views, socket: String, mut stop: watch::Receiver
     // (a node's address, a name's answer) mustn't put the next look off (#78).
     let mut next = tokio::time::Instant::now();
     let mut pace = Pace::default();
-    // The node key the last look found as Parallax's own router.
+    // The node key a look last found as Parallax's own router; kept through
+    // looks that can't tell whose the router is (#119).
     let mut ours: Option<String> = None;
     'looking: loop {
         tokio::select! {
@@ -905,6 +905,11 @@ async fn keep_router(mut views: Views, socket: String, mut stop: watch::Receiver
                 }
             }
         };
+        // Whose the client is holds whatever the look was for: even one
+        // replaced or stopped meanwhile may have found Parallax's router.
+        if let Ok(Ok(look)) = &looked {
+            ours = look.owner.remember(ours);
+        }
         if stopping {
             break;
         }
@@ -919,15 +924,11 @@ async fn keep_router(mut views: Views, socket: String, mut stop: watch::Receiver
         };
         let (wait, note) = match looked {
             Ok(look) if !look.done.is_empty() => {
-                ours = look.ours;
                 look.done.iter().for_each(log);
                 next = tokio::time::Instant::now() + pace.after(Looked::Changed);
                 continue 'looking;
             }
-            Ok(look) => {
-                ours = look.ours;
-                (pace.after(Looked::Fine), look.note)
-            }
+            Ok(look) => (pace.after(Looked::Fine), look.note),
             Err(e) => (pace.after(Looked::Failed), Some(e)),
         };
         next = tokio::time::Instant::now() + wait;
@@ -941,17 +942,27 @@ async fn keep_router(mut views: Views, socket: String, mut stop: watch::Receiver
     }
     // The latest configuration: a change that came in during the last look
     // may be what makes the router reachable.
-    withdraw(config(&views).or(last), socket, ours).await
+    withdraw(&views, last, socket, ours).await
 }
 
-/// Take Parallax's own router's routes away ([`crate::withdraw_router`]).
-/// True if it's known to route nothing now, so the firewall may go.
-async fn withdraw(config: Option<Arc<Config>>, socket: String, ours: Option<String>) -> bool {
+/// Take Parallax's own router's routes away ([`crate::withdraw_router`]),
+/// as the latest configuration says, else `fallback`. True if it's known
+/// to route nothing now, so the firewall may go.
+async fn withdraw(
+    views: &Views,
+    fallback: Option<Arc<Config>>,
+    socket: String,
+    ours: Option<String>,
+) -> bool {
+    let (config, applied) = match views.borrow().as_ref() {
+        Some(v) => (Some(Arc::clone(&v.config)), v.applied.clone()),
+        None => (fallback, None),
+    };
     let Some(config) = config else {
         return true;
     };
     let withdrawn = tokio::task::spawn_blocking(move || {
-        crate::withdraw_router(&config, &socket, ours.as_deref())
+        crate::withdraw_router(&config, applied.as_deref(), &socket, ours.as_deref())
     })
     .await;
     match withdrawn {
