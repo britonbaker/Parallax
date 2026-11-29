@@ -2091,14 +2091,29 @@ import json, sys
 try:
     rules = (json.load(sys.stdin).get("SSHPolicy") or {}).get("rules") or []
 except ValueError:
-    rules = []
-print(" ".join(sorted({p.get("nodeIP", "") for r in rules if (r.get("action") or {}).get("accept")
-                      for p in r.get("principals") or []})))'
+    sys.exit(2)
+# Every form a principal takes: a node IP, any, a user login, a node.
+out = set()
+for r in rules:
+    if not (r.get("action") or {}).get("accept"):
+        continue
+    for p in r.get("principals") or []:
+        if p.get("any"):
+            out.add("ANY")
+        for k in ("nodeIP", "userLogin", "node"):
+            if p.get(k):
+                out.add(p[k])
+print(" ".join(sorted(out)))'
     }
     ssh_accepts() { case " $(ssh_principals "$1") " in *" $2 "*) return 0 ;; *) return 1 ;; esac; }
     ad_wait 40 ssh_accepts phone-laptop "$PHONE_IP" \
         || fail "(ad) the laptop's Tailscale SSH policy does not accept the phone ('$(ssh_principals phone-laptop)')"
-    ssh_accepts phone-laptop "$OUT_IP" && fail "(ad) the laptop's Tailscale SSH policy accepts another user's device"
+    # Read once, and only from a netmap that parsed (the phone is in it).
+    PRINCIPALS=$(ssh_principals phone-laptop) || fail "(ad) could not read the laptop's SSH policy"
+    case " $PRINCIPALS " in *" $PHONE_IP "*) ;; *) fail "(ad) the laptop's SSH policy lost the phone ('$PRINCIPALS')" ;; esac
+    case " $PRINCIPALS " in
+        *" $OUT_IP "* | *" ANY "* | *" family "*) fail "(ad) the laptop's Tailscale SSH policy accepts another user's device ('$PRINCIPALS')" ;;
+    esac
     if command -v ssh >/dev/null; then
         [ "$(inns tsc timeout 30 "$TAILSCALE" --socket="$HS/phone/sock" ssh root@phone-laptop echo ssh-ok </dev/null 2>/dev/null)" = ssh-ok ] \
             || fail "(ad) the phone could not log in to its user's laptop with Tailscale SSH"
@@ -2175,7 +2190,10 @@ except ValueError:
 sys.exit(0 if any(sys.argv[1] in (p.get("AllowedIPs") or []) for p in peers) else 1)' "$2"
     }
     sleep 2
-    offered outsider 192.168.77.0/24 && fail "(ad) another user's device is offered the phone's user's own LAN"
+    # A control first: the outsider's netmap reads, and has its own grant's route.
+    offered outsider 198.18.1.0/24 || fail "(ad) the outsider's netmap does not read or lacks its grant's route (no control)"
+    rc=0; offered outsider 192.168.77.0/24 || rc=$?
+    [ "$rc" = 1 ] || fail "(ad) another user's device is offered the phone's user's own LAN (or its netmap didn't read: $rc)"
     hs_api DELETE "/api/v1/node/$LAB_NODE" >/dev/null || fail "(ad) could not delete the lab router"
     phone_back "(ad)"
 
