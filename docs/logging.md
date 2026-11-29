@@ -110,9 +110,12 @@ Each line is one record:
 ```
 
 A Tailscale peer's records name the device: its Headscale node id and the
-name Headscale showed for it then. Go by the id: it's Headscale's, and a new
+name Headscale shows for it. Go by the id: it's Headscale's, and a new
 device gets a new one, while a name is what the device called itself when
-it logged in (Headscale makes it unique, and only an admin renames it).
+it logged in (Headscale makes it unique, and only an admin renames it; a
+record has the name the device had when it was written). Ids are
+Headscale's own, so a gateway moved to another Headscale starts numbering
+its devices again.
 `parallax headscale status` lists each user's devices by id. Devices logging
 in or out aren't activity records; the daemon's own log says when Headscale
 reports one.

@@ -511,6 +511,7 @@ impl Handler {
         tap.send(Event::Query(Query {
             client,
             peer: logged.peer,
+            device_id: logged.device_id,
             server: self.server,
             protocol: if info.protocol.is_datagram() { 17 } else { 6 },
             name: name.to_ascii(),

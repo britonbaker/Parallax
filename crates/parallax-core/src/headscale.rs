@@ -429,6 +429,16 @@ pub fn tailnet(nodes: &[Node], users: &[User]) -> Tailnet {
         .collect()
 }
 
+/// Whether `a` and `b` give the same access: the same nodes, of the same
+/// users, at the same addresses. Names aside: a device renamed changes no
+/// firewall, DNS or proxy rule, only what activity records call it.
+pub fn same_access(a: &Tailnet, b: &Tailnet) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|((i, m), (j, n))| {
+            i == j && m.user_id == n.user_id && m.user == n.user && m.address == n.address
+        })
+}
+
 /// What changed between two tailnets, one line per node, for the log.
 pub fn changes(before: Option<&Tailnet>, after: &Tailnet) -> Vec<String> {
     let empty = Tailnet::new();
@@ -986,6 +996,10 @@ mod tests {
         );
         let mut phone = member(4, "grandma", a);
         phone.name = "phone".into();
+        let before = Tailnet::from([(1, member(4, "grandma", a))]);
+        assert!(same_access(&before, &Tailnet::from([(1, phone.clone())])));
+        assert!(!same_access(&before, &renamed), "a user renamed");
+        assert!(!same_access(&before, &Tailnet::new()));
         assert_eq!(
             changes(
                 Some(&Tailnet::from([(1, member(4, "grandma", a))])),

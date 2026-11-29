@@ -1869,8 +1869,9 @@ impl Engine {
     }
 
     /// Take Headscale's answer: new addresses are published; a failure is
-    /// logged once and the last answer stays. Returns whether the addresses
-    /// changed.
+    /// logged once and the last answer stays. Returns whether access
+    /// changed, so it has to be applied: a device only renamed is published
+    /// for the activity log, and nothing else changes.
     fn note_tailnet(&mut self, found: Result<Option<Tailnet>, String>) -> bool {
         let found = match found {
             Ok(found) => found,
@@ -1897,9 +1898,13 @@ impl Engine {
                 .iter()
                 .for_each(log);
         }
+        let changed = match (self.view.tailnet.as_deref(), found.as_ref()) {
+            (Some(before), Some(after)) => !headscale::same_access(before, after),
+            _ => true,
+        };
         self.view.tailnet = found.map(Arc::new);
         self.publish();
-        true
+        changed
     }
 
     /// What Headscale said, if `config` names the same Headscale (its

@@ -77,9 +77,15 @@ fn same_holder(applied: &Owners, saved: &Owners, address: Ipv4Addr, peer: &str) 
     now.is_some_and(|(name, _)| name == peer) && now == saved.holder(address)
 }
 
-/// `record` if the saved configuration gives its address to the same peer.
+/// `record` if the saved configuration gives its address to the same peer,
+/// with a Tailscale device's name as Headscale gives it now: a rename isn't
+/// applied, since it changes no access.
 fn agreed(record: Option<Record>, applied: &Owners, saved: &Owners) -> Option<Record> {
-    record.filter(|r| same_holder(applied, saved, r.source, &r.peer))
+    let mut r = record.filter(|r| same_holder(applied, saved, r.source, &r.peer))?;
+    if let Some(node) = r.device_id.and_then(|id| saved.tailnet()?.get(&id)) {
+        r.device = Some(node.name.clone());
+    }
+    Some(r)
 }
 
 /// What a connection tracking or nflog event records. Flows are settled
@@ -851,6 +857,7 @@ mod tests {
             "10.8.1.1".parse().unwrap(),
             Logged {
                 peer: router,
+                device_id: None,
                 level: LogLevel::Detailed,
             },
         )]
@@ -948,6 +955,20 @@ mod tests {
         assert_eq!(
             (r.device_id, r.device.as_deref()),
             (Some(1), Some("node-1"))
+        );
+
+        // Renamed in Headscale since the apply: still the same device, under
+        // its new name.
+        let mut renamed = tailnet_owners(&[(1, 4, "sister", phone)]);
+        if let Some(t) = renamed.tailnet.as_mut() {
+            if let Some(m) = Arc::make_mut(t).get_mut(&1) {
+                m.name = "sister-ipad".into();
+            }
+        }
+        let r = kernel_record(&mut open, &flow_from(phone), &applied, &renamed, 1).unwrap();
+        assert_eq!(
+            (r.device_id, r.device.as_deref()),
+            (Some(1), Some("sister-ipad"))
         );
 
         // Headscale now gives the address to another node, or the same

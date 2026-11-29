@@ -238,16 +238,23 @@ fn logged_clients(
 ) -> HashMap<Ipv4Addr, Logged> {
     let mut out = HashMap::new();
     for p in config.peers.iter().filter(|p| p.enabled && logged(p)) {
-        let addresses = match (p.transport, &p.wireguard, &p.tailscale, tailnet) {
-            (TransportKind::WireGuard, Some(wg), _, _) => wg.address.into_iter().collect(),
-            (TransportKind::Tailscale, _, Some(ts), Some(tailnet)) => {
-                crate::headscale::addresses_of(tailnet, &ts.user)
-            }
-            _ => Vec::new(),
-        };
-        for address in addresses {
+        let devices: Vec<(Ipv4Addr, Option<u64>)> =
+            match (p.transport, &p.wireguard, &p.tailscale, tailnet) {
+                (TransportKind::WireGuard, Some(wg), _, _) => {
+                    wg.address.map(|a| (a, None)).into_iter().collect()
+                }
+                (TransportKind::Tailscale, _, Some(ts), Some(tailnet)) => {
+                    crate::headscale::nodes_of(tailnet, &ts.user)
+                        .into_iter()
+                        .map(|(node, m)| (m.address, Some(node)))
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+        for (address, device_id) in devices {
             let logged = Logged {
                 peer: p.name.clone(),
+                device_id,
                 level: level(config, p),
             };
             out.insert(address, logged);
@@ -321,8 +328,10 @@ pub struct Blocked {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub client: Ipv4Addr,
-    /// The peer the client was when the request came in.
+    /// The peer the client was when the request came in, and which of its
+    /// Tailscale devices.
     pub peer: String,
+    pub device_id: Option<u64>,
     /// The site the peer asked for (the TLS server name), if it named one.
     pub hostname: Option<String>,
     /// The site's upstream, when the hostname is a configured site.
@@ -341,8 +350,10 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
     pub client: Ipv4Addr,
-    /// The peer the client was when the query came in.
+    /// The peer the client was when the query came in, and which of its
+    /// Tailscale devices.
     pub peer: String,
+    pub device_id: Option<u64>,
     /// The DNS server's address and port.
     pub server: SocketAddrV4,
     pub protocol: u8,
@@ -394,6 +405,8 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Logged {
     pub peer: String,
+    /// Which of a Tailscale peer's devices ([`Record::device_id`]).
+    pub device_id: Option<u64>,
     pub level: LogLevel,
 }
 
@@ -552,12 +565,12 @@ impl std::str::FromStr for RecordKind {
     }
 }
 
-/// The peer each open flow was recorded for, so a flow's end is never put
-/// down to another peer that has since taken its address (a removed peer's
-/// connections can outlive it by days, and the next peer added gets its
-/// address).
+/// The peer (and Tailscale device) each open flow was recorded for, so a
+/// flow's end is never put down to another peer or device that has since
+/// taken its address (a removed peer's connections can outlive it by days,
+/// and the next peer added gets its address).
 #[derive(Debug, Default)]
-pub struct OpenFlows(std::collections::HashMap<u32, String>);
+pub struct OpenFlows(std::collections::HashMap<u32, (String, Option<u64>)>);
 
 impl OpenFlows {
     /// Past this many open flows (closes lost while the collector was
@@ -573,12 +586,13 @@ impl OpenFlows {
                     if self.0.len() >= Self::MAX {
                         self.0.clear();
                     }
-                    self.0.insert(f.id, r.peer.clone());
+                    self.0.insert(f.id, (r.peer.clone(), r.device_id));
                 }
                 record
             }
             Event::Closed(f) => match (self.0.remove(&f.id), record) {
-                (Some(began), Some(r)) if began != r.peer => None,
+                // Another peer, or another of its devices.
+                (Some((peer, device)), Some(r)) if peer != r.peer || device != r.device_id => None,
                 (_, record) => record,
             },
             Event::Blocked(_) | Event::Request(_) | Event::Query(_) => record,
@@ -626,13 +640,14 @@ pub fn attribute(
             (Some(node), name)
         }
     };
-    // Another peer has the address since the request or query came in.
+    // Another peer, or another of its devices, has the address since the
+    // request or query came in.
     let admitted = match event {
-        Event::Request(r) => Some(&r.peer),
-        Event::Query(q) => Some(&q.peer),
+        Event::Request(r) => Some((&r.peer, r.device_id)),
+        Event::Query(q) => Some((&q.peer, q.device_id)),
         _ => None,
     };
-    if admitted.is_some_and(|name| *name != peer.name) {
+    if admitted.is_some_and(|(name, device)| *name != peer.name || device != device_id) {
         return None;
     }
     let level = level(config, peer);
@@ -955,6 +970,7 @@ mod tests {
         Request {
             client: Ipv4Addr::new(10, 8, 2, 1),
             peer: "sister-phone".into(),
+            device_id: None,
             hostname: Some("immich.example.com".into()),
             upstream: Some("192.168.1.5:443".parse().unwrap()),
             method: Some("GET".into()),
@@ -1020,6 +1036,7 @@ mod tests {
         Event::Query(Query {
             client: Ipv4Addr::new(10, 8, 2, 1),
             peer: "sister-phone".into(),
+            device_id: None,
             server: "10.8.0.1:53".parse().unwrap(),
             protocol: 17,
             name: "immich.example.com.".into(),
@@ -1129,10 +1146,12 @@ mod tests {
             (2, member(4, "grandma", 2)),
             (3, member(5, "stranger", 3)),
         ]);
-        let from = |last, peer: &str| {
+        // From node `node` at 100.64.0.`last`, admitted as `peer`'s `node`.
+        let from_node = |last, peer: &str, node| {
             let request = Event::Request(Request {
                 client: Ipv4Addr::new(100, 64, 0, last),
                 peer: peer.into(),
+                device_id: Some(node),
                 ..request(None)
             });
             let Event::Query(q) = query() else {
@@ -1141,10 +1160,12 @@ mod tests {
             let query = Event::Query(Query {
                 client: Ipv4Addr::new(100, 64, 0, last),
                 peer: peer.into(),
+                device_id: Some(node),
                 ..q
             });
             [request, query]
         };
+        let from = |last: u8, peer: &str| from_node(last, peer, u64::from(last));
         for last in [1, 2] {
             for event in from(last, "grandma") {
                 let r = attribute(&cfg, Some(&tailnet), &event, 1).unwrap();
@@ -1154,6 +1175,14 @@ mod tests {
                 assert_eq!(r.device, Some(format!("grandma-{last}")));
                 assert_eq!(r.grants, "family");
             }
+        }
+        // Admitted as another device of grandma's: the address changed hands
+        // since.
+        for event in from_node(1, "grandma", 2) {
+            assert!(
+                attribute(&cfg, Some(&tailnet), &event, 1).is_none(),
+                "{event:?}"
+            );
         }
         for event in from(3, "grandma").into_iter().chain(from(1, "stranger")) {
             assert!(
@@ -1198,6 +1227,46 @@ mod tests {
             .contains(&Ipv4Net::from(Ipv4Addr::new(100, 64, 0, 1))));
     }
 
+    /// A flow one device of a Tailscale peer opened isn't put down to
+    /// another of its devices that has the address by the time it closes.
+    #[test]
+    fn a_flow_s_end_never_goes_to_another_device_of_the_same_peer() {
+        let mut cfg = canonical_config();
+        cfg.server.logs.level = LogLevel::Detailed;
+        cfg.peers.push(crate::testing::tailscale_peer(
+            "grandma",
+            "grandma",
+            &["family"],
+        ));
+        let at = |node| {
+            let member = crate::headscale::Member {
+                user_id: 4,
+                user: "grandma".into(),
+                address: Ipv4Addr::new(100, 64, 0, 1),
+                name: format!("device-{node}"),
+            };
+            Tailnet::from([(node, member)])
+        };
+        let flow = Flow {
+            id: 9,
+            protocol: 6,
+            src: Ipv4Addr::new(100, 64, 0, 1),
+            dst: Ipv4Addr::new(198, 18, 1, 5),
+            answered_by: Ipv4Addr::new(192, 168, 1, 5),
+            port: Some(443),
+            mark: crate::generate::firewall::FLOW_MARK,
+            bytes: Some((1, 2)),
+        };
+        let mut open = OpenFlows::default();
+        let opened = Event::Opened(flow.clone());
+        let r = open.settle(&opened, attribute(&cfg, Some(&at(7)), &opened, 1));
+        assert_eq!(r.unwrap().device_id, Some(7));
+        let closed = Event::Closed(flow);
+        let r = attribute(&cfg, Some(&at(8)), &closed, 2);
+        assert_eq!(r.as_ref().unwrap().device_id, Some(8));
+        assert!(open.settle(&closed, r).is_none(), "node 8 didn't open it");
+    }
+
     #[test]
     fn a_tap_hands_over_only_the_peers_it_wants_and_counts_what_it_drops() {
         let (tap, events) = Tap::new(1);
@@ -1210,6 +1279,7 @@ mod tests {
             tap.admit(sister),
             Some(Logged {
                 peer: "sister-phone".into(),
+                device_id: None,
                 level: LogLevel::Off
             })
         );
