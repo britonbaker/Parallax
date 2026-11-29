@@ -10,8 +10,9 @@ from any network.
 
 - Most home LANs use `192.168.1.0/24`, which clashes with the hotel, office
   or friend's network you're on. Parallax NETMAPs each LAN to a virtual
-  prefix in `198.18.0.0/15` (`192.168.1.5` ⇄ `198.18.1.5`) and rewrites DNS answers
-  from the same mapping, so raw IPs and home hostnames both work off-site.
+  prefix in `198.18.0.0/15` (`192.168.1.5` ⇄ `198.18.1.5`) and rewrites DNS
+  answers from the same mapping, so raw IPs and home hostnames both work
+  off-site.
 - Access is **named grants**: bundles of rules for networks, services, hosts
   and ports (by IP or DNS name), internet access, and public DNS. Each peer
   holds one or more grants and reaches their union. Grants apply to both
