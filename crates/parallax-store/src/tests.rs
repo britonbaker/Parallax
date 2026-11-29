@@ -141,7 +141,7 @@ pub(crate) fn everything_config() -> Config {
         enabled: false,
         expires: Some(today()),
         wireguard: None,
-        tailscale: Some(TailscalePeer::default()),
+        tailscale: Some(TailscalePeer { user: "tv".into() }),
     });
     c.peers.push(Peer {
         name: "tablet".into(),
@@ -153,8 +153,7 @@ pub(crate) fn everything_config() -> Config {
         expires: None,
         wireguard: None,
         tailscale: Some(TailscalePeer {
-            node_id: Some(42),
-            address: Some(Ipv4Addr::new(100, 64, 0, 7)),
+            user: "grandma".into(),
         }),
     });
     let wg = c.peers[0].wireguard.as_mut().unwrap();
@@ -774,10 +773,8 @@ async fn templates_become_grants_with_the_same_access() {
         enabled: true,
         expires: None,
         wireguard: None,
-        tailscale: Some(TailscalePeer {
-            node_id: Some(5),
-            address: Some(Ipv4Addr::new(100, 64, 0, 5)),
-        }),
+        // Migration 0009: no node or address, the user of its own name.
+        tailscale: Some(TailscalePeer { user: "tv".into() }),
     });
     expected.server.headscale.dns = DnsMode::TunnelWide;
     expected.grants.push(Grant {

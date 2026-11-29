@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 /// grants carry port lists. 5: the configuration carries log levels.
 /// 6: activity records (`logs`). 7: replies carry the addresses Headscale
 /// gave its nodes. 8: DNS logging settings, and records of proxied
-/// requests and DNS queries.
-pub const PROTOCOL: u64 = 8;
+/// requests and DNS queries. 9: Headscale's nodes carry their user.
+pub const PROTOCOL: u64 = 9;
 /// The largest message either side accepts, newline included.
 pub const MAX_MESSAGE: usize = 16 << 20;
 
@@ -106,26 +106,21 @@ pub enum Reply {
     Error { message: String },
 }
 
-/// Node ids to addresses, as a list of pairs: a map's number keys become
-/// strings in JSON, which a tagged reply can't turn back into numbers.
+/// Nodes by id, as a list of pairs: a map's number keys become strings in
+/// JSON, which a tagged reply can't turn back into numbers.
 mod node_list {
-    use std::net::Ipv4Addr;
-
-    use parallax_core::headscale::Tailnet;
+    use parallax_core::headscale::{Member, Tailnet};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S: Serializer>(tailnet: &Option<Tailnet>, s: S) -> Result<S::Ok, S::Error> {
         tailnet
             .as_ref()
-            .map(|t| t.iter().map(|(id, a)| (*id, *a)).collect::<Vec<_>>())
+            .map(|t| t.iter().collect::<Vec<_>>())
             .serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Tailnet>, D::Error> {
-        Ok(
-            Option::<Vec<(u64, Ipv4Addr)>>::deserialize(d)?
-                .map(|pairs| pairs.into_iter().collect()),
-        )
+        Ok(Option::<Vec<(u64, Member)>>::deserialize(d)?.map(|pairs| pairs.into_iter().collect()))
     }
 }
 
@@ -263,7 +258,12 @@ mod tests {
             vec![Ipv4Addr::new(192, 168, 1, 9)],
         )]
         .into();
-        let nodes: Tailnet = [(1, Ipv4Addr::new(100, 64, 0, 1))].into();
+        let member = parallax_core::headscale::Member {
+            user_id: 4,
+            user: "grandma".into(),
+            address: Ipv4Addr::new(100, 64, 0, 1),
+        };
+        let nodes: Tailnet = [(1, member)].into();
         let Reply::Configuration {
             configuration,
             public_ip,

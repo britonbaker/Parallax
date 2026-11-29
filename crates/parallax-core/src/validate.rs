@@ -260,10 +260,9 @@ impl<'a> Model<'a> {
         &self.names
     }
 
-    /// The addresses Headscale gave its nodes ([`crate::headscale`]). A
-    /// Tailscale peer that names a node has that node's address, and none
-    /// while Headscale hasn't answered (`None`) or doesn't know the node.
-    /// One that names no node keeps its configured address.
+    /// The nodes Headscale listed ([`crate::headscale`]). A Tailscale peer
+    /// has the addresses of its user's nodes, and none while Headscale
+    /// hasn't answered (`None`).
     pub fn with_tailnet(mut self, tailnet: Option<Tailnet>) -> Self {
         self.tailnet = tailnet;
         self
@@ -1067,7 +1066,7 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
     let mut split_dns: Vec<&str> = Vec::new();
     let mut addresses: BTreeMap<Ipv4Addr, &str> = BTreeMap::new();
     let mut pubkeys: BTreeMap<String, &str> = BTreeMap::new();
-    let mut nodes: BTreeMap<u64, &str> = BTreeMap::new();
+    let mut users: BTreeMap<&str, &str> = BTreeMap::new();
     for p in &config.peers {
         let ctx = format!("peer '{}'", p.name);
         if !valid_ident(&p.name) {
@@ -1171,25 +1170,26 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
                         "{ctx}: transport is tailscale but a [peer.wireguard] block is present"
                     ));
                 }
-                // One device, one set of grants: the node's address can't
-                // be in two tiers.
-                if let Some(id) = p.tailscale.as_ref().and_then(|t| t.node_id) {
-                    if let Some(other) = nodes.insert(id, &p.name) {
-                        errors.push(format!(
-                            "{ctx}: Headscale node {id} is already peer '{other}'"
-                        ));
-                    }
-                }
-                if let Some(addr) = p.tailscale.as_ref().and_then(|t| t.address) {
-                    if !TAILSCALE_CGNAT.contains(&addr) {
-                        errors.push(format!(
-                            "{ctx}: tailscale address {addr} is outside {TAILSCALE_CGNAT}"
-                        ));
-                    }
-                    if let Some(other) = addresses.insert(addr, &p.name) {
-                        errors.push(format!(
-                            "{ctx}: address {addr} is already used by peer '{other}'"
-                        ));
+                match &p.tailscale {
+                    None => errors.push(format!(
+                        "{ctx}: transport is tailscale but there is no [peer.tailscale] block with a user"
+                    )),
+                    Some(t) => {
+                        if let Err(why) = crate::headscale::check_user_name(&t.user) {
+                            errors.push(format!("{ctx}: Headscale user '{}' {why}", t.user));
+                        } else if t.user == crate::subnet_router::USER {
+                            errors.push(format!(
+                                "{ctx}: Headscale user '{}' is Parallax's subnet router; pick another user",
+                                t.user
+                            ));
+                        }
+                        // A user's nodes can't be in two tiers.
+                        if let Some(other) = users.insert(t.user.as_str(), &p.name) {
+                            errors.push(format!(
+                                "{ctx}: Headscale user '{}' is already peer '{other}'",
+                                t.user
+                            ));
+                        }
                     }
                 }
             }
@@ -1223,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn a_node_is_one_peer() {
+    fn a_headscale_user_is_one_peer() {
         let e = errors_of(|c| {
             for name in ["tablet", "tv"] {
                 let mut p = c.peers[0].clone();
@@ -1231,15 +1231,43 @@ mod tests {
                 p.transport = TransportKind::Tailscale;
                 p.wireguard = None;
                 p.tailscale = Some(TailscalePeer {
-                    node_id: Some(3),
-                    address: None,
+                    user: "grandma".into(),
                 });
                 c.peers.push(p);
             }
         });
         assert!(
             e.iter()
-                .any(|e| e.ends_with("'tv': Headscale node 3 is already peer 'tablet'")),
+                .any(|e| e.ends_with("'tv': Headscale user 'grandma' is already peer 'tablet'")),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn a_tailscale_peer_names_a_usable_user() {
+        let with_user = |user: Option<&str>| {
+            errors_of(|c| {
+                let mut p = c.peers[0].clone();
+                p.name = "tablet".into();
+                p.transport = TransportKind::Tailscale;
+                p.wireguard = None;
+                p.tailscale = user.map(|u| TailscalePeer { user: u.into() });
+                c.peers.push(p);
+            })
+        };
+        assert!(with_user(Some("grandma")).is_empty());
+        assert!(has(
+            &with_user(None),
+            "peer 'tablet': transport is tailscale but there is no [peer.tailscale] block with a user"
+        ));
+        assert!(has(
+            &with_user(Some("parallax")),
+            "peer 'tablet': Headscale user 'parallax' is Parallax's subnet router; pick another user"
+        ));
+        let e = with_user(Some("grand ma"));
+        assert!(
+            e.iter()
+                .any(|e| e.starts_with("peer 'tablet': Headscale user 'grand ma' ")),
             "{e:?}"
         );
     }

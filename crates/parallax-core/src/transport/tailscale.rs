@@ -1,7 +1,8 @@
-//! Tailscale transport through Headscale. M1 ships the parts the shared
-//! generators need (interface, ranges, tier identity) so the nftables ruleset
-//! has its final shape; provisioning, artifacts, export and apply arrive in M2
-//! with the Headscale API client.
+//! Tailscale transport through Headscale. A peer is a Headscale user, and
+//! its members are that user's nodes (ADR 0016). Creating users, pre-auth
+//! keys and logins go through the Headscale API (`parallax_core::headscale`),
+//! not through [`Transport::provision`] and [`Transport::export`], which
+//! have no API to call; the ACL policy is step 12.
 
 use ipnet::Ipv4Net;
 
@@ -17,14 +18,13 @@ use crate::{Error, Result, TAILSCALE_CGNAT};
 pub struct TailscaleTransport;
 
 impl TailscaleTransport {
-    /// A Tailscale peer's address: its node's, wherever Headscale says, and
-    /// none until it has said (a configured address could be another
-    /// node's by now). A peer that names no node has its configured one.
-    pub fn address(model: &Model<'_>, peer: &Peer) -> Option<std::net::Ipv4Addr> {
-        let ts = peer.tailscale.as_ref()?;
-        match ts.node_id {
-            Some(id) => model.tailnet()?.get(&id).copied(),
-            None => ts.address,
+    /// A Tailscale peer's addresses: those of every node its Headscale
+    /// user has logged in, wherever Headscale says they are. None until
+    /// Headscale has answered.
+    pub fn addresses(model: &Model<'_>, peer: &Peer) -> Vec<std::net::Ipv4Addr> {
+        match (peer.tailscale.as_ref(), model.tailnet()) {
+            (Some(ts), Some(tailnet)) => crate::headscale::addresses_of(tailnet, &ts.user),
+            _ => Vec::new(),
         }
     }
 }
@@ -53,7 +53,7 @@ impl Transport for TailscaleTransport {
     fn tier_members(&self, model: &Model<'_>, tier: &Tier<'_>) -> Vec<Ipv4Net> {
         let mut members: Vec<Ipv4Net> = model
             .members_on(tier, TransportKind::Tailscale)
-            .filter_map(|p| Self::address(model, p))
+            .flat_map(|p| Self::addresses(model, p))
             .map(Ipv4Net::from)
             .collect();
         // An address twice would be a conflicting interval to nft.
@@ -103,26 +103,44 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
-    use crate::headscale::Tailnet;
+    use crate::headscale::{Member, Tailnet};
     use crate::model::TailscalePeer;
     use crate::testing::{canonical_config, today};
 
-    const STORED: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 9);
-    const FROM_HEADSCALE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+    const PHONE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
+    const TABLET: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
+    const STRANGER: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 3);
 
-    /// The canonical scenario plus a Tailscale twin of its first peer.
+    /// The canonical scenario plus a Tailscale twin of its first peer, as
+    /// Headscale user `grandma`.
     fn with_tailscale_peer() -> crate::Config {
         let mut config = canonical_config();
         let mut peer = config.peers[0].clone();
-        peer.name = "twin-tablet".into();
+        peer.name = "grandma".into();
         peer.transport = TransportKind::Tailscale;
         peer.wireguard = None;
         peer.tailscale = Some(TailscalePeer {
-            node_id: Some(1),
-            address: Some(STORED),
+            user: "grandma".into(),
         });
         config.peers.push(peer);
         config
+    }
+
+    fn member(user_id: u64, user: &str, address: Ipv4Addr) -> Member {
+        Member {
+            user_id,
+            user: user.into(),
+            address,
+        }
+    }
+
+    /// Grandma's phone and tablet, and someone else's laptop.
+    fn tailnet() -> Tailnet {
+        Tailnet::from([
+            (1, member(4, "grandma", PHONE)),
+            (2, member(4, "grandma", TABLET)),
+            (3, member(5, "stranger", STRANGER)),
+        ])
     }
 
     fn members(model: &Model<'_>) -> Vec<Ipv4Net> {
@@ -133,20 +151,21 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_is_where_headscale_says_its_node_is() {
+    fn every_node_of_the_user_is_the_peer() {
         let config = with_tailscale_peer();
-        // Headscale hasn't answered: the configured address could be
-        // another node's by now, so none.
+        // Headscale hasn't answered: no address yet.
         let model = Model::resolve(&config, today()).unwrap();
         assert!(members(&model).is_empty());
 
-        let known = Tailnet::from([(1, FROM_HEADSCALE)]);
         let model = Model::resolve(&config, today())
             .unwrap()
-            .with_tailnet(Some(known));
-        assert_eq!(members(&model), vec![Ipv4Net::from(FROM_HEADSCALE)]);
+            .with_tailnet(Some(tailnet()));
+        assert_eq!(
+            members(&model),
+            vec![Ipv4Net::from(PHONE), Ipv4Net::from(TABLET)]
+        );
 
-        // Headscale doesn't know the node (deleted): no address, no access.
+        // The user has no nodes (or is gone): no address, no access.
         let model = Model::resolve(&config, today())
             .unwrap()
             .with_tailnet(Some(Tailnet::new()));
@@ -154,28 +173,14 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_without_a_node_keeps_its_configured_address() {
-        let mut config = with_tailscale_peer();
-        let mut plain = config.peers.last().unwrap().clone();
-        plain.name = "plain-tablet".into();
-        plain.tailscale = Some(TailscalePeer {
-            node_id: None,
-            address: Some(Ipv4Addr::new(100, 64, 0, 20)),
-        });
-        config.peers.push(plain);
+    fn a_name_two_users_share_gets_nothing() {
+        let config = with_tailscale_peer();
+        let mut tailnet = tailnet();
+        tailnet.insert(9, member(6, "grandma", STRANGER));
         let model = Model::resolve(&config, today())
             .unwrap()
-            .with_tailnet(Some(Tailnet::from([(1, FROM_HEADSCALE)])));
-        // Same grants, so the same tier: both, each from its own source.
-        let mut got = members(&model);
-        got.sort();
-        assert_eq!(
-            got,
-            vec![
-                Ipv4Net::from(FROM_HEADSCALE),
-                Ipv4Net::from(Ipv4Addr::new(100, 64, 0, 20))
-            ]
-        );
+            .with_tailnet(Some(tailnet));
+        assert!(members(&model).is_empty());
     }
 
     #[test]
@@ -183,7 +188,7 @@ mod tests {
         let config = with_tailscale_peer();
         let model = Model::resolve(&config, today())
             .unwrap()
-            .with_tailnet(Some(Tailnet::from([(1, FROM_HEADSCALE)])));
+            .with_tailnet(Some(tailnet()));
         let rs = crate::generate::firewall::build(&model).unwrap();
         let ts: Vec<_> = rs
             .sets
@@ -192,11 +197,11 @@ mod tests {
             .collect();
         assert!(
             ts.iter()
-                .any(|s| s.elements == vec![Ipv4Net::from(FROM_HEADSCALE)]),
+                .any(|s| s.elements == vec![Ipv4Net::from(PHONE), Ipv4Net::from(TABLET)]),
             "{ts:?}"
         );
         assert!(!ts
             .iter()
-            .any(|s| s.elements.contains(&Ipv4Net::from(STORED))));
+            .any(|s| s.elements.contains(&Ipv4Net::from(STRANGER))));
     }
 }

@@ -804,8 +804,7 @@ mod tests {
         peer.transport = TransportKind::Tailscale;
         peer.wireguard = None;
         peer.tailscale = Some(TailscalePeer {
-            node_id: Some(2),
-            address: None,
+            user: "sister".into(),
         });
         config.peers.push(peer);
         config.server.headscale = HeadscaleServer {
@@ -826,6 +825,8 @@ mod tests {
             id: 1,
             name: "parallax-gateway".into(),
             user: user.into(),
+            user_id: Some(3),
+            tags: Vec::new(),
             address: Some(std::net::Ipv4Addr::new(100, 64, 0, 1)),
             online: true,
             node_key: KEY.into(),

@@ -1157,7 +1157,7 @@ pub(crate) fn model_for<'a>(
         .with_tailnet(learned.tailnet.clone()))
 }
 
-/// Ask Headscale for its nodes' addresses when a Tailscale peer names one
+/// Ask Headscale for its nodes when some peer is on Tailscale
 /// ([`parallax_core::headscale`]). `Err` says why it couldn't.
 pub(crate) fn find_tailnet(config: &Config) -> Result<Option<Tailnet>, String> {
     if !parallax_core::headscale::needed(config) {
@@ -1356,7 +1356,7 @@ fn interface_exists(name: &str) -> std::io::Result<bool> {
 
 /// Why Headscale's nodes are unknown, and what that means.
 pub(crate) fn tailnet_unknown(problem: &str) -> String {
-    format!("{problem}; Tailscale peers that name a node get no access until it answers")
+    format!("{problem}; Tailscale peers get no access until it answers")
 }
 
 pub(crate) fn print_warnings(warnings: &[String]) {
@@ -1631,8 +1631,8 @@ fn run() -> anyhow::Result<()> {
                 for line in name_lines(&names) {
                     outln!("name {line}")?;
                 }
-                for (id, address) in tailnet.iter().flatten() {
-                    outln!("Headscale node {id}: {address}")?;
+                for (id, m) in tailnet.iter().flatten() {
+                    outln!("Headscale node {id}: user {}, {}", m.user, m.address)?;
                 }
                 match apply_error {
                     None => outln!("last apply: ok")?,
@@ -2412,17 +2412,35 @@ fn peer_command(ctx: &Ctx, command: PeerCommand) -> anyhow::Result<()> {
             };
             for p in peers {
                 let tier = model.tier_of(p);
-                let addr = match p.transport {
-                    TransportKind::WireGuard => p.wireguard.as_ref().and_then(|w| w.address),
-                    TransportKind::Tailscale => transport::TailscaleTransport::address(&model, p),
+                // A Tailscale peer is a Headscale user: one address per node.
+                let (who, addr) = match p.transport {
+                    TransportKind::WireGuard => (
+                        String::new(),
+                        p.wireguard
+                            .as_ref()
+                            .and_then(|w| w.address)
+                            .map(|a| a.to_string()),
+                    ),
+                    TransportKind::Tailscale => {
+                        let user = p.tailscale.as_ref().map_or("-", |t| t.user.as_str());
+                        let addrs = transport::TailscaleTransport::addresses(&model, p);
+                        let addrs = (!addrs.is_empty()).then(|| {
+                            addrs
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        });
+                        (format!("  user={user}"), addrs)
+                    }
                 };
                 outln!(
-                    "{}  grants={}  transport={}  address={}  active={}{}",
+                    "{}  grants={}  transport={}{who}  address={}  active={}{}",
                     p.name,
                     tier.map(|t| t.label().replace('+', ","))
                         .unwrap_or_else(|| "-".into()),
                     p.transport,
-                    addr.map(|a| a.to_string()).unwrap_or_else(|| "-".into()),
+                    addr.unwrap_or_else(|| "-".into()),
                     p.is_active(model.today()),
                     p.expires
                         .map(|e| format!("  expires={e}"))
