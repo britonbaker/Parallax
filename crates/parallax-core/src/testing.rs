@@ -65,13 +65,13 @@ pub fn canonical_config() -> Config {
             mapped_to: Some("198.18.1.0/24".parse().unwrap()),
             upstream_dns: vec![Ipv4Addr::new(192, 168, 1, 1)],
             domains: vec!["mydomain.com".into()],
-            masquerade: false,
+            masquerade: true,
         }],
         services: vec![Service {
             name: "immich".into(),
             host: Host::Ip(Ipv4Addr::new(192, 168, 1, 5)),
             ports: vec![PortSpec::one(Proto::Tcp, 443)],
-            nginx_vhost: true,
+            nginx_vhost: false,
             hostnames: Vec::new(),
         }],
         grants: vec![

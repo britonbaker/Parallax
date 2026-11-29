@@ -264,8 +264,8 @@ fn validation_errors_are_specific() {
 fn peer_show_marks_proxied_services() {
     let s = Scratch::new("proxied");
     let text = std::fs::read_to_string(s.config()).unwrap().replace(
-        "nginx_vhost = true\n",
-        "nginx_vhost = true\nhostnames = [\"immich.mydomain.com\"]\n",
+        "ports = [\"443/tcp\"]\n",
+        "ports = [\"443/tcp\"]\nhostnames = [\"immich.mydomain.com\"]\n",
     );
     std::fs::write(s.config(), text).unwrap();
     s.import();
@@ -463,8 +463,8 @@ fn plan_needs_a_certificate_for_every_proxied_hostname() {
     let text = std::fs::read_to_string(s.config())
         .unwrap()
         .replace(
-            "nginx_vhost = true\n",
-            "nginx_vhost = true\nhostnames = [\"immich.mydomain.com\"]\n",
+            "ports = [\"443/tcp\"]\n",
+            "ports = [\"443/tcp\"]\nhostnames = [\"immich.mydomain.com\"]\n",
         )
         .replace(
             "certificates = \"/etc/parallax/certs\"",
@@ -620,11 +620,12 @@ fn fake_daemon(
             let request: serde_json::Value = serde_json::from_str(&line).unwrap();
             let reply = match request["request"].as_str().unwrap() {
                 "load" => serde_json::json!({
-                    "protocol": 12, "reply": "configuration", "public_ip": null, "names": {}, "tailnet": null,
+                    "protocol": 13, "reply": "configuration", "public_ip": null, "names": {}, "tailnet": null,
+                    "host_tailnet": {"v4": null, "v6": null, "sources_v4": [], "sources_v6": []},
                     "configuration": config, "revision": 3,
                 }),
                 "save" => serde_json::json!({
-                    "protocol": 12, "reply": "applied", "revision": 4,
+                    "protocol": 13, "reply": "applied", "revision": 4,
                     "log": ["applied by the fake daemon"], "error": null,
                 }),
                 other => panic!("unexpected request {other}"),
@@ -667,7 +668,7 @@ fn commands_go_through_a_running_daemon() {
     assert_eq!(seen[2]["revision"], 3, "saved against the loaded revision");
     let peers = seen[2]["configuration"]["peer"].as_array().unwrap();
     assert!(peers.iter().all(|p| p["name"] != "router"), "{peers:?}");
-    assert!(seen.iter().all(|r| r["protocol"] == 12));
+    assert!(seen.iter().all(|r| r["protocol"] == 13));
 }
 
 /// A stale socket file (its daemon is gone) means no daemon.

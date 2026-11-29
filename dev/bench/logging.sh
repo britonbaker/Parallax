@@ -114,6 +114,7 @@ subnet = "192.168.1.0/24"
 mapped_to = "198.18.1.0/24"
 upstream_dns = ["192.168.1.5"]
 domains = ["bench.test"]
+masquerade = false
 [[grant]]
 name = "bench"
 rules = [{ kind = "host", host = "192.168.1.5", ports = ["5201", "7000/tcp"] }]

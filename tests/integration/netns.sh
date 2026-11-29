@@ -46,6 +46,8 @@
 #           (tsf); a desktop on Tailscale with the personal grant, for (ae)
 #   tsf     192.168.1.5   the Tailscale desktop's foreign host (home's address again) +
 #           its DNS, for (ae)
+#   tso     wan0 10.117.0.2 -> gw wan3 10.117.0.1; another user's Tailscale device,
+#           for (ad) host mode
 #
 # Grants: personal (all_networks + internet, public DNS), family (the proxied
 # Immich, a service on the gateway host, two echo ports), friend (internet only),
@@ -216,7 +218,7 @@ if [ "$SUITE" = parallel ]; then
 fi
 
 NAMESPACES=""
-for ns in home gw client foreign net ctr tsc lab tsp tsf; do NAMESPACES+=" $PREFIX$ns"; done
+for ns in home gw client foreign net ctr tsc lab tsp tsf tso; do NAMESPACES+=" $PREFIX$ns"; done
 # Cleanup kills everything in these namespaces, so never adopt ones that already exist.
 for ns in $NAMESPACES; do
     ip netns list | grep >/dev/null "^$ns\( \|$\)" && { echo "namespace $ns already exists; delete it first"; exit 2; }
@@ -312,8 +314,8 @@ docker_user_is_dockers() {
     ! grep -q 'comment "parallax"' <<< "$listing"
 }
 inns home ip addr add 192.168.1.5/24 dev lan0; inns home ip link set lan0 up
-inns home ip route add 10.8.0.0/16 via 192.168.1.1      # the static route the docs demand
-inns home ip route add 100.64.0.0/10 via 192.168.1.1
+# No static routes back to 10.8.0.0/16 or 100.64.0.0/10: default masquerade = true
+# carries replies back through 192.168.1.1 without router routes.
 inns client ip addr add 203.0.113.2/24 dev wan0; inns client ip link set wan0 up
 inns client ip addr add 192.168.1.10/24 dev lan0; inns client ip link set lan0 up
 inns foreign ip addr add 192.168.1.5/24 dev lan0; inns foreign ip link set lan0 up
@@ -395,10 +397,25 @@ srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 srv.serve_forever()
 PY
 PIDS+=($!)
+serve_peer_ip() { # ns, address, port: echoes the client IP seen by the server
+    inns "$1" python3 - "$2" "$3" <<'PY' &
+import sys, http.server
+addr, port = sys.argv[1], int(sys.argv[2])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = self.client_address[0].encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer((addr, port), H).serve_forever()
+PY
+    PIDS+=($!)
+}
 serve home 0.0.0.0 8080 home-other
+serve_peer_ip home 0.0.0.0 8081
 echo_server home 7000
 serve gw 0.0.0.0 9090 gw-self
 serve gw 0.0.0.0 9091 gw-hidden
+serve_peer_ip gw 0.0.0.0 9092
 echo_server gw 7000
 serve foreign 0.0.0.0 443 foreign-immich
 serve net 9.9.9.9 80 internet
@@ -772,12 +789,24 @@ short_as() { # src, name, [dig args...]
 }
 
 if runs wg-core; then
-    # (a) mapped virtual IP lands on the real host
+    # (a) mapped virtual IP lands on the real host; default masquerade needs no
+    # static routes on home, while routed mode preserves the peer's tunnel IP.
     [ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(a) personal -> 198.18.1.5:8080"
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8081/)" = 192.168.1.1 ] || fail "(a) default masquerade did not SNAT LAN traffic to 192.168.1.1"
     [ "$(https_as $LAPTOP immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(a) personal -> immich directly"
     [ "$(https_as $LAPTOP other.mydomain.com 198.18.1.5)" = home-other-vhost ] || fail "(a) personal -> the sibling vhost directly"
     [ "$(curl_as $LAPTOP http://198.18.1.1:9090/)" = gw-self ] || fail "(a) personal -> service on the gateway host"
-    pass "(a) personal peer reaches the mapped virtual address on the real host and on the gateway host"
+    [ "$(curl_as $LAPTOP http://198.18.1.1:9092/)" = "$LAPTOP" ] || fail "(a) local delivery to gateway_address was masqueraded"
+    $P config export > "$WORK/masq-before.toml" || fail "(a) config export"
+    sed 's/^masquerade = true$/masquerade = false/' "$WORK/masq-before.toml" > "$WORK/routed.toml"
+    $P config import "$WORK/routed.toml" >/dev/null || fail "(a) switching to masquerade = false"
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8081/)" = BLOCKED ] || fail "(a) routed mode reached home without a return route"
+    inns home ip route add 10.8.0.0/16 via 192.168.1.1
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8081/)" = "$LAPTOP" ] || fail "(a) routed mode did not preserve peer source IP"
+    inns home ip route del 10.8.0.0/16 via 192.168.1.1
+    $P config import "$WORK/masq-before.toml" >/dev/null || fail "(a) restoring default masquerade = true"
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8081/)" = 192.168.1.1 ] || fail "(a) restoring default masquerade broke LAN reachability"
+    pass "(a) personal peer reaches the mapped virtual address on the real host and on the gateway host (default masquerade + routed opt-out)"
 
     # (b) DNS answers in virtual space
     ANS=$(inns client dig +short -b $LAPTOP @10.8.0.1 immich.mydomain.com)
@@ -1778,6 +1807,39 @@ except ValueError:
 else:
     print(" ".join(sorted(p["HostName"] for p in peers.values())))'
     }
+    has_peer() { case " $(ts_peers "$1") " in *" $2 "*) return 0 ;; *) return 1 ;; esac; } # socket dir, host name
+    # True when `tailscale debug netmap` on `$1` (socket path) has a PacketFilter
+    # rule allowing source IP `$2` on port `$3`.
+    netmap_allows_src() {
+        inns gw "$TAILSCALE" --socket="$1" debug netmap 2>/dev/null | python3 -c '
+import ipaddress, json, sys
+src_ip = ipaddress.ip_address(sys.argv[1])
+port = int(sys.argv[2])
+try:
+    nm = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+for rule in nm.get("PacketFilter") or []:
+    srcs = rule.get("SrcIPs") or rule.get("Srcs") or []
+    src_ok = False
+    for s in srcs:
+        if s == "*":
+            src_ok = True
+            break
+        try:
+            if src_ip in ipaddress.ip_network(s, strict=False):
+                src_ok = True
+                break
+        except ValueError:
+            pass
+    if not src_ok:
+        continue
+    for d in rule.get("DstPorts") or rule.get("Dsts") or []:
+        p = d.get("Ports") or {}
+        if p.get("First", 0) <= port <= p.get("Last", 0):
+            sys.exit(0)
+sys.exit(1)' "$2" "$3"
+    }
     hs_dns() { hs_api GET '/api/v1/config?docs=false' | sed -n '/^dns:/,/^[a-z]/p'; }
     wait_hs_dns() { # fixed string in Headscale's dns section, squeezed
         local d
@@ -2483,7 +2545,6 @@ JSON
     ts_device tsc outsider "$HS_USER" http://10.114.0.1:18080
     read -r PL_NODE PL_IP < <(node_ip phone-laptop)
     read -r OUT_NODE OUT_IP < <(node_ip outsider)
-    has_peer() { case " $(ts_peers "$1") " in *" $2 "*) return 0 ;; *) return 1 ;; esac; } # socket dir, host name
     ad_wait 60 has_peer phone phone-laptop && ad_wait 20 has_peer phone-laptop phone \
         || fail "(ad) the phone and its user's laptop don't see each other (phone: '$(ts_peers phone)', laptop: '$(ts_peers phone-laptop)')"
     sleep 2
@@ -2677,12 +2738,27 @@ if hs_runs hs-host; then
     # as the phone's user: Parallax's firewall leaves its own tailnet traffic
     # to Tailscale's policy, IPv4 and IPv6, on a port no grant opens. Not for a
     # WireGuard peer, nor another user's device.
-    if [ ! -S "$HS/outsider/sock" ]; then
-        ts_device tsc outsider "$HS_USER" http://10.114.0.1:18080
-        # Control: prove the outsider has a live netmap and its grant's route.
-        ad_wait 40 offered outsider 198.18.1.0/24 \
-            || fail "(ad) the outsider's netmap does not read or lacks its grant's route (no control)"
-    fi
+    # Give the outsider its own namespace and kernel tailscale0 (not userspace
+    # networking inside tsc, where Tailscale's UserDial falls back to the
+    # kernel stack and rides phone's tailscale0 for targets absent from its netmap).
+    veth wan3 gw wan0 tso
+    inns gw ip addr add 10.117.0.1/24 dev wan3; inns gw ip link set wan3 up
+    inns tso ip addr add 10.117.0.2/24 dev wan0; inns tso ip link set wan0 up
+    inns tso ip route add 10.114.0.0/24 via 10.117.0.1
+    inns tsc ip route add 10.117.0.0/24 via 10.114.0.1
+    mkdir -p "$HS/host-outsider"
+    no_host_dns tso "$TAILSCALED" --tun=tailscale0 --state=mem: --socket="$HS/host-outsider/sock" \
+        --statedir="$HS/host-outsider" --port=0 >> "$HS/host-outsider.log" 2>&1 &
+    HOST_OUT_PID=$!
+    for _ in $(seq 50); do [ -S "$HS/host-outsider/sock" ] && break; sleep 0.1; done
+    user_key "$HS_USER" | inns tso timeout 30 "$TAILSCALE" --socket="$HS/host-outsider/sock" up \
+        --login-server=http://10.117.0.1:18080 --auth-key=file:/dev/stdin --hostname=host-outsider \
+        --accept-routes --accept-dns=false >/dev/null 2>&1 \
+        || { tail -20 "$HS/host-outsider.log"; fail "(ad) host-outsider did not log in"; }
+    outsider() { inns tso curl -s -m 3 "$@" || echo BLOCKED; }
+    # Control: prove the outsider has a live netmap and its grant's route.
+    ad_wait 40 offered host-outsider 198.18.1.0/24 \
+        || fail "(ad) the outsider's netmap does not read or lacks its grant's route (no control)"
     stop_daemon "(ad)"
     inns gw tailscale --socket="$TS_SOCK" logout >/dev/null 2>&1 || fail "(ad) could not log the router out"
     stop_router
@@ -2711,8 +2787,57 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a), next(a for a in n[
     # addresses stays the firewall's.
     [ "$(phone http://10.8.0.1:9097/)" = BLOCKED ] \
         || fail "(ad) the phone reached the gateway host's DNS address on a port no grant opens"
-    printf 'GET / HTTP/1.0\r\n\r\n' | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/outsider/sock" nc "$GWH_IP" 9097 2>/dev/null \
-        | grep >/dev/null gw-tailnet && fail "(ad) another user's device reached the gateway host's Tailscale address"
+    [ "$(outsider "http://$GWH_IP:9097/")" = BLOCKED ] \
+        || fail "(ad) another user's device reached the gateway host's Tailscale address over IPv4"
+    [ "$(outsider -g "http://[$GWH_IP6]:9097/")" = BLOCKED ] \
+        || fail "(ad) another user's device reached the gateway host's Tailscale address over IPv6"
+    # Issue #155: even under an allow-all operator policy (which Parallax will
+    # not overwrite), the firewall restricts host-mode tailscale0 INPUT to the
+    # host router's own user's devices over both IPv4 and IPv6.
+    read -r OUT_NODE OUT_IP4 OUT_IP6 PHONE_IP6 < <(hs_api GET /api/v1/node | python3 -c '
+import json, sys
+nodes = json.load(sys.stdin)["nodes"]
+out = next(n for n in nodes if n["givenName"] == "host-outsider")
+ph = next(n for n in nodes if n["givenName"] == "phone")
+print(
+    out["id"],
+    next(a for a in out["ipAddresses"] if "." in a),
+    next(a for a in out["ipAddresses"] if ":" in a),
+    next(a for a in ph["ipAddresses"] if ":" in a),
+)')
+    ip netns exec "${PREFIX}tsc" python3 -I -m http.server --bind :: 9097 --directory "$WORK/gwts" >/dev/null 2>&1 &
+    PHTS=$!
+    ad_wait 30 eval '[ "$(inns tsc curl -s -m 1 http://127.0.0.1:9097/ || true)" = gw-tailnet ]' \
+        || fail "(ad) the phone control listener did not start"
+    hs_api PUT /api/v1/policy '{"policy": "{\"grants\": [{\"src\": [\"*\"], \"dst\": [\"*\"], \"ip\": [\"*\"]}]}"}' >/dev/null \
+        || fail "(ad) could not set an allow-all operator policy"
+    ad_wait 40 has_peer host-outsider gateway-host && ad_wait 40 has_peer host-outsider phone \
+        || fail "(ad) host-outsider did not see gateway-host and phone under the allow-all policy (no control)"
+    ad_wait 20 eval 'inns tso ip route get "$GWH_IP" 2>/dev/null | grep -q tailscale0 && inns tso ip -6 route get "$GWH_IP6" 2>/dev/null | grep -q tailscale0 && inns tso ip route get "$PHONE_IP" 2>/dev/null | grep -q tailscale0 && inns tso ip -6 route get "$PHONE_IP6" 2>/dev/null | grep -q tailscale0' \
+        || fail "(ad) host-outsider did not install tailscale0 routes to gateway-host and phone (no control)"
+    ad_wait 40 netmap_allows_src "$TS_SOCK" "$OUT_IP4" 9097 \
+        && ad_wait 40 netmap_allows_src "$TS_SOCK" "$OUT_IP6" 9097 \
+        || fail "(ad) gateway-host did not receive the allow-all packet filter (no control)"
+    # Positive control: host-outsider reaches phone over both IPv4 and IPv6
+    # under the allow-all policy.
+    ad_wait 20 eval '[ "$(outsider "http://$PHONE_IP:9097/")" = gw-tailnet ]' \
+        || fail "(ad) host-outsider could not reach phone over IPv4 under the allow-all policy (no control)"
+    ad_wait 20 eval '[ "$(outsider -g "http://[$PHONE_IP6]:9097/")" = gw-tailnet ]' \
+        || fail "(ad) host-outsider could not reach phone over IPv6 under the allow-all policy (no control)"
+    [ "$(phone "http://$GWH_IP:9097/")" = gw-tailnet ] \
+        || fail "(ad) the phone lost access to gateway-host over IPv4 under an operator policy"
+    [ "$(phone -g "http://[$GWH_IP6]:9097/")" = gw-tailnet ] \
+        || fail "(ad) the phone lost access to gateway-host over IPv6 under an operator policy"
+    [ "$(outsider "http://$GWH_IP:9097/")" = BLOCKED ] \
+        || fail "(ad) another user's device reached gateway-host over IPv4 under an allow-all operator policy (#155)"
+    [ "$(outsider -g "http://[$GWH_IP6]:9097/")" = BLOCKED ] \
+        || fail "(ad) another user's device reached gateway-host over IPv6 under an allow-all operator policy (#155)"
+    kill "$PHTS" 2>/dev/null || true
+    wait "$PHTS" 2>/dev/null || true
+    inns gw $P headscale policy --take-over >/dev/null 2>"$WORK/take-over-ad.err" \
+        || { cat "$WORK/take-over-ad.err"; fail "(ad) could not restore Parallax's policy after allow-all check"; }
+    ad_wait 40 eval '! has_peer host-outsider gateway-host' \
+        || fail "(ad) host-outsider kept seeing gateway-host after --take-over"
     kill "$GWTS" 2>/dev/null || true
     # Parallax's own router again, as in (ac): confirms recovery after host mode.
     stop_daemon "(ad)"
@@ -2722,6 +2847,17 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a), next(a for a in n[
     start_daemon 3600
     wait_router_back "(ad)"
     phone_back "(ad)"
+    tso_empty() { [ -z "$(ip netns pids "${PREFIX}tso")" ]; }
+    ip netns pids "${PREFIX}tso" | xargs -r kill 2>/dev/null || true
+    if ! ad_wait 10 tso_empty; then
+        ip netns pids "${PREFIX}tso" | xargs -r kill -KILL 2>/dev/null || true
+        ad_wait 10 tso_empty || fail "(ad) processes in tso would not end"
+    fi
+    wait "$HOST_OUT_PID" 2>/dev/null || true
+    inns gw ip link del wan3
+    inns tsc ip route del 10.117.0.0/24 via 10.114.0.1 2>/dev/null || true
+    ip netns del "${PREFIX}tso"
+    hs_api DELETE "/api/v1/node/$OUT_NODE" >/dev/null || fail "(ad) could not delete host-outsider's node"
     hs_api DELETE "/api/v1/node/$GWH_NODE" >/dev/null || fail "(ad) could not delete the host's node"
     pass "(ad) the gateway host's own Tailscale is reachable from its user's device over IPv4 and IPv6, not from WireGuard or another user"
 fi
@@ -2951,6 +3087,38 @@ print(next(a for a in n["ipAddresses"] if ":" in a))')
         [ "$($who "http://$ROUTER_IP:9090/")" = BLOCKED ] || fail "(ae) $who reached the gateway through the router's tailnet address"
         [ "$($who -g "http://[$ROUTER_IP6]:9098/")" = BLOCKED ] || fail "(ae) $who reached the gateway through the router's tailnet IPv6 address"
     done
+    # Issue #155: in own-router mode (user = parallax), the firewall emits no
+    # tailscale0 input exception at all, so the router's tailnet IPv4 and IPv6
+    # ports stay blocked even under an allow-all operator policy.
+    read -r AE_PHONE_IP6 AE_DESK_IP6 < <(hs_api GET /api/v1/node | python3 -c '
+import json, sys
+nodes = json.load(sys.stdin)["nodes"]
+ph = next(n for n in nodes if n["givenName"] == "phone")
+dk = next(n for n in nodes if n["givenName"] == "desk")
+print(
+    next(a for a in ph["ipAddresses"] if ":" in a),
+    next(a for a in dk["ipAddresses"] if ":" in a),
+)')
+    hs_api PUT /api/v1/policy '{"policy": "{\"grants\": [{\"src\": [\"*\"], \"dst\": [\"*\"], \"ip\": [\"*\"]}]}"}' >/dev/null \
+        || fail "(ae) could not set an allow-all operator policy"
+    ad_wait 40 has_peer phone parallax-gateway && ad_wait 40 has_peer desk parallax-gateway \
+        || fail "(ae) phone or desk did not see parallax-gateway under the allow-all policy (no control)"
+    ad_wait 40 netmap_allows_src "$TS_SOCK" "$PHONE_IP" 9090 \
+        && ad_wait 40 netmap_allows_src "$TS_SOCK" "$AE_PHONE_IP6" 9098 \
+        && ad_wait 40 netmap_allows_src "$TS_SOCK" "$DESK_IP" 9090 \
+        && ad_wait 40 netmap_allows_src "$TS_SOCK" "$AE_DESK_IP6" 9098 \
+        || fail "(ae) own router did not receive the allow-all packet filter (no control)"
+    ad_wait 20 eval 'inns tsc ip route get "$ROUTER_IP" 2>/dev/null | grep -q tailscale0 && inns tsc ip -6 route get "$ROUTER_IP6" 2>/dev/null | grep -q tailscale0' \
+        && ad_wait 20 eval 'inns tsp ip route get "$ROUTER_IP" 2>/dev/null | grep -q tailscale0 && inns tsp ip -6 route get "$ROUTER_IP6" 2>/dev/null | grep -q tailscale0' \
+        || fail "(ae) phone or desk lacks tailscale0 routes to parallax-gateway (no control)"
+    for who in phone desk; do
+        [ "$($who "http://$ROUTER_IP:9090/")" = BLOCKED ] || fail "(ae) $who reached own-router tailnet IPv4 under an allow-all operator policy (#155)"
+        [ "$($who -g "http://[$ROUTER_IP6]:9098/")" = BLOCKED ] || fail "(ae) $who reached own-router tailnet IPv6 under an allow-all operator policy (#155)"
+    done
+    inns gw $P headscale policy --take-over >/dev/null 2>"$WORK/take-over-ae.err" \
+        || { cat "$WORK/take-over-ae.err"; fail "(ae) could not restore Parallax's policy after allow-all check"; }
+    ad_wait 40 eval '[ "$(policy_dst phone)" = "10.8.0.1/32 198.18.1.0/24 autogroup:self" ]' \
+        || { hs_policy; fail "(ae) Parallax's policy did not come back after --take-over"; }
     kill "$V6" 2>/dev/null || true
     wait "$V6" 2>/dev/null || true
     pass "(ae) over Tailscale nothing else on the gateway: other ports, the proxy port without a proxied grant (with one, it opens), the router's tailnet addresses (Headscale's policy); Headscale and the router route only Parallax's routes, no exit, no IPv6 past the tailnet's own"

@@ -146,7 +146,7 @@ pub struct Client {
 impl Client {
     /// Its node among Headscale's: the same node key, and the same id when
     /// it reports one.
-    fn node<'a>(&self, nodes: &'a [Node]) -> Option<&'a Node> {
+    pub(crate) fn node<'a>(&self, nodes: &'a [Node]) -> Option<&'a Node> {
         let key = self.node_key.as_deref()?;
         nodes.iter().find(|n| {
             n.node_key == key && self.id.as_ref().is_none_or(|id| n.id.to_string() == *id)
@@ -905,6 +905,7 @@ mod tests {
             user_id: Some(3),
             tags: Vec::new(),
             address: Some(std::net::Ipv4Addr::new(100, 64, 0, 1)),
+            address6: None,
             online: true,
             node_key: KEY.into(),
             available_routes: split(available),

@@ -55,8 +55,8 @@ and unaffected; raw IPs always work; Android allows per-app VPN exemptions.
   network, such as a VLAN Parallax doesn't know: off-site they would point at
   a host on the visited network. This holds even for a tier that reaches
   such a VLAN through `internet`. To get its names, configure that subnet as
-  a network with `mapped_to` (and `masquerade = true` if the router has no
-  route back to the tunnel range).
+  a network with `mapped_to` (`masquerade` is on by default, so no router
+  static route is needed).
 - Public answers lose addresses in private, reserved or mapped space, on
   purpose (DNS rebinding).
 - Mapping covers the home side only. The tunnel addresses and the shim

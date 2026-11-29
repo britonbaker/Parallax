@@ -43,16 +43,18 @@ to both.
     self-hosted. If you prefer Tailscale's public relays (`derp = "tailscale"`),
     you don't need `3478/udp`.
 - **Masquerade vs. static routes on your home router:**
-  - **Easiest (works with any router):** set `masquerade = true` on each
-    `[[network]]`. Replies from LAN devices come back through the gateway with
-    no router changes needed. LAN hosts see the gateway's address instead of
-    each peer's tunnel address (the HTTPS proxy still sends `X-Forwarded-For`,
-    and Parallax's firewall and activity logs still identify every peer).
-  - **Routed mode (`masquerade = false`, the schema default):** add static
-    routes on your home router sending the WireGuard supernet (`10.8.0.0/16`
-    in the example) and the Tailscale range (`100.64.0.0/10`) to the gateway
-    host's LAN address. Use this only if LAN services (such as nginx `allow`
-    snippets) need to see real peer tunnel addresses directly.
+  - **Masquerade (`masquerade = true`, the default, works with any router):**
+    replies from LAN devices come back through the gateway with no router
+    changes needed. LAN hosts on other machines see the gateway's address
+    instead of each peer's tunnel address (services on the gateway host itself
+    still see real tunnel addresses, the HTTPS proxy still sends
+    `X-Forwarded-For`, and Parallax's firewall and activity logs still identify
+    every peer).
+  - **Routed mode (`masquerade = false`, opt-in):** add static routes on your
+    home router sending the WireGuard supernet (`10.8.0.0/16` in the example)
+    and the Tailscale range (`100.64.0.0/10`) to the gateway host's LAN
+    address. Use this only if LAN services on other hosts (such as nginx
+    `allow` snippets) need to see real peer tunnel addresses directly.
 - **A host firewall, if any, must allow Parallax's traffic too.** Parallax owns
   its own nftables table but cannot override another firewall on the host, and
   a packet must pass both. With `ufw` active:
@@ -113,9 +115,9 @@ In `docker/config/parallax.toml`, update these fields for your network:
 - `[[network]]`: set `interface` (from `ip -br link`), `subnet` (your real LAN
   CIDR), `mapped_to` (a collision-free `/24` in `198.18.0.0/15`, mirroring the
   third octet makes it easy to remember), `upstream_dns` (your LAN DNS server),
-  and `domains` (your local zone). Set `masquerade = true` unless you added
-  static routes on your router. Set `gateway_address` if any services run on
-  the gateway host itself.
+  and `domains` (your local zone). `masquerade` defaults to `true`; set
+  `masquerade = false` only if you added static routes on your router. Set
+  `gateway_address` if any services run on the gateway host itself.
 - `[[service]]` and `[[grant]]`: replace the example Immich service and grants
   with your own, and remove the demo `[[peer]]` blocks (they hold throwaway
   keys).
@@ -243,7 +245,10 @@ a `tailscale up --accept-routes` command for desktop/CLI login.
 Semantic versioning (`0.x` for now): a minor bump (`0.1.x` → `0.2.0`) can
 change the database schema or configuration; a patch bump (`0.1.0` → `0.1.1`)
 does not. Database migrations run automatically on startup and are one-way — an
-older binary refuses a database migrated by a newer one.
+older binary refuses a database migrated by a newer one. Existing databases keep
+their stored `network.masquerade` values across upgrades, while hand-written
+TOML files that omit `masquerade` now default to `masquerade = true` (set
+`masquerade = false` explicitly before importing to keep routed mode).
 
 Before upgrading across a minor version, take a manual backup so you can roll
 back if needed ([backup.md](backup.md)), and back up Headscale's data volume if
@@ -768,9 +773,13 @@ MagicDNS domain or inside it (on devices one would hide the other). A
 MagicDNS domain below a zone, as `ts.mydomain.com` under `mydomain.com`, is
 fine.
 
-When the gateway uses this machine's own Tailscale, your devices reach the
-gateway host itself on its tailnet address, as Tailscale allows them;
-Parallax's firewall still keeps WireGuard peers to their grants there.
+When the gateway uses this machine's own Tailscale, your own user's devices
+reach the gateway host itself on its tailnet address, as Tailscale allows
+them; Parallax's firewall restricts that exception to the host router's own
+user's untagged devices (and omits it altogether in own-router mode), keeping
+WireGuard peers and other tailnet users to their grants even if Headscale has
+not taken Parallax's policy. Under the `iptables-nft` fallback backend
+(IPv4-only), IPv6 filtering stays with the host's own firewall.
 
 Not available with Headscale: Funnel, Tailscale Services and app
 connectors. Not offered by Parallax: Taildrive, and sharing a device with
@@ -848,8 +857,14 @@ publicly trusted certificate for the name needs nothing more.
 
 ## nginx
 
-Include the generated snippets in vhosts when you run in routed mode
-(`masquerade = false`). `nginx/snippets/parallax-<grant>.conf` holds `allow`
+Include the generated snippets in vhosts when nginx sees real peer tunnel
+addresses — either in routed mode (`masquerade = false`) or when nginx runs on
+the gateway host itself (`gateway_address`). On another host behind a
+masqueraded network, nginx sees the gateway's LAN address instead, so forwarded
+peers match the LAN allow rule rather than their per-peer rules; for proxied
+services (`hostnames`), requests always connect from Parallax's HTTPS proxy
+regardless of `masquerade` (rely on the proxy or `X-Forwarded-For`).
+`nginx/snippets/parallax-<grant>.conf` holds `allow`
 lines for every peer with that grant;
 `nginx/snippets/parallax-service-<name>.conf` (for services marked
 `nginx_vhost = true`) holds every peer that reaches the service, the local LAN,

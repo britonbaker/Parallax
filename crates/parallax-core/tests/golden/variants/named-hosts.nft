@@ -35,13 +35,11 @@ table inet parallax {
 	chain input {
 		type filter hook input priority filter; policy accept;
 		ct state invalid iifname { "wg0", "tailscale0" } drop comment "invalid state"
-		meta nfproto ipv6 iifname "tailscale0" ip6 daddr fd7a:115c:a1e0::/48 accept comment "this node's own tailnet address: Tailscale's policy decides"
-		meta nfproto ipv6 iifname { "wg0", "tailscale0" } drop comment "tunnel peers are IPv4-only"
 		ct direction reply accept comment "replies"
 		ct state related accept comment "related (ICMP errors)"
+		meta nfproto ipv6 iifname { "wg0", "tailscale0" } drop comment "tunnel peers are IPv4-only"
 		iifname { "wg0", "tailscale0" } ip daddr 10.8.0.1 udp dport 53 accept comment "dns shim"
 		iifname { "wg0", "tailscale0" } ip daddr 10.8.0.1 tcp dport 53 accept comment "dns shim"
-		iifname "tailscale0" ip daddr 100.64.0.0/10 accept comment "this node's own tailnet address: Tailscale's policy decides"
 		udp dport 51820 accept comment "wireguard listen port"
 		iifname { "wg0", "tailscale0" } icmp type echo-request accept comment "ping the gateway"
 		iifname { "wg0", "tailscale0" } drop comment "tunnel peers may not reach anything else on the gateway host"
@@ -81,5 +79,6 @@ table inet parallax {
 	chain postrouting {
 		type nat hook postrouting priority srcnat; policy accept;
 		oifname { "wg0", "tailscale0" } ip saddr 192.168.1.0/24 snat ip prefix to ip saddr map { 192.168.1.0/24 : 198.18.1.0/24 } comment "netmap home: real -> virtual (LAN-initiated)"
+		oifname "eth0" ip saddr { 10.8.0.0/16, 100.64.0.0/10 } ip daddr 192.168.1.0/24 masquerade comment "network home: masquerade"
 	}
 }

@@ -23,7 +23,7 @@ all CSS, JavaScript glue, and WebAssembly bytes embedded at compile time.
   chain accepts TCP to `server.gui.port` from tunnel interfaces (`wg0`,
   `tailscale0`) only for tiers holding `Rule::Gui`, then logs (if
   `log_denied`) and drops all other tunnel traffic to that port before
-  both the `100.64.0.0/10` tailnet pass (for `0.0.0.0`) and the
+  both the host-mode tailnet pass (for `0.0.0.0`) and the
   `gateway_address` accepts. Neither `all_networks` nor a host rule
   covering the gateway opens the GUI implicitly, and guest tiers never
   reach it. Validation warns loudly when an `everyone = true` grant

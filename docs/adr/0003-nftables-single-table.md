@@ -56,5 +56,12 @@ left open.
 
 - Per-peer rules: the template pool already encodes the tier; a per-peer rule
   would have to be added and removed with the peer.
-- Masquerading tunnel traffic by default: it destroys the L7 identity that
-  nginx snippets rely on. It stays an explicit per-network toggle.
+- Masquerading tunnel traffic by default (revisited after step 3 / step 7c):
+  originally rejected when nginx snippets were the only way to gate virtual
+  hosts and identify peers. Once Parallax gained its own HTTPS proxy (for
+  per-hostname vhost gating) and built-in per-peer activity logging, routed
+  mode was no longer required for normal setups, while requiring router static
+  routes (and risking asymmetric routing on multi-VLAN LANs) created extra
+  setup friction. `network.masquerade` now defaults to `true`; routed mode
+  (`masquerade = false`) remains an opt-in per-network setting for operators
+  who want LAN hosts on other machines to see real peer tunnel addresses.

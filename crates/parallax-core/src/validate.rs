@@ -10,7 +10,7 @@ use std::net::Ipv4Addr;
 use ipnet::Ipv4Net;
 
 use crate::date::Date;
-use crate::headscale::Tailnet;
+use crate::headscale::{HostTailnet, Tailnet};
 use crate::model::*;
 use crate::names::{self, in_zone, Resolved};
 use crate::netmap::Mapping;
@@ -28,6 +28,7 @@ pub struct Model<'a> {
     public_ip: Option<Ipv4Addr>,
     names: Resolved,
     tailnet: Option<Tailnet>,
+    host_tailnet: HostTailnet,
     tiers: Vec<Tier<'a>>,
     warnings: Vec<String>,
 }
@@ -226,6 +227,7 @@ impl<'a> Model<'a> {
                 public_ip: None,
                 names: Resolved::new(),
                 tailnet: None,
+                host_tailnet: HostTailnet::default(),
                 tiers: tier::tiers(config),
                 warnings,
             })
@@ -271,6 +273,19 @@ impl<'a> Model<'a> {
 
     pub fn tailnet(&self) -> Option<&Tailnet> {
         self.tailnet.as_ref()
+    }
+
+    /// The gateway host's own Tailscale node and its user's other untagged
+    /// devices, in host mode (issue #155). Empty in own-router mode or when
+    /// unknown: the firewall then emits no `tailscale0` host-address input
+    /// exception.
+    pub fn with_host_tailnet(mut self, host_tailnet: HostTailnet) -> Self {
+        self.host_tailnet = host_tailnet.normalized();
+        self
+    }
+
+    pub fn host_tailnet(&self) -> &HostTailnet {
+        &self.host_tailnet
     }
 
     /// Hosts named by DNS name that grant nothing right now, and why.
@@ -956,11 +971,6 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
                 ));
             }
         }
-        if n.masquerade {
-            warnings.push(format!(
-                "{ctx}: masquerade is on; nginx and other LAN services will see the gateway address instead of the peer (no L7 identity)"
-            ));
-        }
         client_prefixes.push((n.name.clone(), n.client_subnet()));
     }
     for (i, a) in config.networks.iter().enumerate() {
@@ -1011,6 +1021,25 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
             ));
         }
         let network = network_of_host(config, &s.host);
+        if s.nginx_vhost {
+            if s.is_proxied() {
+                warnings.push(format!(
+                    "{ctx}: nginx_vhost is set on a proxied service (hostnames); proxied requests connect from Parallax's HTTPS proxy rather than the peer's tunnel address regardless of masquerade (rely on the proxy or X-Forwarded-For)"
+                ));
+            } else if let Some(n) = network.filter(|n| n.masquerade) {
+                match &s.host {
+                    Host::Ip(ip) if n.gateway_address == Some(*ip) => {}
+                    Host::Ip(ip) => warnings.push(format!(
+                        "{ctx}: nginx_vhost is set on masqueraded network '{}'; nginx on {ip} will see the gateway's LAN address, so forwarded peers will match the LAN allow rule instead of their peer rules (use masquerade = false with router static routes, or hostnames with the HTTPS proxy)",
+                        n.name
+                    )),
+                    Host::Name(name) => warnings.push(format!(
+                        "{ctx}: nginx_vhost is set on masqueraded network '{}'; unless '{name}' resolves to the gateway itself, nginx will see the gateway's LAN address and forwarded peers will match the LAN allow rule instead of their peer rules (use masquerade = false with router static routes, or hostnames with the HTTPS proxy)",
+                        n.name
+                    )),
+                }
+            }
+        }
         for h in &s.hostnames {
             if !valid_hostname(h) {
                 errors.push(format!(
@@ -1344,8 +1373,9 @@ mod tests {
     #[test]
     fn canonical_config_is_valid() {
         let cfg = canonical_config();
-        let (errors, _) = check(&cfg);
+        let (errors, warnings) = check(&cfg);
         assert!(errors.is_empty(), "{errors:#?}");
+        assert!(warnings.is_empty(), "{warnings:#?}");
     }
 
     #[test]
@@ -2052,6 +2082,85 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert!(
             has(&warnings, "server.gui.listen is 0.0.0.0"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn network_masquerade_defaults_to_true_in_toml() {
+        let mut toml = canonical_config().to_toml().unwrap();
+        toml = toml.replace("masquerade = true\n", "");
+        let parsed = Config::from_toml(&toml).unwrap();
+        assert!(parsed.networks[0].masquerade);
+
+        let routed_toml = canonical_config()
+            .to_toml()
+            .unwrap()
+            .replace("masquerade = true\n", "masquerade = false\n");
+        let routed = Config::from_toml(&routed_toml).unwrap();
+        assert!(!routed.networks[0].masquerade);
+    }
+
+    #[test]
+    fn masquerade_warns_only_for_nginx_vhost_on_another_host() {
+        // Default masquerade = true without nginx_vhost: no warning.
+        let cfg = canonical_config();
+        let (errors, warnings) = check(&cfg);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // nginx_vhost on another host (not gateway_address) in a masqueraded network: warns.
+        let mut other_host = canonical_config();
+        other_host.services[0].nginx_vhost = true;
+        let (errors, warnings) = check(&other_host);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            has(
+                &warnings,
+                "service 'immich': nginx_vhost is set on masqueraded network 'home'; nginx on 192.168.1.5 will see the gateway's LAN address, so forwarded peers will match the LAN allow rule"
+            ),
+            "{warnings:?}"
+        );
+
+        // Same service, but hosted on gateway_address itself: local delivery is not masqueraded.
+        let mut on_gateway = other_host.clone();
+        on_gateway.networks[0].gateway_address = Some(Ipv4Addr::new(192, 168, 1, 5));
+        let (errors, warnings) = check(&on_gateway);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!has(&warnings, "nginx_vhost"), "{warnings:?}");
+
+        // Same service on another host, but routed mode (masquerade = false): no warning.
+        let mut routed = other_host.clone();
+        routed.networks[0].masquerade = false;
+        let (errors, warnings) = check(&routed);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!has(&warnings, "nginx_vhost"), "{warnings:?}");
+
+        // nginx_vhost targeting a DNS name on a masqueraded network: warns since target host isn't fixed to gateway_address.
+        let mut named = other_host.clone();
+        named.networks[0].gateway_address = Some(Ipv4Addr::new(192, 168, 1, 5));
+        named.services[0].host = Host::Name("immich.mydomain.com".into());
+        let (errors, warnings) = check(&named);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            has(
+                &warnings,
+                "service 'immich': nginx_vhost is set on masqueraded network 'home'; unless 'immich.mydomain.com' resolves to the gateway itself"
+            ),
+            "{warnings:?}"
+        );
+
+        // nginx_vhost on a proxied service (hostnames): warns about proxy source regardless of masquerade.
+        let mut proxied = other_host;
+        proxied.networks[0].masquerade = false;
+        proxied.services[0].hostnames = vec!["immich.mydomain.com".into()];
+        let (errors, warnings) = check(&proxied);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            has(
+                &warnings,
+                "service 'immich': nginx_vhost is set on a proxied service (hostnames)"
+            ),
             "{warnings:?}"
         );
     }

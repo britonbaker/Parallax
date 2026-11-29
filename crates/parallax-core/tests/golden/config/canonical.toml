@@ -65,7 +65,7 @@ subnet = "192.168.1.0/24"
 mapped_to = "198.18.1.0/24"
 upstream_dns = ["192.168.1.1"]
 domains = ["mydomain.com"]
-masquerade = false
+masquerade = true
 
 # Services
 
@@ -73,7 +73,7 @@ masquerade = false
 name = "immich"
 host = "192.168.1.5"
 ports = ["443/tcp"]
-nginx_vhost = true
+nginx_vhost = false
 
 # Grants
 

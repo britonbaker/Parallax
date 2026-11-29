@@ -234,6 +234,24 @@ fn logging_rules_match_golden() {
 }
 
 #[test]
+fn routed_mode_and_nginx_vhost_match_golden() {
+    let mut cfg = canonical_config();
+    cfg.networks[0].masquerade = false;
+    cfg.services[0].nginx_vhost = true;
+    let bundle = bundle_for(&cfg);
+    let fw = bundle.of_kind(ArtifactKind::Firewall).next().unwrap();
+    assert!(!fw.contents.contains("masquerade"), "{}", fw.contents);
+    let svc_snippet = bundle
+        .of_kind(ArtifactKind::NginxSnippet)
+        .find(|a| a.path.ends_with("parallax-service-immich.conf"))
+        .expect("nginx_vhost service snippet");
+    check_golden(
+        "variants/routed-nginx-service-immich.conf",
+        &svc_snippet.contents,
+    );
+}
+
+#[test]
 fn internet_grant_and_masquerade_match_golden() {
     let mut cfg = canonical_config();
     cfg.grants[0].rules.push(Rule::Internet);
@@ -361,16 +379,16 @@ fn tunnel_peers_are_checked_on_every_packet() {
             .iter()
             .position(|l| l.contains("meta nfproto ipv6 iifname { \"wg0\", \"tailscale0\" } drop"))
             .unwrap_or_else(|| panic!("{body:#?}"));
-        // Before it, only the invalid-state drop and, in input, IPv6 to the
-        // node's own tailnet address (ADR 0018).
+        // Before it: in forward, nothing; in input, only the invalid-state
+        // drop and replies/related for host-initiated flows (canonical config
+        // has no host-mode Tailscale router, so no inbound tailscale0
+        // exception is emitted; issue #155).
         let before: Vec<&str> = body[2..v6_drop].to_vec();
         if chain == "chain input" {
-            assert_eq!(before.len(), 2, "{body:#?}");
+            assert_eq!(before.len(), 3, "{body:#?}");
             assert!(before[0].contains("ct state invalid"), "{body:#?}");
-            assert!(
-                before[1].contains("iifname \"tailscale0\" ip6 daddr fd7a:115c:a1e0::/48 accept"),
-                "{body:#?}"
-            );
+            assert!(before[1].contains("ct direction reply accept"), "{body:#?}");
+            assert!(before[2].contains("ct state related accept"), "{body:#?}");
         } else {
             assert!(before.is_empty(), "{body:#?}");
         }
@@ -1102,7 +1120,11 @@ fn config_export_layout_matches_golden() {
 #[test]
 fn template_configs_import_as_grants() {
     let old = std::fs::read_to_string(golden_dir().join("config/legacy-templates.toml")).unwrap();
-    assert_eq!(Config::from_toml(&old).unwrap(), canonical_config());
+    let mut expected = canonical_config();
+    // Frozen pre-grants fixture explicitly sets the older routed + nginx_vhost values.
+    expected.networks[0].masquerade = false;
+    expected.services[0].nginx_vhost = true;
+    assert_eq!(Config::from_toml(&old).unwrap(), expected);
     let both = old.replacen(
         "template = \"personal\"",
         "template = \"personal\"\ngrants = [\"family\"]",
@@ -1261,4 +1283,40 @@ fn apply_takes_a_moved_address_off_its_old_key_first() {
     assert_eq!(removed.len(), 2, "{lines:#?}");
     assert!(pos(&format!("wg set wg0 peer {old_key} remove")) < pos("nft -f"));
     assert!(pos(&format!("wg set wg0 peer {wide_key} remove")) < pos("nft -f"));
+}
+
+/// Issue #155: in host mode, the `tailscale0` input exception allows only the
+/// host router's own user's other untagged devices to reach the host's own
+/// tailnet addresses: IPv4 and IPv6 under nftables, IPv4 under iptables-nft
+/// (which manages IPv4 tables only).
+#[test]
+fn host_tailscale_input_exception_golden() {
+    use parallax_core::headscale::HostTailnet;
+
+    let host = HostTailnet {
+        v4: Some("100.64.0.5".parse().unwrap()),
+        v6: Some("fd7a:115c:a1e0::5".parse().unwrap()),
+        sources_v4: vec!["100.64.0.1".parse().unwrap(), "100.64.0.2".parse().unwrap()],
+        sources_v6: vec![
+            "fd7a:115c:a1e0::1".parse().unwrap(),
+            "fd7a:115c:a1e0::2".parse().unwrap(),
+        ],
+    };
+    let fs = fs_with_server_key();
+    for (backend, golden) in [
+        (FirewallBackend::Nftables, "variants/host-tailscale.nft"),
+        (
+            FirewallBackend::IptablesNft,
+            "variants/host-tailscale.iptables",
+        ),
+    ] {
+        let mut cfg = canonical_config();
+        cfg.server.firewall.backend = backend;
+        let model = Model::resolve(&cfg, today())
+            .unwrap()
+            .with_host_tailnet(host.clone());
+        let bundle = generate::generate_all(&model, &fs).unwrap();
+        let fw = bundle.of_kind(ArtifactKind::Firewall).next().unwrap();
+        check_golden(golden, &fw.contents);
+    }
 }
