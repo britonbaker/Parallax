@@ -42,14 +42,14 @@ jobs:
       - run: rustup install # the version in rust-toolchain.toml
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y nftables wireguard-tools dnsmasq-base dnsutils curl openssl iputils-ping iptables ipset
-      # (t): the Headscale docker/headscale.Dockerfile pins, and a Tailscale client.
+      # The Headscale docker/headscale.Dockerfile pins, a Tailscale client and Pebble.
       - uses: actions/setup-go@v5
         with:
           go-version: stable
           cache: false
       - run: ./tests/integration/headscale-binaries.sh "$RUNNER_TEMP/headscale" >> "$GITHUB_ENV"
       - run: cargo build -p parallax-cli
-      - run: sudo env PATH="$PATH" NETNS_DAEMON=${{ matrix.daemon }} HEADSCALE="$HEADSCALE" TAILSCALED="$TAILSCALED" TAILSCALE="$TAILSCALE" ./tests/integration/netns.sh
+      - run: sudo env PATH="$PATH" NETNS_DAEMON=${{ matrix.daemon }} HEADSCALE="$HEADSCALE" TAILSCALED="$TAILSCALED" TAILSCALE="$TAILSCALE" PEBBLE="$PEBBLE" ./tests/integration/netns.sh
       - if: matrix.daemon == 'unit'
         run: |
           systemd-analyze security --offline=true --threshold=20 packaging/systemd/parallax.service
