@@ -29,9 +29,10 @@ Headscale:
 
 ## Decision
 
-- **The node's own tailnet address is Tailscale's.** First in the input
-  chain, the firewall accepts on the Tailscale interface IPv6 at all and
-  IPv4 to `100.64.0.0/10`. `tailscaled` hands that interface only packets
+- **The node's own tailnet address is Tailscale's.** In the input chain,
+  after the invalid-state drop (and, for IPv4, the marking of logged peers'
+  connections), the firewall accepts on the Tailscale interface IPv6 to
+  `fd7a:115c:a1e0::/48` and IPv4 to `100.64.0.0/10`. `tailscaled` hands that interface only packets
   for its own addresses and the routes it serves (IPv4, where only the DNS
   and proxy addresses are local to the gateway), each already checked
   against Headscale's policy. So what these rules accept is traffic to the
@@ -53,9 +54,11 @@ Headscale:
   - Parallax's own routes, which the gateway's `tailscaled` serves in host
     mode;
   - a route overlapping Parallax's routes or the tailnet's own ranges;
-  - a route overlapping one another user's node serves: Headscale picks one
-    node per route for everyone, so one user's devices could land on the
-    other's network, and a policy can't name the node without tags.
+  - a route overlapping one another user's node serves, or one a node
+    outside the peers' nodes serves (tagged, of a user whose name two users
+    share, or without an IPv4 address): Headscale picks one node per route
+    for everyone, so one user's devices could land on the other's network,
+    and a policy can't name the node without tags.
   A route left out for any but the first two reasons is named by
   `parallax doctor` and `parallax headscale policy`.
 - **MagicDNS, certificates and Taildrop stay Headscale's configuration**,
@@ -71,6 +74,11 @@ Headscale:
   one reaches another user's devices, as before.
 - A change to a node's served routes is an access change: the daemon
   updates the policy within a poll, and logs it. Daemon protocol 11.
+- Until then the policy is the one before the change. A route that moved to
+  another user's node stays granted to the first user for up to a poll (and
+  while an apply fails, the policy stays that of the last one that worked),
+  since a grant names a CIDR, not the node serving it. These routes never
+  pass Parallax's firewall.
 - With the host's own `tailscaled`, the operator's devices reach the
   gateway host on any port of its tailnet address, as Tailscale allows,
   while WireGuard peers and other users' devices still reach only what

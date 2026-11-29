@@ -265,8 +265,9 @@ Tunnel peers are IPv4-only: WireGuard's AllowedIPs already refuses IPv6, and
 an explicit drop for IPv6 from a tunnel interface in INPUT and FORWARD keeps
 it that way for transports that might carry it (Tailscale). The
 `iptables-nft` backend renders IPv4 tables only, so it has no such rule.
-The one exception comes first in INPUT: on the Tailscale interface, IPv6
-at all and IPv4 to `100.64.0.0/10` is traffic to this node's own tailnet
+The one exception, in INPUT after the invalid-state drop: on the Tailscale
+interface, IPv6 to `fd7a:115c:a1e0::/48` and IPv4 to `100.64.0.0/10` (after
+logged connections are marked) is traffic to this node's own tailnet
 address, which `tailscaled` has already checked against Headscale's policy
 and Parallax leaves to it (ADR 0018).
 

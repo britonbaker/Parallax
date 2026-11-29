@@ -535,7 +535,7 @@ Tailscale's default; a device serves SSH only once its owner runs
 approved in Headscale, is reachable from that user's devices and nobody
 else's. Parallax never approves those routes, and leaves out one that
 overlaps its own routes, the tailnet's addresses, or a route another user's
-node serves (`parallax doctor` names it). Exit nodes stay off. MagicDNS
+node or a tagged node serves (`parallax doctor` names it). Exit nodes stay off. MagicDNS
 names, certificates and Taildrop are Headscale's settings in `config.yaml`;
 `parallax doctor` shows them, and warns when a network's zone is your
 MagicDNS domain or inside it (on devices one would hide the other). A
