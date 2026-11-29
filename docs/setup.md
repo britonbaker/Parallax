@@ -511,8 +511,9 @@ sudo docker compose exec parallax parallax config import /etc/parallax/new.toml
 else `vi`), checks it, shows what changes in the configuration and in the
 generated files, and saves only when you confirm; the gateway applies it
 right away. An invalid edit can be fixed and retried, and nothing is saved
-until it's valid. A change the gateway would refuse (a proxied hostname with
-no certificate) is refused before it's saved. If someone else saved a change
+until it's valid. A missing certificate or CA bundle doesn't stop a save:
+the change goes live except for the proxied access it adds, the command
+says so, and that access follows on its own once the file is there. If someone else saved a change
 while your editor was open, nothing is saved and your version is kept in a
 file it names. `config import`
 replaces the whole configuration with a file (copy it into `docker/config/`
@@ -564,7 +565,9 @@ one: point `server.proxy.certificates` at a folder you keep current.
   lines, commented out.
 - Renewals are picked up within a minute; no restart.
 - `parallax plan` and `apply` fail, naming the hostname, when no certificate
-  covers a proxied hostname someone is granted.
+  covers a proxied hostname someone is granted. Through the daemon, the
+  change goes live anyway except for the proxied access it adds, which
+  waits for the certificate (see `parallax status`).
 
 The proxy verifies the upstream's certificate against the hostname, using
 `server.proxy.upstream_ca` (the system bundle by default). An nginx with a

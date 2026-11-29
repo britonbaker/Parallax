@@ -66,6 +66,13 @@ socket.
   apply didn't, with the same CA bundle and certificate folder, passes the
   certificate check with a warning when it fails. The proxy refuses what it
   can't serve, so a revocation isn't held back by a missing file.
+  *Amended (issue #131):* a save is no longer certificate-checked, and an
+  apply that adds proxied access while the check fails isn't refused
+  either. Firewall, WireGuard and DNS take the whole change; the proxy gets
+  only the proxied access the last apply had too. The apply counts as
+  failed and is retried each minute, so the held-back access follows once
+  the file is back. Refusing the whole change kept its removals from going
+  live, and changes from Headscale have nobody to refuse them to.
 - **One writer, in order.** A dedicated engine thread owns the database and
   does everything that changes state (saves, applies, restores), so blocking
   work (`nft`, `wg`, `ip`) never stalls DNS or the proxy. Only that has to

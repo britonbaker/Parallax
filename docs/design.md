@@ -379,7 +379,10 @@ that grants no proxied access the last apply didn't (same CA bundle and
 certificate folder) goes through anyway, with a warning: it only takes
 access away, and the proxy refuses what it can't serve (no site at all
 without the CA bundle, no handshake for a hostname without a certificate)
-until the file is back (issue #116). In Docker, the container
+until the file is back (issue #116). A change that does add proxied access
+goes live too, all but that: the proxy serves only the proxied access the
+last apply had as well, and the apply counts as failed, retried every
+minute, until the check passes (issue #131). In Docker, the container
 stops if the proxy does, and the restart policy takes over.
 
 Docker note: a Docker-published port on the gateway host is reached through

@@ -1088,7 +1088,9 @@ pass "(r) two grants reach their union and nothing more; a grant for everyone re
 # (ab) the proxy follows a port change without a restart (#116): the redirect and the
 # proxy move to the new port, and the old one closes. Without its CA bundle, a change
 # that only takes proxied access away still applies to the firewall, and the proxy
-# refuses everything until the bundle is back; one that adds access is refused.
+# refuses everything until the bundle is back. One that also adds some is saved and
+# applied too, all but the proxied access it adds, which follows by itself once the
+# bundle is back (#131).
 [ "$(grep -c '^port = 8443$' "$WORK/forward-base.toml")" = 1 ] || fail "(ab) no proxy port to change"
 sed 's/^port = 8443$/port = 9443/' "$WORK/forward-base.toml" > "$WORK/port.toml"
 apply "$WORK/port.toml"
@@ -1109,16 +1111,38 @@ grep >/dev/null 'saved, but applying it failed' "$WORK/no-ca.out" \
 sleep 0.3
 [ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) the revocation did not reach the firewall"
 [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the proxy served without its CA bundle"
-if $P config import "$WORK/union.toml" > "$WORK/no-ca.out" 2>&1; then
-    fail "(ab) a change adding proxied access was saved without the CA bundle"
-fi
-grep >/dev/null "$CA" "$WORK/no-ca.out" || { cat "$WORK/no-ca.out"; fail "(ab) the refusal does not name the CA bundle"; }
-[ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) the refused change gave friend family"
 mv "$CA.away" "$CA"
 apply
 [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) guest -> immich once the CA bundle is back"
 [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) friend kept family"
-pass "(ab) a proxy port change needs no restart; without the CA bundle a revocation applies and the proxy refuses everything, an added grant is refused"
+# #131: in one change guest loses family and friend gains it, without the bundle.
+sed '/^name = "guest"$/{n;s/^grants = \["family"\]$/grants = []/}' "$WORK/union.toml" > "$WORK/swap.toml"
+grep -q '^grants = \[\]$' "$WORK/swap.toml" || fail "(ab) could not take family from guest"
+mv "$CA" "$CA.away"
+if $P config import "$WORK/swap.toml" > "$WORK/no-ca.out" 2>&1; then
+    fail "(ab) the change adding proxied access without a CA bundle did not report the proxy"
+fi
+grep >/dev/null 'saved, but applying it failed' "$WORK/no-ca.out" \
+    || { cat "$WORK/no-ca.out"; fail "(ab) a change that also adds proxied access was refused without the CA bundle"; }
+grep >/dev/null "$CA" "$WORK/no-ca.out" || { cat "$WORK/no-ca.out"; fail "(ab) the failure does not name the CA bundle"; }
+grep >/dev/null 'waits until' "$WORK/no-ca.out" \
+    || { cat "$WORK/no-ca.out"; fail "(ab) the failure does not say the proxied access waits"; }
+sleep 0.3
+[ "$(curl_as $GUEST http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) guest kept family past the missing CA bundle"
+[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) guest kept Immich past the missing CA bundle"
+[ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] || fail "(ab) friend's direct access waited on the CA bundle"
+[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the proxy served friend without its CA bundle"
+mv "$CA.away" "$CA"
+# No apply asked for: the retry on the next tick brings friend's Immich.
+for _ in $(seq 50); do
+    [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] && break
+    sleep 0.2
+done
+[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) friend's Immich did not follow the CA bundle back"
+[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) guest got Immich back with the CA bundle"
+$P status > "$WORK/status.out" 2>&1 || { cat "$WORK/status.out"; fail "(ab) status still shows the failed apply"; }
+apply "$WORK/forward-base.toml"
+pass "(ab) a proxy port change needs no restart; without the CA bundle a change applies, the proxied access it adds follows the bundle back"
 
 # (s) the same from the command line: each `grant` and `peer grants` command is live
 # when it returns, and one that's refused (a rule that isn't there, a grant someone

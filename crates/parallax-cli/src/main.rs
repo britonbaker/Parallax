@@ -1438,20 +1438,15 @@ fn check_certificates(
     }
 }
 
-/// Everything short of writing: validate, generate, check certificates.
-/// The daemon refuses a change that fails here before saving it; `applied`
-/// as for [`check_certificates`]. Its warnings come with the apply that
-/// follows.
-pub(crate) fn preview(
-    config: &Config,
-    today: Date,
-    learned: &Learned,
-    applied: Option<&ProxyRoutes>,
-) -> anyhow::Result<()> {
+/// Everything short of writing: validate and generate. The daemon refuses
+/// a change that fails here before saving it. Missing certificates don't
+/// refuse it: the apply holds back the proxied access they'd serve, and
+/// removals in the same change still go live (#131). Its warnings come
+/// with the apply that follows.
+pub(crate) fn preview(config: &Config, today: Date, learned: &Learned) -> anyhow::Result<()> {
     check(config)?;
     let model = model_for(config, today, learned)?;
     generate::generate_all(&model, &RealFs)?;
-    check_certificates(&model, applied)?;
     Ok(())
 }
 

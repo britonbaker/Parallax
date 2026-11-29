@@ -1727,15 +1727,10 @@ impl Engine {
                         // connection or query may still hold.
                         self.dns_confirmed = dns_failed.is_none();
                         failed.extend(dns_failed);
-                        // Held back, the proxy already serves what it may
-                        // once the narrowing left it alike: a reload would
-                        // fail without the CA bundle and refuse everyone.
-                        let serving = self.proxy_confirmed
-                            && self
-                                .proxy_routes
-                                .as_ref()
-                                .is_some_and(|served| served.serves_alike(&routes));
-                        if applied.held_back.is_none() || !serving {
+                        // Held back, the narrowing already gave the proxy
+                        // all it may serve. Without the CA bundle another
+                        // reload would only fail again.
+                        if applied.held_back.is_none() {
                             let proxy_failed = widen_proxy(
                                 &self.rt,
                                 &servers.proxy,
@@ -1983,7 +1978,7 @@ impl Engine {
         self.view.revision = self.view.revision.wrapping_add(1);
     }
 
-    /// Validate, look up names it adds, generate and check certificates;
+    /// Validate, look up names it adds and generate;
     /// only then save. Returns the reply refusing the change. Warnings come
     /// with the apply that follows.
     fn save(&mut self, config: Config, revision: u64) -> Result<(), Reply> {
@@ -2047,13 +2042,7 @@ impl Engine {
             names: resolved,
             tailnet: self.tailnet_for(&config).as_deref().cloned(),
         };
-        crate::preview(
-            &config,
-            crate::today(),
-            &learned,
-            self.applied_proxy.as_ref(),
-        )
-        .map_err(refuse)?;
+        crate::preview(&config, crate::today(), &learned).map_err(refuse)?;
         self.rt
             .block_on(self.store.save(&config))
             .map_err(|e| refuse(e.into()))?;
