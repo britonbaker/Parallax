@@ -39,7 +39,9 @@ starts; neither API sets it, and a reload signal doesn't reload it.
     tailnet; no one reaches another user's devices, even with the same
     grants.
   - Nothing reaches the internet through it: Parallax is never an exit node.
-    No `tagOwners`, no `ssh` (Tailscale SSH stays off, as it was).
+    No `tagOwners`, no `ssh` (Tailscale SSH stays off, as it was; ADR 0018
+    turns it on between a user's own devices, and adds their own subnet
+    routes).
   - No active Tailscale peer: an explicit empty `grants` list, which
     Headscale reads as deny-all (a missing one is allow-all).
 - **The daemon keeps it in Headscale**, from the last apply that worked and

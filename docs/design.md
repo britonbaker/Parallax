@@ -265,6 +265,10 @@ Tunnel peers are IPv4-only: WireGuard's AllowedIPs already refuses IPv6, and
 an explicit drop for IPv6 from a tunnel interface in INPUT and FORWARD keeps
 it that way for transports that might carry it (Tailscale). The
 `iptables-nft` backend renders IPv4 tables only, so it has no such rule.
+The one exception comes first in INPUT: on the Tailscale interface, IPv6
+at all and IPv4 to `100.64.0.0/10` is traffic to this node's own tailnet
+address, which `tailscaled` has already checked against Headscale's policy
+and Parallax leaves to it (ADR 0018).
 
 ## Proxied HTTPS services
 
@@ -600,15 +604,18 @@ logic is `parallax_core::headscale`, behind the `HeadscaleApi` trait in
 itself is built from a pinned commit (`docker/headscale.Dockerfile`).
 
 Headscale's policy comes from the grants (`generate::headscale`, ADR 0017):
-per tier of active Tailscale peers, their users may send into each route
-the router advertises that the tier reaches anything in (the firewall checks
+per tier of active Tailscale peers, their users may send into each route the
+router advertises that the tier reaches anything in (the firewall checks
 hosts and ports there), every peer to the DNS and proxy addresses, and a
 user's devices to each other (`autogroup:self`). The daemon keeps it in
 Headscale from the last apply that worked, replacing only an empty policy or
-one it wrote (`headscale::keep_policy`). Headscale's DNS settings
-(`server.headscale.dns`) go to `--headscale-env` as `HEADSCALE_DNS_*`
-variables, which the Headscale image's entrypoint loads, restarting
-Headscale when they change.
+one it wrote (`headscale::keep_policy`). It also allows Tailscale SSH
+between a user's devices, and gives each user the subnet routes its own
+nodes serve, except exit routes and any that overlap Parallax's, the
+tailnet's or another user's (`generate::headscale::own_routes`, ADR 0018).
+Headscale's DNS settings (`server.headscale.dns`) go to `--headscale-env` as
+`HEADSCALE_DNS_*` variables, which the Headscale image's entrypoint loads,
+restarting Headscale when they change.
 
 Tailscale traffic enters through the subnet router, a `tailscaled` on the
 gateway (ADR 0015). While any peer is on Tailscale, the daemon looks at it

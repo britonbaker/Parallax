@@ -37,7 +37,8 @@
 //!   mix of one configuration's NAT and another's filter (iptables commits
 //!   the two tables one after the other) never reaches more than the live
 //!   filter allows (`check_layers`, issue #56).
-//! - Tunnel peers are IPv4-only: IPv6 from a tunnel interface is dropped.
+//! - Tunnel peers are IPv4-only: IPv6 from a tunnel interface is dropped,
+//!   except to this node's own tailnet address, which is Tailscale's (ADR 0018).
 //! - Activity logging ([`crate::logging`]): new flows of logged peers get
 //!   [`FLOW_MARK`] in their connection mark, so the collector keeps only
 //!   theirs; their blocked attempts go to nflog group [`LOG_GROUP`],
