@@ -361,13 +361,16 @@ fn tunnel_peers_are_checked_on_every_packet() {
             .iter()
             .position(|l| l.contains("meta nfproto ipv6 iifname { \"wg0\", \"tailscale0\" } drop"))
             .unwrap_or_else(|| panic!("{body:#?}"));
-        // Before it, only the invalid-state drop in input (canonical config
-        // has no host-mode Tailscale router, so no tailscale0 exception is
-        // emitted; issue #155).
+        // Before it: in forward, nothing; in input, only the invalid-state
+        // drop and replies/related for host-initiated flows (canonical config
+        // has no host-mode Tailscale router, so no inbound tailscale0
+        // exception is emitted; issue #155).
         let before: Vec<&str> = body[2..v6_drop].to_vec();
         if chain == "chain input" {
-            assert_eq!(before.len(), 1, "{body:#?}");
+            assert_eq!(before.len(), 3, "{body:#?}");
             assert!(before[0].contains("ct state invalid"), "{body:#?}");
+            assert!(before[1].contains("ct direction reply accept"), "{body:#?}");
+            assert!(before[2].contains("ct state related accept"), "{body:#?}");
         } else {
             assert!(before.is_empty(), "{body:#?}");
         }
@@ -1262,7 +1265,8 @@ fn apply_takes_a_moved_address_off_its_old_key_first() {
 
 /// Issue #155: in host mode, the `tailscale0` input exception allows only the
 /// host router's own user's other untagged devices to reach the host's own
-/// tailnet IPv4 and IPv6 addresses, in both backends.
+/// tailnet addresses: IPv4 and IPv6 under nftables, IPv4 under iptables-nft
+/// (which manages IPv4 tables only).
 #[test]
 fn host_tailscale_input_exception_golden() {
     use parallax_core::headscale::HostTailnet;

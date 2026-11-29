@@ -537,6 +537,11 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
     // Input: the WireGuard port from anywhere; from tunnels only the shim,
     // ping, granted services on the gateway host and the proxy.
     //
+    // Replies and related packets (such as ICMPv6 Packet Too Big) to flows
+    // this host itself opened come ahead of the IPv6 drop so outbound IPv6
+    // connections over `tailscale0` still receive replies; inbound flows from
+    // tunnel peers are always in the original direction and never match them.
+    //
     // In host mode (when Parallax uses the host's own `tailscaled`, not its
     // own `parallax` router), also allow the host router's own user's other
     // untagged devices to reach this host's tailnet IPv4 and IPv6 addresses
@@ -554,6 +559,10 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
             .iifs(&ingress)
             .ct(Ct::Invalid),
     );
+    rs.rules
+        .push(Rule::new(Chain::Input, Action::Accept, "replies").ct(Ct::Reply));
+    rs.rules
+        .push(Rule::new(Chain::Input, Action::Accept, "related (ICMP errors)").ct(Ct::Related));
     if let Some(dst6) = host_tailnet.v6 {
         rs.rules.push(own_tailnet(
             Rule::new(
@@ -577,10 +586,6 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
             .iifs(&ingress)
             .ipv6(),
     );
-    rs.rules
-        .push(Rule::new(Chain::Input, Action::Accept, "replies").ct(Ct::Reply));
-    rs.rules
-        .push(Rule::new(Chain::Input, Action::Accept, "related (ICMP errors)").ct(Ct::Related));
     for proto in [Proto::Udp, Proto::Tcp] {
         rs.rules.push(
             Rule::new(Chain::Input, Action::Accept, "dns shim")

@@ -37,12 +37,15 @@ Headscale:
   address (after the marking of logged peers' connections) **from that user's
   other untagged devices only** (under `iptables-nft`, it returns from
   Parallax's chain instead, so the host's own INPUT rules still decide, as
-  other tables do under nftables). When Parallax runs its own subnet router
-  (`user = parallax`), or while the host router's user is unknown, no
-  exception is emitted at all. Limiting sources in the firewall keeps the
-  gateway fail-closed even when Headscale is not enforcing Parallax's policy
-  (before the first write, under an operator policy before `--take-over`,
-  under `policy.mode: file`, or while policy writes fail; issue #155).
+  other tables do under nftables; `iptables-nft` renders IPv4 tables only, so
+  host IPv6 filtering stays with the host firewall on that backend). When
+  Parallax runs its own subnet router (`user = parallax`), or while the host
+  router's user is unknown, no exception is emitted at all. Limiting sources
+  in the firewall keeps the gateway fail-closed even when Headscale is not
+  enforcing Parallax's policy (before the first write, under an operator policy
+  before `--take-over`, under `policy.mode: file`, or while policy writes fail;
+  issue #155). Replies and related packets to flows the host itself initiated
+  sit ahead of the IPv6 drop in `input` so outbound tailnet IPv6 still works.
   Everything else to the gateway host stays as before.
 - **Tailscale SSH between a user's own devices**: one `ssh` rule,
   `accept`, from every active Tailscale peer's user to `autogroup:self`, as

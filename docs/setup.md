@@ -773,7 +773,8 @@ reach the gateway host itself on its tailnet address, as Tailscale allows
 them; Parallax's firewall restricts that exception to the host router's own
 user's untagged devices (and omits it altogether in own-router mode), keeping
 WireGuard peers and other tailnet users to their grants even if Headscale has
-not taken Parallax's policy.
+not taken Parallax's policy. Under the `iptables-nft` fallback backend
+(IPv4-only), IPv6 filtering stays with the host's own firewall.
 
 Not available with Headscale: Funnel, Tailscale Services and app
 connectors. Not offered by Parallax: Taildrive, and sharing a device with

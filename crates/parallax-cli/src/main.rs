@@ -1046,15 +1046,12 @@ impl Ctx {
             }
             let home = public_ip::effective(&config.server, learned.public_ip);
             learned.names = find_names(&config, home).resolved;
-            if let Some((tailnet, host_tailnet)) = find_tailnet(&config, &self.tailscale_socket)
-                .unwrap_or_else(|problem| {
-                    print_warnings(&[tailnet_unknown(&problem)]);
-                    None
-                })
-            {
-                learned.tailnet = Some(tailnet);
-                learned.host_tailnet = host_tailnet;
-            }
+            let poll = find_tailnet(&config, &self.tailscale_socket);
+            learned.tailnet = poll.tailnet.unwrap_or_else(|problem| {
+                print_warnings(&[tailnet_unknown(&problem)]);
+                None
+            });
+            learned.host_tailnet = poll.host_tailnet.into_host();
         }
         Ok((config, learned))
     }
@@ -1196,6 +1193,27 @@ pub(crate) struct Learned {
     pub(crate) host_tailnet: HostTailnet,
 }
 
+impl Learned {
+    /// Drop Headscale state that belongs to another control server (or peers
+    /// no longer needed) when previewing an edited configuration.
+    fn for_config(&self, before: &Config, after: &Config) -> Self {
+        let same = after.server.headscale.server_url == before.server.headscale.server_url;
+        Self {
+            public_ip: self.public_ip,
+            names: self.names.clone(),
+            tailnet: self
+                .tailnet
+                .clone()
+                .filter(|_| same && parallax_core::headscale::needed(after)),
+            host_tailnet: if same {
+                self.host_tailnet.clone()
+            } else {
+                HostTailnet::default()
+            },
+        }
+    }
+}
+
 /// The model generation uses: validated, with what the gateway learned.
 pub(crate) fn model_for<'a>(
     config: &'a Config,
@@ -1210,27 +1228,55 @@ pub(crate) fn model_for<'a>(
         .with_host_tailnet(learned.host_tailnet.clone()))
 }
 
+/// Result of one Headscale + local host-router poll.
+pub(crate) struct TailnetPoll {
+    /// Headscale peer map (`Ok(None)` when no peer is on Tailscale; `Err` when
+    /// Headscale could not be reached while a Tailscale peer is configured).
+    pub(crate) tailnet: Result<Option<Tailnet>, String>,
+    /// Authoritative or conditional update for the host-mode `tailscale0`
+    /// input exception (#155).
+    pub(crate) host_tailnet: HostTailnetPoll,
+    /// Why querying the local host `tailscaled` failed, if it did.
+    pub(crate) host_problem: Option<String>,
+}
+
+/// How one poll updates the host-mode `tailscale0` input exception.
+pub(crate) enum HostTailnetPoll {
+    /// Authoritative value (empty in own-router mode, when `tailscaled` is
+    /// absent/stopped/logged out, or when Headscale answered).
+    Set {
+        host: HostTailnet,
+        /// The host router's node key when `host` is non-empty.
+        node_key: Option<String>,
+    },
+    /// Headscale was unreachable while the local host `tailscaled` is still
+    /// running with this node key: keep the previous exception only if it was
+    /// learned for the same key; clear it otherwise.
+    KeepIfKey(String),
+}
+
+impl HostTailnetPoll {
+    pub(crate) fn into_host(self) -> HostTailnet {
+        match self {
+            Self::Set { host, .. } => host,
+            Self::KeepIfKey(_) => HostTailnet::default(),
+        }
+    }
+}
+
 /// Ask Headscale for its nodes when some peer is on Tailscale
 /// ([`parallax_core::headscale`]). In host mode (no `.parallax` marker next
-/// to `tailscale_socket`), also finds this host's own Tailscale node and its
-/// user's other untagged devices for the `tailscale0` input exception (#155).
-/// `Err` says why Headscale couldn't be reached.
-pub(crate) fn find_tailnet(
-    config: &Config,
-    tailscale_socket: &str,
-) -> Result<Option<(Tailnet, HostTailnet)>, String> {
-    if !parallax_core::headscale::needed(config) {
-        return Ok(None);
-    }
-    // Without a daemon (or in it): the configuration is this process's own.
-    let api = headscale::Api::new(&config.server, owner::ConfigFiles::default());
-    let server = &config.server.headscale;
-    // The users too: a name two users share counts for neither.
-    let users = parallax_core::headscale::users(server, &api).map_err(|e| e.to_string())?;
-    let nodes = parallax_core::headscale::nodes(server, &api).map_err(|e| e.to_string())?;
-    let tailnet = parallax_core::headscale::tailnet(&nodes, &users);
-    let host_tailnet = if own_tailscaled(tailscale_socket) {
-        HostTailnet::default()
+/// to `tailscale_socket`), also checks the local `tailscaled` and Headscale's
+/// nodes for this host's own user's devices (#155), even when no Parallax peer
+/// uses Tailscale, so the firewall never cuts off the host's own Tailscale
+/// devices and always drops the exception if the local router stops, logs out,
+/// switches node key, or enters own-router mode.
+pub(crate) fn find_tailnet(config: &Config, tailscale_socket: &str) -> TailnetPoll {
+    let needed = parallax_core::headscale::needed(config);
+    let own = own_tailscaled(tailscale_socket);
+    let mut host_problem = None;
+    let local = if own || !Path::new(tailscale_socket).exists() {
+        None
     } else {
         let operator = owner::tailscale_operator();
         let ts = parallax_core::subnet_router::Tailscaled {
@@ -1239,11 +1285,95 @@ pub(crate) fn find_tailnet(
             operator: operator.as_deref(),
             runner: &RealRunner,
         };
-        parallax_core::subnet_router::client(&ts)
-            .map(|c| parallax_core::headscale::host_tailnet(&c, &nodes))
-            .unwrap_or_default()
+        match parallax_core::subnet_router::client(&ts) {
+            Ok(c) if c.state == "Running" && c.node_key.is_some() => Some(c),
+            Ok(_) => None,
+            Err(e) => {
+                host_problem = Some(e.to_string());
+                None
+            }
+        }
     };
-    Ok(Some((tailnet, host_tailnet)))
+    if !needed && local.is_none() {
+        return TailnetPoll {
+            tailnet: Ok(None),
+            host_tailnet: HostTailnetPoll::Set {
+                host: HostTailnet::default(),
+                node_key: None,
+            },
+            host_problem,
+        };
+    }
+    // Without a daemon (or in it): the configuration is this process's own.
+    let api = headscale::Api::new(&config.server, owner::ConfigFiles::default());
+    let server = &config.server.headscale;
+    if !needed {
+        // WireGuard-only config on a host with its own running `tailscaled`:
+        // ask Headscale quietly so a host on another control server produces
+        // no error spam while a host on this Headscale keeps its own access.
+        let host_tailnet = match (local, parallax_core::headscale::nodes(server, &api)) {
+            (Some(c), Ok(nodes)) => {
+                let host = parallax_core::headscale::host_tailnet(&c, &nodes);
+                let node_key = (!host.is_empty()).then_some(c.node_key).flatten();
+                HostTailnetPoll::Set { host, node_key }
+            }
+            (Some(c), Err(_)) => match c.node_key {
+                Some(key) => HostTailnetPoll::KeepIfKey(key),
+                None => HostTailnetPoll::Set {
+                    host: HostTailnet::default(),
+                    node_key: None,
+                },
+            },
+            (None, _) => HostTailnetPoll::Set {
+                host: HostTailnet::default(),
+                node_key: None,
+            },
+        };
+        return TailnetPoll {
+            tailnet: Ok(None),
+            host_tailnet,
+            host_problem,
+        };
+    }
+    // The users too: a name two users share counts for neither.
+    let fetched = parallax_core::headscale::users(server, &api)
+        .and_then(|users| Ok((users, parallax_core::headscale::nodes(server, &api)?)))
+        .map_err(|e| e.to_string());
+    match fetched {
+        Ok((users, nodes)) => {
+            let tailnet = parallax_core::headscale::tailnet(&nodes, &users);
+            let host_tailnet = match local {
+                Some(c) => {
+                    let host = parallax_core::headscale::host_tailnet(&c, &nodes);
+                    let node_key = (!host.is_empty()).then_some(c.node_key).flatten();
+                    HostTailnetPoll::Set { host, node_key }
+                }
+                None => HostTailnetPoll::Set {
+                    host: HostTailnet::default(),
+                    node_key: None,
+                },
+            };
+            TailnetPoll {
+                tailnet: Ok(Some(tailnet)),
+                host_tailnet,
+                host_problem,
+            }
+        }
+        Err(e) => {
+            let host_tailnet = match local.and_then(|c| c.node_key) {
+                Some(key) => HostTailnetPoll::KeepIfKey(key),
+                None => HostTailnetPoll::Set {
+                    host: HostTailnet::default(),
+                    node_key: None,
+                },
+            };
+            TailnetPoll {
+                tailnet: Err(e),
+                host_tailnet,
+                host_problem,
+            }
+        }
+    }
 }
 
 /// Keep Headscale's policy ([`parallax_core::headscale::keep_policy`]).
@@ -1368,7 +1498,7 @@ pub(crate) fn sync_router(
 /// Whether Parallax started the tailscaled at `socket`
 /// ([`parallax_core::subnet_router::own_marker`]). Only that one is logged
 /// in: it routes nothing after a crash until the daemon is back (#130).
-fn own_tailscaled(socket: &str) -> bool {
+pub(crate) fn own_tailscaled(socket: &str) -> bool {
     Path::new(&parallax_core::subnet_router::own_marker(socket)).exists()
 }
 
@@ -1725,17 +1855,16 @@ fn run() -> anyhow::Result<()> {
                     let home = public_ip::effective(&config.server, known);
                     let found = find_names(&config, home);
                     notes.extend(found.problems);
-                    let (tailnet, host_tailnet) = find_tailnet(&config, &ctx.tailscale_socket)
-                        .unwrap_or_else(|problem| {
-                            notes.push(tailnet_unknown(&problem));
-                            None
-                        })
-                        .map_or((None, HostTailnet::default()), |(t, h)| (Some(t), h));
+                    let poll = find_tailnet(&config, &ctx.tailscale_socket);
+                    let tailnet = poll.tailnet.unwrap_or_else(|problem| {
+                        notes.push(tailnet_unknown(&problem));
+                        None
+                    });
                     let learned = Learned {
                         public_ip: known,
                         names: found.resolved,
                         tailnet,
-                        host_tailnet,
+                        host_tailnet: poll.host_tailnet.into_host(),
                     };
                     // No daemon, so no proxy is running to hand routes to,
                     // nor a last apply to let a missing certificate through.
@@ -2068,12 +2197,11 @@ fn doctor(ctx: &Ctx) -> anyhow::Result<()> {
         // nodes' routes (ADR 0018). A failed read is the checks' to report.
         let mut learned = learned.clone();
         if revision.is_none() && learned.tailnet.is_none() {
-            if let Some((tailnet, host_tailnet)) =
-                find_tailnet(config, &ctx.tailscale_socket).ok().flatten()
-            {
-                learned.tailnet = Some(tailnet);
-                learned.host_tailnet = host_tailnet;
+            let poll = find_tailnet(config, &ctx.tailscale_socket);
+            if let Ok(tailnet) = poll.tailnet {
+                learned.tailnet = tailnet;
             }
+            learned.host_tailnet = poll.host_tailnet.into_host();
         }
         if let Ok(model) = model_for(config, today(), &learned) {
             checks.push(parallax_core::headscale::check_policy(&model, &api));
@@ -2286,7 +2414,8 @@ fn config_edit(ctx: &Ctx, out_dir: &Path, yes: bool) -> anyhow::Result<()> {
         "{}",
         redact(&parallax_core::plan::unified_diff(&original, &new_text))
     )?;
-    let model = model_for(&edited, today(), &learned)?;
+    let preview_learned = learned.for_config(&before, &edited);
+    let model = model_for(&edited, today(), &preview_learned)?;
     match generate::generate_all(&model, &RealFs)
         .and_then(|bundle| parallax_core::plan::plan(&bundle, out_dir, &RealFs))
     {

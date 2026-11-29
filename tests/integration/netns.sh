@@ -1647,6 +1647,44 @@ else:
     print(" ".join(sorted(p["HostName"] for p in peers.values())))'
     }
     has_peer() { case " $(ts_peers "$1") " in *" $2 "*) return 0 ;; *) return 1 ;; esac; } # socket dir, host name
+    # True when `tailscale debug netmap` on `$1` (socket path) has a PacketFilter
+    # rule allowing source IP `$2` on port `$3`.
+    netmap_allows_src() {
+        inns gw "$TAILSCALE" --socket="$1" debug netmap 2>/dev/null | python3 -c '
+import ipaddress, json, sys
+src_ip = ipaddress.ip_address(sys.argv[1])
+port = int(sys.argv[2])
+try:
+    nm = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+for rule in nm.get("PacketFilter") or []:
+    srcs = rule.get("SrcIPs") or rule.get("Srcs") or []
+    src_ok = False
+    for s in srcs:
+        if s == "*":
+            src_ok = True
+            break
+        try:
+            if src_ip in ipaddress.ip_network(s, strict=False):
+                src_ok = True
+                break
+        except ValueError:
+            pass
+    if not src_ok:
+        continue
+    for d in rule.get("DstPorts") or rule.get("Dsts") or []:
+        p = d.get("Ports") or {}
+        if p.get("First", 0) <= port <= p.get("Last", 0):
+            sys.exit(0)
+sys.exit(1)' "$2" "$3"
+    }
+    # HTTP GET through a userspace `tailscale nc`, keeping stdin open briefly so
+    # `tailscale nc` does not exit on stdin EOF before the response arrives.
+    ts_nc_get() {
+        (printf 'GET / HTTP/1.0\r\n\r\n'; sleep 2) \
+            | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/$1/sock" nc "$2" "$3" 2>/dev/null || true
+    }
     hs_dns() { hs_api GET '/api/v1/config?docs=false' | sed -n '/^dns:/,/^[a-z]/p'; }
     wait_hs_dns() { # fixed string in Headscale's dns section, squeezed
         local d
@@ -2579,27 +2617,52 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a), next(a for a in n[
     # addresses stays the firewall's.
     [ "$(phone http://10.8.0.1:9097/)" = BLOCKED ] \
         || fail "(ad) the phone reached the gateway host's DNS address on a port no grant opens"
-    printf 'GET / HTTP/1.0\r\n\r\n' | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/outsider/sock" nc "$GWH_IP" 9097 2>/dev/null \
-        | grep >/dev/null gw-tailnet && fail "(ad) another user's device reached the gateway host's Tailscale address"
+    ts_nc_get outsider "$GWH_IP" 9097 | grep >/dev/null gw-tailnet \
+        && fail "(ad) another user's device reached the gateway host's Tailscale address"
     # Issue #155: even under an allow-all operator policy (which Parallax will
     # not overwrite), the firewall restricts host-mode tailscale0 INPUT to the
     # host router's own user's devices over both IPv4 and IPv6.
+    read -r OUT_IP4 OUT_IP6 PHONE_IP6 < <(hs_api GET /api/v1/node | python3 -c '
+import json, sys
+nodes = json.load(sys.stdin)["nodes"]
+out = next(n for n in nodes if n["givenName"] == "outsider")
+ph = next(n for n in nodes if n["givenName"] == "phone")
+print(
+    next(a for a in out["ipAddresses"] if "." in a),
+    next(a for a in out["ipAddresses"] if ":" in a),
+    next(a for a in ph["ipAddresses"] if ":" in a),
+)')
+    ip netns exec "${PREFIX}tsc" python3 -I -m http.server --bind :: 9097 --directory "$WORK/gwts" >/dev/null 2>&1 &
+    PHTS=$!
+    ad_wait 30 eval '[ "$(inns tsc curl -s -m 1 http://127.0.0.1:9097/ || true)" = gw-tailnet ]' \
+        || fail "(ad) the phone control listener did not start"
     hs_api PUT /api/v1/policy '{"policy": "{\"grants\": [{\"src\": [\"*\"], \"dst\": [\"*\"], \"ip\": [\"*\"]}]}"}' >/dev/null \
         || fail "(ad) could not set an allow-all operator policy"
-    ad_wait 40 has_peer outsider gateway-host \
-        || fail "(ad) outsider did not see gateway-host under the allow-all policy (no control)"
-    ad_wait 40 eval 'inns gw "$TAILSCALE" --socket="$TS_SOCK" debug netmap 2>/dev/null | grep -Fq "100.64.0.0/10" || inns gw "$TAILSCALE" --socket="$TS_SOCK" debug netmap 2>/dev/null | grep -Fq "0.0.0.0/0"' \
+    ad_wait 40 has_peer outsider gateway-host && ad_wait 40 has_peer outsider phone \
+        || fail "(ad) outsider did not see gateway-host and phone under the allow-all policy (no control)"
+    ad_wait 40 netmap_allows_src "$TS_SOCK" "$OUT_IP4" 9097 \
+        && ad_wait 40 netmap_allows_src "$TS_SOCK" "$OUT_IP6" 9097 \
         || fail "(ad) gateway-host did not receive the allow-all packet filter (no control)"
+    # Positive control: outsider reaches phone over both IPv4 and IPv6 through
+    # the same `ts_nc_get` helper under the allow-all policy.
+    ad_wait 20 eval 'ts_nc_get outsider "$PHONE_IP" 9097 | grep -q gw-tailnet' \
+        || fail "(ad) outsider could not reach phone over IPv4 under the allow-all policy (no control)"
+    ad_wait 20 eval 'ts_nc_get outsider "$PHONE_IP6" 9097 | grep -q gw-tailnet' \
+        || fail "(ad) outsider could not reach phone over IPv6 under the allow-all policy (no control)"
     [ "$(phone "http://$GWH_IP:9097/")" = gw-tailnet ] \
         || fail "(ad) the phone lost access to gateway-host over IPv4 under an operator policy"
     [ "$(phone -g "http://[$GWH_IP6]:9097/")" = gw-tailnet ] \
         || fail "(ad) the phone lost access to gateway-host over IPv6 under an operator policy"
-    printf 'GET / HTTP/1.0\r\n\r\n' | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/outsider/sock" nc "$GWH_IP" 9097 2>/dev/null \
-        | grep >/dev/null gw-tailnet && fail "(ad) another user's device reached gateway-host over IPv4 under an allow-all operator policy (#155)"
-    printf 'GET / HTTP/1.0\r\n\r\n' | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/outsider/sock" nc "$GWH_IP6" 9097 2>/dev/null \
-        | grep >/dev/null gw-tailnet && fail "(ad) another user's device reached gateway-host over IPv6 under an allow-all operator policy (#155)"
+    ts_nc_get outsider "$GWH_IP" 9097 | grep >/dev/null gw-tailnet \
+        && fail "(ad) another user's device reached gateway-host over IPv4 under an allow-all operator policy (#155)"
+    ts_nc_get outsider "$GWH_IP6" 9097 | grep >/dev/null gw-tailnet \
+        && fail "(ad) another user's device reached gateway-host over IPv6 under an allow-all operator policy (#155)"
+    kill "$PHTS" 2>/dev/null || true
+    wait "$PHTS" 2>/dev/null || true
     inns gw $P headscale policy --take-over >/dev/null 2>"$WORK/take-over-ad.err" \
         || { cat "$WORK/take-over-ad.err"; fail "(ad) could not restore Parallax's policy after allow-all check"; }
+    ad_wait 40 eval '! has_peer outsider gateway-host' \
+        || fail "(ad) outsider kept seeing gateway-host after --take-over"
     kill "$GWTS" 2>/dev/null || true
     # Parallax's own router again, as in (ac): confirms recovery after host mode.
     stop_daemon "(ad)"
@@ -2841,10 +2904,27 @@ print(next(a for a in n["ipAddresses"] if ":" in a))')
     # Issue #155: in own-router mode (user = parallax), the firewall emits no
     # tailscale0 input exception at all, so the router's tailnet IPv4 and IPv6
     # ports stay blocked even under an allow-all operator policy.
+    read -r AE_PHONE_IP6 AE_DESK_IP6 < <(hs_api GET /api/v1/node | python3 -c '
+import json, sys
+nodes = json.load(sys.stdin)["nodes"]
+ph = next(n for n in nodes if n["givenName"] == "phone")
+dk = next(n for n in nodes if n["givenName"] == "desk")
+print(
+    next(a for a in ph["ipAddresses"] if ":" in a),
+    next(a for a in dk["ipAddresses"] if ":" in a),
+)')
     hs_api PUT /api/v1/policy '{"policy": "{\"grants\": [{\"src\": [\"*\"], \"dst\": [\"*\"], \"ip\": [\"*\"]}]}"}' >/dev/null \
         || fail "(ae) could not set an allow-all operator policy"
-    ad_wait 40 eval 'inns gw "$TAILSCALE" --socket="$TS_SOCK" debug netmap 2>/dev/null | grep -Fq "100.64.0.0/10" || inns gw "$TAILSCALE" --socket="$TS_SOCK" debug netmap 2>/dev/null | grep -Fq "0.0.0.0/0"' \
+    ad_wait 40 has_peer phone parallax-gateway && ad_wait 40 has_peer desk parallax-gateway \
+        || fail "(ae) phone or desk did not see parallax-gateway under the allow-all policy (no control)"
+    ad_wait 40 netmap_allows_src "$TS_SOCK" "$PHONE_IP" 9090 \
+        && ad_wait 40 netmap_allows_src "$TS_SOCK" "$AE_PHONE_IP6" 9098 \
+        && ad_wait 40 netmap_allows_src "$TS_SOCK" "$DESK_IP" 9090 \
+        && ad_wait 40 netmap_allows_src "$TS_SOCK" "$AE_DESK_IP6" 9098 \
         || fail "(ae) own router did not receive the allow-all packet filter (no control)"
+    ad_wait 20 eval 'inns tsc ip route get "$ROUTER_IP" 2>/dev/null | grep -q tailscale0 && inns tsc ip -6 route get "$ROUTER_IP6" 2>/dev/null | grep -q tailscale0' \
+        && ad_wait 20 eval 'inns tsp ip route get "$ROUTER_IP" 2>/dev/null | grep -q tailscale0 && inns tsp ip -6 route get "$ROUTER_IP6" 2>/dev/null | grep -q tailscale0' \
+        || fail "(ae) phone or desk lacks tailscale0 routes to parallax-gateway (no control)"
     for who in phone desk; do
         [ "$($who "http://$ROUTER_IP:9090/")" = BLOCKED ] || fail "(ae) $who reached own-router tailnet IPv4 under an allow-all operator policy (#155)"
         [ "$($who -g "http://[$ROUTER_IP6]:9098/")" = BLOCKED ] || fail "(ae) $who reached own-router tailnet IPv6 under an allow-all operator policy (#155)"

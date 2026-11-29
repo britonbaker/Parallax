@@ -194,10 +194,7 @@ enum Msg {
     /// The named hosts were looked up, for these inputs.
     Names(NameInputs, Refreshed),
     /// Headscale was asked for its nodes, for these inputs.
-    Tailnet(
-        TailnetInputs,
-        Result<Option<(Tailnet, HostTailnet)>, String>,
-    ),
+    Tailnet(TailnetInputs, crate::TailnetPoll),
     /// Stop; `teardown` false leaves the gateway as it is, firewall included.
     Shutdown {
         teardown: bool,
@@ -896,7 +893,9 @@ async fn refresh_tailnet(
             }
         }
         let config = views.borrow().as_ref().map(|v| Arc::clone(&v.config));
-        let Some(config) = config.filter(|c| headscale::needed(c)) else {
+        let Some(config) =
+            config.filter(|c| headscale::needed(c) || !crate::own_tailscaled(&tailscale_socket))
+        else {
             continue;
         };
         let asked = tailnet_inputs(&config);
@@ -1382,6 +1381,12 @@ struct Engine {
     name_problems: Vec<String>,
     /// Why Headscale didn't answer last time, logged once.
     tailnet_problem: Option<String>,
+    /// The local host router's node key that `view.host_tailnet` was learned
+    /// for, so a Headscale outage still clears it if the router switches
+    /// profiles (#155).
+    host_tailnet_key: Option<String>,
+    /// Why querying the local host `tailscaled` failed last time, logged once.
+    host_tailnet_problem: Option<String>,
 }
 
 /// How long the proxy may take to serve the routes an apply needs first
@@ -1693,6 +1698,8 @@ impl Engine {
             public_ip_from: None,
             name_problems: Vec::new(),
             tailnet_problem: None,
+            host_tailnet_key: None,
+            host_tailnet_problem: None,
         };
         engine.publish();
         Ok(engine)
@@ -2097,13 +2104,46 @@ impl Engine {
         true
     }
 
-    /// Take Headscale's answer: new addresses are published; a failure is
-    /// logged once and the last answer stays. Returns whether access
-    /// changed, so it has to be applied: a device only renamed is published
-    /// for the activity log, and nothing else changes.
-    fn note_tailnet(&mut self, found: Result<Option<(Tailnet, HostTailnet)>, String>) -> bool {
-        let found = match found {
-            Ok(found) => found,
+    /// Take Headscale's and the local host router's answer: new addresses are
+    /// published; a Headscale failure is logged once and the last peer answer
+    /// stays, while local router changes (own-router mode, stopped/logged-out
+    /// router, or a changed node key) still take effect immediately (#155).
+    /// Returns whether access changed, so it has to be applied: a device only
+    /// renamed is published for the activity log, and nothing else changes.
+    fn note_tailnet(&mut self, poll: crate::TailnetPoll) -> bool {
+        if let Some(problem) = poll.host_problem {
+            if self.host_tailnet_problem.as_ref() != Some(&problem) {
+                warn(format!(
+                    "warning: could not read local tailscaled for host Tailscale input exception: {problem}; failing closed"
+                ));
+                self.host_tailnet_problem = Some(problem);
+            }
+        } else {
+            self.host_tailnet_problem = None;
+        }
+        let (new_host, new_key) = match poll.host_tailnet {
+            crate::HostTailnetPoll::Set { host, node_key } => (host, node_key),
+            crate::HostTailnetPoll::KeepIfKey(key)
+                if self.host_tailnet_key.as_deref() == Some(key.as_str()) =>
+            {
+                (self.view.host_tailnet.clone(), Some(key))
+            }
+            crate::HostTailnetPoll::KeepIfKey(_) => (HostTailnet::default(), None),
+        };
+        let host_changed = self.view.host_tailnet != new_host;
+        if let Some(line) = headscale::host_tailnet_changes(&self.view.host_tailnet, &new_host) {
+            log(line);
+        }
+        self.view.host_tailnet = new_host;
+        self.host_tailnet_key = new_key;
+
+        let new_tailnet = match poll.tailnet {
+            Ok(found) => {
+                if self.tailnet_problem.take().is_some() {
+                    log("Headscale answers again");
+                }
+                Some(found)
+            }
             Err(problem) => {
                 if self.tailnet_problem.as_ref() != Some(&problem) {
                     let keeping = match self.view.tailnet {
@@ -2113,19 +2153,16 @@ impl Engine {
                     warn(format!("warning: {problem}; {keeping}"));
                     self.tailnet_problem = Some(problem);
                 }
-                return false;
+                None
             }
         };
-        if self.tailnet_problem.take().is_some() {
-            log("Headscale answers again");
-        }
-        let (new_tailnet, new_host) = match found {
-            Some((t, h)) => (Some(t), h),
-            None => (None, HostTailnet::default()),
+        let Some(new_tailnet) = new_tailnet else {
+            if host_changed {
+                self.publish();
+            }
+            return host_changed;
         };
-        if new_tailnet.as_ref() == self.view.tailnet.as_deref()
-            && new_host == self.view.host_tailnet
-        {
+        if new_tailnet.as_ref() == self.view.tailnet.as_deref() && !host_changed {
             return false;
         }
         if let Some(after) = &new_tailnet {
@@ -2133,17 +2170,12 @@ impl Engine {
                 .iter()
                 .for_each(log);
         }
-        if let Some(line) = headscale::host_tailnet_changes(&self.view.host_tailnet, &new_host) {
-            log(line);
-        }
         let tailnet_changed = match (self.view.tailnet.as_deref(), new_tailnet.as_ref()) {
             (Some(before), Some(after)) => !headscale::same_access(before, after),
             (None, None) => false,
             _ => true,
         };
-        let host_changed = self.view.host_tailnet != new_host;
         self.view.tailnet = new_tailnet.map(Arc::new);
-        self.view.host_tailnet = new_host;
         self.publish();
         tailnet_changed || host_changed
     }
@@ -2164,7 +2196,7 @@ impl Engine {
     fn host_tailnet_for(&self, config: &Config) -> HostTailnet {
         let same =
             config.server.headscale.server_url == self.view.config.server.headscale.server_url;
-        if same && headscale::needed(config) {
+        if same {
             self.view.host_tailnet.clone()
         } else {
             HostTailnet::default()
@@ -2186,6 +2218,9 @@ impl Engine {
     fn replace(&mut self, config: Config) {
         self.view.tailnet = self.tailnet_for(&config);
         self.view.host_tailnet = self.host_tailnet_for(&config);
+        if self.view.host_tailnet.is_empty() {
+            self.host_tailnet_key = None;
+        }
         if !public_ip::needed(&config) {
             self.public_ip_from = None;
         }
