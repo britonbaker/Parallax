@@ -721,8 +721,9 @@ async fn refresh_public_ip(tx: mpsc::UnboundedSender<Msg>, mut views: Views) {
 
 /// What the name lookups depend on: the names, the networks that say which
 /// resolvers to ask and which answers are allowed, the home's public IP (an
-/// answer may be it), and the last time a save set the names (its answers
-/// are newer than lookups that started before it).
+/// answer may be it), and the last time a save, a restore or a new public
+/// IP set the names (its answers are newer than lookups that started
+/// before it).
 type NameInputs = (Vec<String>, Vec<Network>, Option<Ipv4Addr>, u64);
 
 fn name_inputs(view: &View) -> NameInputs {
@@ -1463,8 +1464,8 @@ impl Engine {
                     }
                 }
                 // The names, their resolvers or the networks changed while
-                // these lookups ran, or a save looked names up since: the
-                // lookups for the new ones are coming.
+                // these lookups ran, or a save, a restore or a new public IP
+                // set the names since: the lookups for the new ones are coming.
                 Msg::Names(asked, _) if asked != name_inputs(&self.view) => {}
                 Msg::Names(_, found) => {
                     if self.note_names(found) {
