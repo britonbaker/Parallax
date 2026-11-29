@@ -50,7 +50,7 @@ What works today:
   handle onboarding, and every device that user logs in inherits its grants.
   Headscale ACL policy and split-DNS generation are not implemented yet, so
   direct tailnet peer-to-peer traffic still uses Headscale's own policy and
-  split DNS is set in `headscale/config.yaml`.
+  split DNS is set in `docker/headscale/config.yaml`.
 - **Operations:** `parallax doctor` host checks, automatic `age`-encrypted
   backups with one-command restore (`docs/backup.md`), per-peer activity
   logging into a separate `logs.db` covering WireGuard, Tailscale devices,
@@ -63,9 +63,9 @@ What works today:
 The end goal is one gateway where WireGuard and Tailscale run side by side
 under one peer list and one set of grants, managed through a built-in web
 GUI (Dioxus), alongside a Parallax desktop client (GPUI) so desktops get
-automatic split DNS and multiple simultaneous gateways. Phones and TVs stay on the official
-Tailscale app (which already splits DNS and runs on Apple TV), and stock
-WireGuard and Tailscale apps stay supported everywhere.
+automatic split DNS and multiple simultaneous gateways. Phones and TVs stay
+on the official Tailscale app (which already splits DNS and runs on Apple
+TV), and stock WireGuard and Tailscale apps stay supported everywhere.
 
 What is left to build:
 
