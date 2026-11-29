@@ -58,7 +58,7 @@
 # the daemon is back, (ac) a host's own tailscaled is never logged in, and one
 # Parallax logged in loses its routes, (y) an operator's expired node, its tailscaled
 # restarted, stays theirs, (ab) the proxy follows a port change without a restart,
-# and a missing CA bundle holds back only changes that add proxied access. Every change goes through
+# and without a CA bundle a change still applies, all but the proxied access it adds. Every change goes through
 # the daemon and takes effect without SIGHUP.
 set -euo pipefail
 # Under pipefail `cmd | grep -q` fails when grep stops reading before cmd has
@@ -205,6 +205,8 @@ mkdir -p "$WORK/ca" "$WORK/certs/immich.mydomain.com"
 cat "$WORK/ca/leaf.pem" "$WORK/ca/ca.pem" > "$WORK/certs/immich.mydomain.com/fullchain.pem"
 cp "$WORK/ca/leaf.key" "$WORK/certs/immich.mydomain.com/privkey.pem"
 CA="$WORK/ca/ca.pem"
+# The clients' own copy: (ab) takes the proxy's bundle away, not theirs.
+cp "$CA" "$WORK/ca/client-ca.pem"
 
 # ---------------------------------------------------------------- services
 serve() { # ns, address, port, body
@@ -512,7 +514,8 @@ start_daemon() { # reconcile interval in seconds
         PIDS+=($!)
     fi
     for _ in $(seq 100); do
-        if $P status >/dev/null 2>&1 && inns gw ss -Hltn 'sport = :53' | grep >/dev/null . \
+        # Up once it answers, even about a failed apply ((ab) restarts it so).
+        if { $P status 2>&1 || true; } | grep >/dev/null 'last apply' && inns gw ss -Hltn 'sport = :53' | grep >/dev/null . \
             && inns gw ss -Hltn 'sport = :8443' | grep >/dev/null .; then
             if [ "$MODE" = unit ]; then
                 # 0 would mean it already exited, and `kill 0` hits this whole test.
@@ -578,7 +581,7 @@ curl_as() { # src, [curl args...], url  -> body or "BLOCKED"
 }
 https_as() { # src, name, address, [curl args...]  -> body or "BLOCKED"
     local src=$1 name=$2 addr=$3; shift 3
-    curl_as "$src" --cacert "$CA" --resolve "$name:443:$addr" "$@" "https://$name/"
+    curl_as "$src" --cacert "$WORK/ca/client-ca.pem" --resolve "$name:443:$addr" "$@" "https://$name/"
 }
 
 LAPTOP=10.8.0.2 GUEST=10.8.0.3 FRIEND=10.8.0.4
@@ -1089,7 +1092,9 @@ pass "(r) two grants reach their union and nothing more; a grant for everyone re
 # (ab) the proxy follows a port change without a restart (#116): the redirect and the
 # proxy move to the new port, and the old one closes. Without its CA bundle, a change
 # that only takes proxied access away still applies to the firewall, and the proxy
-# refuses everything until the bundle is back; one that adds access is refused.
+# refuses everything until the bundle is back. One that also adds some is saved and
+# applied too, all but the proxied access it adds, which follows by itself once the
+# bundle is back (#131).
 [ "$(grep -c '^port = 8443$' "$WORK/forward-base.toml")" = 1 ] || fail "(ab) no proxy port to change"
 sed 's/^port = 8443$/port = 9443/' "$WORK/forward-base.toml" > "$WORK/port.toml"
 apply "$WORK/port.toml"
@@ -1110,16 +1115,57 @@ grep >/dev/null 'saved, but applying it failed' "$WORK/no-ca.out" \
 sleep 0.3
 [ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) the revocation did not reach the firewall"
 [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the proxy served without its CA bundle"
-if $P config import "$WORK/union.toml" > "$WORK/no-ca.out" 2>&1; then
-    fail "(ab) a change adding proxied access was saved without the CA bundle"
-fi
-grep >/dev/null "$CA" "$WORK/no-ca.out" || { cat "$WORK/no-ca.out"; fail "(ab) the refusal does not name the CA bundle"; }
-[ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) the refused change gave friend family"
 mv "$CA.away" "$CA"
 apply
 [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) guest -> immich once the CA bundle is back"
 [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) friend kept family"
-pass "(ab) a proxy port change needs no restart; without the CA bundle a revocation applies and the proxy refuses everything, an added grant is refused"
+# #131: in one change guest loses family and friend gains it, without the bundle.
+sed '/^name = "guest"$/{n;s/^grants = \["family"\]$/grants = []/}' "$WORK/union.toml" > "$WORK/swap.toml"
+grep -q '^grants = \[\]$' "$WORK/swap.toml" || fail "(ab) could not take family from guest"
+mv "$CA" "$CA.away"
+if $P config import "$WORK/swap.toml" > "$WORK/no-ca.out" 2>&1; then
+    fail "(ab) the change adding proxied access without a CA bundle did not report the proxy"
+fi
+grep >/dev/null 'saved, but applying it failed' "$WORK/no-ca.out" \
+    || { cat "$WORK/no-ca.out"; fail "(ab) a change that also adds proxied access was refused without the CA bundle"; }
+grep >/dev/null "$CA" "$WORK/no-ca.out" || { cat "$WORK/no-ca.out"; fail "(ab) the failure does not name the CA bundle"; }
+grep >/dev/null 'waits until' "$WORK/no-ca.out" \
+    || { cat "$WORK/no-ca.out"; fail "(ab) the failure does not say the proxied access waits"; }
+sleep 0.3
+[ "$(curl_as $GUEST http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) guest kept family past the missing CA bundle"
+[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) guest kept Immich past the missing CA bundle"
+[ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] || fail "(ab) friend's direct access waited on the CA bundle"
+[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the proxy served friend without its CA bundle"
+# A restart still without the bundle: the saved change comes up the same way.
+pid=$(cat "$WORK/daemon.pid")
+kill -TERM "$pid"
+for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+kill -0 "$pid" 2>/dev/null && fail "(ab) the daemon did not stop on SIGTERM"
+start_daemon 1
+# wg0 is new: the clients' sessions are gone until they handshake again (up to ~15 s).
+# Traffic from each starts it; wait for all three, so a BLOCKED below means the firewall.
+for _ in $(seq 30); do
+    for src in $LAPTOP $GUEST $FRIEND; do curl_as $src -m 1 http://198.18.1.1:9090/ >/dev/null; done
+    inns gw wg show wg0 latest-handshakes | awk '$2 == 0 { n++ } END { exit n > 0 || NR < 3 }' && break
+done
+inns gw wg show wg0 latest-handshakes | awk '$2 == 0 { n++ } END { exit n > 0 || NR < 3 }' \
+    || { inns gw wg show wg0 latest-handshakes; fail "(ab) the clients did not reconnect after the restart"; }
+[ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] || fail "(ab) friend's direct access after a restart without the CA bundle"
+[ "$(curl_as $GUEST http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) guest got family back with the restart"
+[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the restarted proxy served friend without its CA bundle"
+if $P status > "$WORK/status.out" 2>&1; then fail "(ab) status after the restart hides the held-back access"; fi
+grep >/dev/null 'waits until' "$WORK/status.out" || { cat "$WORK/status.out"; fail "(ab) status does not say what waits"; }
+mv "$CA.away" "$CA"
+# No apply asked for: the retry on the next tick brings friend's Immich.
+for _ in $(seq 50); do
+    [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] && break
+    sleep 0.2
+done
+[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) friend's Immich did not follow the CA bundle back"
+[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) guest got Immich back with the CA bundle"
+$P status > "$WORK/status.out" 2>&1 || { cat "$WORK/status.out"; fail "(ab) status still shows the failed apply"; }
+apply "$WORK/forward-base.toml"
+pass "(ab) a proxy port change needs no restart; without the CA bundle a change applies, the proxied access it adds follows the bundle back"
 
 # (s) the same from the command line: each `grant` and `peer grants` command is live
 # when it returns, and one that's refused (a rule that isn't there, a grant someone
