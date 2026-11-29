@@ -1,9 +1,14 @@
 name: ci
 on:
   # Tags run this through release.yml, which publishes only if it passes.
+  # A change to Markdown alone skips it: nothing built, packaged or tested
+  # reads a .md file. No check on main is required, so a skipped run can't
+  # hold up a merge; if one becomes required, this has to go.
   push:
     branches: ['**']
+    paths-ignore: ['**.md']
   pull_request:
+    paths-ignore: ['**.md']
   workflow_call:
 
 permissions:
