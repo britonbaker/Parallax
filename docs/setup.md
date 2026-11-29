@@ -424,9 +424,26 @@ peer and devices, and `parallax status` the devices in effect.
 devices stay in Headscale until you remove them there (`headscale nodes
 delete`, `headscale users destroy`).
 
-Until step 12's policy, Headscale's own ACL decides what devices on the
-tailnet reach of each other directly; Parallax decides what they reach
-through the gateway.
+### Headscale's policy
+
+Parallax writes Headscale's policy from the grants and keeps it there
+(ADR 0017). Each Tailscale peer's devices may send into the routes its
+grants reach anything in, and to the DNS and proxy addresses; Parallax's
+firewall then decides which hosts and ports, as for WireGuard. A user's own
+devices reach each other, as on any tailnet, and no one reaches another
+user's devices. Headscale offers a device only the routes its policy lets it
+send into, so a guest's phone doesn't send the rest of your networks to the
+gateway at all. Nothing in it makes the gateway an exit node.
+
+Headscale has to keep its policy in its database (`policy.mode: database`,
+as `docker/headscale/config.yaml` has it). The daemon writes it after each
+change and puts it back within 10 seconds if someone edits it. It only ever
+replaces an empty policy or one it wrote (the first line says so): if
+Headscale has a policy of your own, the daemon leaves it, logs that Tailscale
+devices aren't limited to their grants there, and `parallax doctor` warns.
+`parallax headscale policy` prints Parallax's policy and says whether
+Headscale has it; `parallax headscale policy --take-over` replaces yours with
+it once, and the daemon keeps it from then on.
 
 ### The subnet router
 
@@ -444,8 +461,28 @@ own client starts stopped and advertising nothing, even after a crash or a
 power cut, and the daemon brings it up once its firewall is in place.
 
 Devices accept the routes as usual (`tailscale up --accept-routes` on Linux;
-the apps on phones and TVs do by default). Point Headscale's split DNS for
-your zones at the DNS address (`dns.nameservers.split` in `config.yaml`).
+the apps on phones and TVs do by default).
+
+### DNS for Tailscale devices
+
+Headscale tells Tailscale devices which DNS server to ask, and
+`server.headscale.dns` says what Parallax gives it: `split` (the default)
+sends your zones to Parallax's DNS server and everything else to the
+device's own; `tunnel_wide` sends every lookup to Parallax's; `none` leaves
+it to Headscale's `config.yaml`. Headscale reads these settings only when it
+starts, and has no API for them, but takes any setting from a `HEADSCALE_*`
+variable over its `config.yaml`. So the daemon writes them as variables to
+`PARALLAX_HEADSCALE_ENV` (in `docker/compose.yml`, a volume the headscale
+container shares), and Parallax's Headscale image loads that file and
+restarts Headscale when it changes. Your `config.yaml` stays yours. A
+restart drops devices' connection to Headscale for a few seconds; their
+tunnels keep working. It only happens when your zones or the DNS address
+change.
+
+Another Headscale (your own build, a native install) gets the same
+variables from `parallax headscale dns`: put them in its environment (a
+systemd `EnvironmentFile=`, compose's `env_file`) and restart it.
+`parallax doctor` checks the running Headscale's settings either way.
 
 **If this machine is already on Tailscale** (its own `tailscaled`, logged
 in to the same Headscale as another node), don't start a second one: they'd

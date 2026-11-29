@@ -15,7 +15,8 @@ crates/parallax-core/           pure library, no I/O of its own
                                 template-era TOML
   src/tier.rs                   peers with the same grants form a tier
   src/grants.rs                 changing grants and who has them (CLI, later GUI)
-  src/headscale.rs              Headscale's users and nodes, read through its API (ADR 0014)
+  src/headscale.rs              Headscale's users and nodes, read through its API (ADR 0014);
+                                keeping its policy (ADR 0017)
   src/secret.rs                 PublicKey / PrivateKey / PresharedKey / Secret (Debug-redacted)
   src/date.rs                   dependency-free civil date for peer expiry
   src/netmap.rs                 Mapping: 1:1 prefix translation (+ property test)
@@ -24,7 +25,7 @@ crates/parallax-core/           pure library, no I/O of its own
   src/io.rs                     FileSystem / ProcessRunner / KeyGenerator traits,
                                 memory + real implementations
   src/transport/{mod,wireguard,tailscale}.rs
-  src/generate/{firewall,dns,proxy,client,nginx,wg_server}.rs
+  src/generate/{firewall,dns,proxy,client,nginx,wg_server,headscale}.rs
   src/plan.rs, src/apply.rs
   src/doctor.rs                 host checks run before apply (`parallax doctor`)
   src/testing.rs                canonical fixture shared by all tests
@@ -186,8 +187,8 @@ a time there, and web ports only through the HTTPS proxy
 (`ReachKind::HomePublic`). Those addresses are an input to generation
 (`Model::with_names`), like the date. `Model::reaches(tier)` resolves
 them to `Reach { label, kind: Lan { network, real, port, proxied } | HomePublic { address, port, proxied } | Internet }` and
-`Reach::client_net()` translates to virtual space for clients, nginx and (M2)
-Headscale ACLs. The nftables FORWARD chain matches real addresses because it
+`Reach::client_net()` translates to virtual space for clients, nginx and
+Headscale's policy. The nftables FORWARD chain matches real addresses because it
 runs after PREROUTING NETMAP.
 
 ## The `Transport` trait
@@ -597,6 +598,17 @@ the name. When Headscale stops answering, the last answer stays. The
 logic is `parallax_core::headscale`, behind the `HeadscaleApi` trait in
 `io.rs`; the real client is `parallax-cli`'s `headscale.rs`, and Headscale
 itself is built from a pinned commit (`docker/headscale.Dockerfile`).
+
+Headscale's policy comes from the grants (`generate::headscale`, ADR 0017):
+per tier of active Tailscale peers, their users may send into each route
+the router advertises that the tier reaches anything in (the firewall checks
+hosts and ports there), every peer to the DNS and proxy addresses, and a
+user's devices to each other (`autogroup:self`). The daemon keeps it in
+Headscale from the last apply that worked, replacing only an empty policy or
+one it wrote (`headscale::keep_policy`). Headscale's DNS settings
+(`server.headscale.dns`) go to `--headscale-env` as `HEADSCALE_DNS_*`
+variables, which the Headscale image's entrypoint loads, restarting
+Headscale when they change.
 
 Tailscale traffic enters through the subnet router, a `tailscaled` on the
 gateway (ADR 0015). While any peer is on Tailscale, the daemon looks at it
