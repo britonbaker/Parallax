@@ -73,11 +73,11 @@ starts; neither API sets it, and a reload signal doesn't reload it.
   daemon writes them, from `server.headscale.dns`, to `--headscale-env`
   (`PARALLAX_HEADSCALE_ENV`): `split` sends each network's zones to the DNS
   address and leaves the rest to the device; `tunnel_wide` makes the DNS
-  address every device's resolver; `none` writes nothing. Parallax's
+  address every device's resolver; `none` writes the file with no
+  variables, so Headscale's own `config.yaml` decides again. Parallax's
   Headscale image starts Headscale through an entrypoint that loads that
-  file and restarts Headscale when it changes. It takes only
-  `HEADSCALE_DNS_*` lines, as values, never running the file as shell;
-  other subcommands run Headscale directly.
+  file and restarts Headscale when it changes; other subcommands run
+  Headscale directly.
 - **`parallax doctor` checks both**: the live policy against the generated
   one (warning when it differs, even if Parallax wrote it), and the running
   configuration (`GET /api/v1/config`) against the DNS settings, read with a
@@ -85,9 +85,10 @@ starts; neither API sets it, and a reload signal doesn't reload it.
   also warns when more than one node has approved routes into Parallax's:
   Headscale could send devices through one that isn't Parallax's router,
   where nothing checks hosts and ports.
-- The entrypoint takes the three variables Parallax writes by exact name.
-  A file holding anything else is refused before Headscale is stopped, and
-  Headscale keeps the settings it has.
+- The entrypoint takes the three variables Parallax writes by exact name,
+  as values, never running the file as shell. A file holding anything else
+  is refused before Headscale is stopped, and Headscale keeps the settings
+  it has.
 
 ## Consequences
 
