@@ -63,6 +63,9 @@ Tailscale's API, with scoped OAuth credentials, but can't create users.
   last answer: node ids mean nothing there.
 - **A node is one peer.** Validation refuses two peers naming the same node,
   whose address would otherwise sit in two tiers.
+  *(Superseded by ADR 0016, step 11b: a Tailscale peer is a Headscale user,
+  and every node of that user is the peer. Polling, the last answer and its
+  scoping to one Headscale carry over.)*
 - **Only addresses in `100.64.0.0/10` count.** Headscale's prefix is
   configurable, but the firewall only takes Tailscale traffic from that
   range.

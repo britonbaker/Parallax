@@ -145,8 +145,8 @@ pub fn dns(config: &Config, peer: &Peer) -> bool {
 }
 
 /// Tunnel addresses of the active WireGuard peers logged at `at_least` or
-/// more, sorted. Tailscale nodes join in M2, when their addresses come from
-/// Headscale.
+/// more, sorted. Not Tailscale nodes yet: the collector can't tell whose
+/// they are (ADR 0016).
 pub fn addresses(model: &Model<'_>, at_least: LogLevel) -> Vec<Ipv4Net> {
     let mut out: Vec<Ipv4Net> = model
         .peers_on(TransportKind::WireGuard)

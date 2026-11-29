@@ -113,7 +113,7 @@ pub struct Peer {
     pub wireguard: Option<WireGuardPeer>, // public_key, address, private_key?, preshared_key?,
                                           // dns, allowed_ips, mtu?, persistent_keepalive?,
                                           // visible_networks?
-    pub tailscale: Option<TailscalePeer>, // node_id?, address?  (M2)
+    pub tailscale: Option<TailscalePeer>, // user: the Headscale user (ADR 0016)
 }
 ```
 
@@ -213,12 +213,14 @@ The shared generators (`firewall`, `dns`, `proxy`, `nginx`) iterate `transport::
 and only use the methods above `provision`. That is why the M1 nftables table
 already has its final shape: NETMAP matches `{ "wg0", "tailscale0" }`, every
 tier has a member set per transport (`wg_<key>`, and `ts_<key>`, the
-addresses Headscale gave the tier's Tailscale peers' nodes, ADR 0014; the key
+addresses of every node of the tier's Tailscale peers' Headscale users, ADR 0016; the key
 is a hash of the set's members and every rule that uses it or sits in the
 tier's chain, so a set name never changes meaning between applies), and both
 transports end with a catch-all deny.
-`TailscaleTransport` implements those today and returns `NotImplemented` for
-provision/export.
+`TailscaleTransport::provision` builds the peer only; creating its Headscale
+user, pre-auth keys and logins go through Headscale's API
+(`parallax_core::headscale`), so its `export` returns `NotImplemented` and
+`parallax export` asks Headscale instead.
 
 The INPUT chain is locked down too: from a tunnel interface only DNS
 (UDP/TCP 53 to the DNS server's address), ICMP echo, grants that cover a network's
@@ -404,7 +406,7 @@ and if some query still holds older routes after 5 s, the apply stops
 there. After it has worked, the new routes in full, without that wait.
 
 - **Who asks.** The source address picks the tier: its peers' WireGuard
-  addresses, or (M2) its Tailscale nodes. WireGuard ties the source address
+  addresses, or the addresses of its Headscale users' nodes. WireGuard ties the source address
   to the peer's key. A source outside every tier is refused.
 - **What it may ask.** A network rule (or `all_networks`) gives the
   network's `domains`; a `service` rule gives the service's `hostnames`.
@@ -584,13 +586,14 @@ again, and answers aren't stored. A save that adds a name looks
 it up first and is refused if it doesn't resolve to addresses inside the
 configured networks.
 
-When a Tailscale peer names a Headscale node (`peer.tailscale.node_id`), the
-daemon asks Headscale's admin API for its nodes (ADR 0014): before the
-first apply, every 10 seconds and when a saved change alters where Headscale
-is. The addresses are an input to generation (`Model::with_tailnet`), and a
-change applies again. Such a peer has only its node's address: none before
-Headscale first answers or once the node is gone. When Headscale stops
-answering, the last answer stays. The
+A Tailscale peer is a Headscale user (`peer.tailscale.user`, ADR 0016).
+While any peer is on Tailscale, the daemon asks Headscale's admin API for
+its nodes (ADR 0014): before the first apply, every 10 seconds and when a
+saved change alters where Headscale is. The nodes with a user, no tags and
+an IPv4 address are an input to generation (`Model::with_tailnet`), and a
+change applies again. A peer has the addresses of its user's nodes: none
+before Headscale first answers, and none when two Headscale users share
+the name. When Headscale stops answering, the last answer stays. The
 logic is `parallax_core::headscale`, behind the `HeadscaleApi` trait in
 `io.rs`; the real client is `parallax-cli`'s `headscale.rs`, and Headscale
 itself is built from a pinned commit (`docker/headscale.Dockerfile`).
