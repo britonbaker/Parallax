@@ -598,9 +598,12 @@ itself is built from a pinned commit (`docker/headscale.Dockerfile`).
 Tailscale traffic enters through the subnet router, a `tailscaled` on the
 gateway (ADR 0015). While any peer is on Tailscale, the daemon looks at it
 every 30 seconds and after each saved change, through the `tailscale` CLI
-(`--tailscale-socket`) and Headscale's API. Logged out, it gets logged in as
+(`--tailscale-socket`) and Headscale's API. Logged out, and Parallax's own
+(started by `parallax-tailscaled.service` or the image, which leave
+`subnet_router::own_marker` next to its socket), it gets logged in as
 `subnet_router_node` under the Headscale user `parallax` with a single-use
-pre-auth key. As Parallax's own node, it's kept advertising exactly
+pre-auth key. A host's own `tailscaled` is never logged in: it starts on the
+routes it saved, before Parallax's firewall (#130). As Parallax's own node, it's kept advertising exactly
 `subnet_router::routes` (each network's client subnet, the DNS and proxy
 addresses) with its filtering, SNAT, DNS and route acceptance off, and
 exactly those routes are approved. As anyone else's node (the machine's own

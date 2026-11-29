@@ -24,9 +24,10 @@ operator's own Tailscale or Headscale objects (step 10, external mode).
   starts its own unless `PARALLAX_TAILSCALED=host`; native installs get
   `parallax-tailscaled.service`, which conflicts with `tailscaled.service`
   and is enabled only on a machine not already on Tailscale.
-- **Ownership is read, not configured.** A client that's logged out, or
-  logged in as a node of the configured Headscale under the user `parallax`
-  (Parallax's own, created on first login), is Parallax's to manage. One
+- **Ownership is read, not configured.** A client Parallax started that's
+  logged out, or logged in as a node of the configured Headscale under the
+  user `parallax` (Parallax's own, created on first login), is Parallax's
+  to manage. One
   logged in as any other node is the operator's: Parallax never runs
   `tailscale up` or `set` on it, never approves its routes, and tells the
   operator what to run instead. A node key not known to the configured
@@ -84,9 +85,21 @@ operator's own Tailscale or Headscale objects (step 10, external mode).
   daemon brings it up, after its firewall. If only the daemon dies, the
   router keeps routing, but the firewall stays in place with it. A daemon whose first apply
   fails withdraws the router's routes before it removes what the apply
-  added, as at shutdown, and keeps it all if it can't. A host's own
-  `tailscaled` that Parallax logged in isn't started by Parallax, so it
-  still brings its saved routes back first.
+  added, as at shutdown, and keeps it all if it can't.
+- **Parallax logs in only a `tailscaled` it started** (#130). A host's own
+  starts at boot on the routes it saved, before Parallax, and Parallax
+  can't give it `--config`. Nothing on the socket says how a `tailscaled`
+  was started (its LocalAPI doesn't name the config file, and reloading it
+  would stop a running router), and the service can't see the host's
+  processes (`ProtectProc=invisible`, or Docker's PID namespace). So the unit
+  and the image leave a file next to the socket (`<socket>.parallax`),
+  `parallax-tailscaled.service` in its runtime directory, which goes when it
+  stops. Without it, a logged-out client stays logged out, and the operator
+  is told to log it in as their own node or use Parallax's. One already
+  logged in as Parallax's node (by an older Parallax) gets its routes taken
+  away and is used no more; it's still withdrawn at shutdown, as Parallax's.
+  This drops a host client Parallax used to take over: the operator's own
+  node, the documented case, is unchanged.
 - **Native `tailscaled` runs as root, bounded:** only `CAP_NET_ADMIN` and
   `CAP_NET_RAW`, only `/dev/net/tun`, the service's sandbox otherwise. Its
   `ExecStartPost` makes `parallax` its operator, so the unprivileged daemon

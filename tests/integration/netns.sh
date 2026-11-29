@@ -55,7 +55,8 @@
 # on Tailscale reaches what its grant allows, DNS included, (x) a stopping daemon
 # withdraws the router's routes, (z) and keeps the firewall when it can't
 # tell they're gone, (aa) after an unclean stop the router routes nothing until
-# the daemon is back, (y) an operator's expired node, its tailscaled
+# the daemon is back, (ac) a host's own tailscaled is never logged in, and one
+# Parallax logged in loses its routes, (y) an operator's expired node, its tailscaled
 # restarted, stays theirs, (ab) the proxy follows a port change without a restart,
 # and a missing CA bundle holds back only changes that add proxied access. Every change goes through
 # the daemon and takes effect without SIGHUP.
@@ -1409,12 +1410,16 @@ PY
         chown root:root "$WORK/tsr"
         chmod 0755 "$WORK/tsr"
     fi
-    # Started again with the same state in (aa) and (y). "host": as the host's
-    # own tailscaled, without Parallax's --config.
+    # Started again with the same state in (aa), (ac) and (y). "host": as the
+    # host's own tailscaled, without Parallax's --config or the marker the
+    # unit and the image leave next to the socket (#130).
     start_router() { # [host]
         local args=("${ROUTER_ARGS[@]}")
-        [ "${1:-}" = host ] || args=(--config="$WORK/tailscaled.json" "${args[@]}")
-        rm -f "$TS_SOCK"
+        rm -f "$TS_SOCK" "$TS_SOCK.parallax"
+        if [ "${1:-}" != host ]; then
+            args=(--config="$WORK/tailscaled.json" "${args[@]}")
+            : > "$TS_SOCK.parallax"
+        fi
         if [ "$MODE" = unit ]; then
             ROUTER_UNIT="${PREFIX}tailscaled-${#UNITS[@]}"
             UNITS+=("$ROUTER_UNIT")
@@ -1674,9 +1679,63 @@ assert s["BackendState"] == "Stopped", s["BackendState"]' || fail "(aa) the rest
     start_daemon 3600
     wait_router_back "(aa)"
     phone_back "(aa)"
+    pass "(aa) after an unclean stop, a failed first apply withdraws the router's routes first, and a restarted router routes nothing until the daemon is back"
+
+    # (ac) Parallax logs in only a tailscaled it started (#130): a host's own
+    # starts at boot on the routes it saved, before Parallax's firewall. One an
+    # older Parallax logged in (here: the router, restarted as the host's own)
+    # has its routes taken away once the daemon runs, so after the next unclean
+    # stop it routes nothing; logged out, it stays so.
+    parallax_keys() {
+        hs_api GET /api/v1/preauthkey | python3 -c '
+import json, sys
+print(sum(k["user"]["name"] == "parallax" for k in json.load(sys.stdin)["preAuthKeys"]))'
+    }
+    unclean_stop "(ac)"
+    stop_router
+    start_router host
+    [ "$(advertises)" = "10.8.0.1/32,198.18.1.0/24" ] || fail "(ac) the host's router came back without its routes (not the case under test)"
+    reached=
+    for _ in $(seq 3); do probe_reached && { reached=1; break; }; done
+    [ -n "$reached" ] || fail "(ac) the phone can't reach the probe through the host's router with no firewall (the case under test)"
+    start_daemon 3600
+    for _ in $(seq 60); do [ -z "$(advertises)" ] && break; sleep 0.5; done
+    [ -z "$(advertises)" ] || { tail -20 "$WORK/daemon.log"; fail "(ac) the daemon left the routes on a router it didn't start"; }
+    grep -q "took the routes away from Parallax's node" "$WORK/daemon.log" \
+        || { tail -20 "$WORK/daemon.log"; fail "(ac) taking the routes away was not logged"; }
+    for _ in $(seq 40); do grep -q "on a tailscaled Parallax didn't start" "$WORK/daemon.log" && break; sleep 0.25; done
+    grep -q "on a tailscaled Parallax didn't start" "$WORK/daemon.log" \
+        || { tail -20 "$WORK/daemon.log"; fail "(ac) the daemon did not say to log the host's router out"; }
+    # The next reboot.
+    unclean_stop "(ac)"
+    stop_router
+    start_router host
+    [ -z "$(advertises)" ] || fail "(ac) the host's router came back with routes"
+    probe_blocked || fail "(ac) the phone reaches the probe through the host's router with Parallax down"
+    # Logged out, the host's own is left so: no key minted, no login.
+    inns gw tailscale --socket="$TS_SOCK" logout >/dev/null 2>&1 || fail "(ac) could not log the router out"
+    KEYS=$(parallax_keys)
+    start_daemon 3600
+    for _ in $(seq 40); do grep -q "Parallax didn't start it" "$WORK/daemon.log" && break; sleep 0.25; done
+    grep -q "isn't logged in, and Parallax didn't start it" "$WORK/daemon.log" \
+        || { tail -20 "$WORK/daemon.log"; fail "(ac) the daemon did not say why it leaves the host's router logged out"; }
+    # Past the quick look after a change, had there been one.
+    sleep 3
+    [ "$(parallax_keys)" = "$KEYS" ] || fail "(ac) Parallax minted a pre-auth key for the host's router"
+    inns gw tailscale --socket="$TS_SOCK" status --json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["BackendState"] == "NeedsLogin", s["BackendState"]' || fail "(ac) Parallax logged the host's router in"
+    # Parallax's own again, for what follows: logged in as in (w).
+    stop_daemon "(ac)"
+    stop_router
+    start_router
+    start_daemon 3600
+    wait_router_back "(ac)"
+    phone_back "(ac)"
     kill "$PROBE" 2>/dev/null || true
     inns gw ip link del probe0
-    pass "(aa) after an unclean stop, a failed first apply withdraws the router's routes first, and a restarted router routes nothing until the daemon is back"
+    pass "(ac) a host's own tailscaled is never logged in, and one Parallax logged in loses its routes, so it routes nothing after an unclean stop"
 
     # (z) A stopping daemon that can't confirm its router stopped routing
     # keeps the firewall (#119): with the router's socket hidden (a stale bind
@@ -1764,11 +1823,6 @@ import json, sys
 p = json.load(sys.stdin)
 assert not p["LoggedOut"] and p["Config"]["NodeID"] == sys.argv[1], p' "$OP_NODE" \
         || fail "(y) the restarted router is not an expired profile (the case under test)"
-    parallax_keys() {
-        hs_api GET /api/v1/preauthkey | python3 -c '
-import json, sys
-print(sum(k["user"]["name"] == "parallax" for k in json.load(sys.stdin)["preAuthKeys"]))'
-    }
     KEYS=$(parallax_keys)
     start_daemon 3600
     for _ in $(seq 40); do grep -q "log it in again" "$WORK/daemon.log" && break; sleep 0.25; done
@@ -1784,7 +1838,7 @@ assert p["Hostname"] == "operator-gw" and not p["AdvertiseRoutes"], p' \
         || fail "(y) Parallax changed the operator's expired node"
     pass "(y) an operator's expired node, its tailscaled restarted, stays theirs: no key minted, nothing changed, told to log it in again"
 else
-    echo "SKIP: (u), (w), (x), (z), (aa) and (y), Headscale (set HEADSCALE, TAILSCALED and TAILSCALE; see tests/integration/headscale-binaries.sh)"
+    echo "SKIP: (u), (w), (x), (z), (aa), (ac) and (y), Headscale (set HEADSCALE, TAILSCALED and TAILSCALE; see tests/integration/headscale-binaries.sh)"
 fi
 
 echo "ALL PASS"

@@ -62,8 +62,9 @@ parallax keygen --if-missing --write-config
 # The daemon logs it in to Headscale and keeps its settings (its own filtering and
 # NAT off: Parallax's firewall is the gate). PARALLAX_TAILSCALED=host: this machine
 # already runs Tailscale, its socket is mounted at /var/run/tailscale (compose.yml),
-# and Parallax uses that client: logged in as the operator's own node, it's left
-# as it is; logged out, Parallax logs it in as its own router.
+# and Parallax uses that client as the operator's own node and leaves it as it is.
+# Logged out, it stays so: the host starts it on its saved routes, before Parallax
+# (#130). Only the image's own gets the marker that lets the daemon log it in.
 # The image's own is kept running: nothing else would start it again if it
 # exited, and the container stays up as long as the daemon does (#80).
 # `--cleanup` clears what an exited one left, as parallax-tailscaled.service does.
@@ -82,6 +83,8 @@ keep_tailscaled() {
 }
 case "${PARALLAX_TAILSCALED:-own}" in
     own)
+        mkdir -p /var/run/tailscale
+        : >/var/run/tailscale/tailscaled.sock.parallax
         keep_tailscaled &
         ;;
     host) ;;

@@ -7,12 +7,14 @@
 //! firewall Parallax generates is the gate, and each network's
 //! `masquerade` decides NAT, as for WireGuard.
 //!
-//! One `tailscaled` per machine. Parallax sets one up only when it's logged
-//! out, or logged in as Parallax's own node (user [`USER`] on the configured
-//! Headscale): it logs it in with a single-use pre-auth key, keeps its
-//! settings and routes as they should be, and approves the routes. A
-//! client logged in as anyone else's node is the operator's: Parallax never
-//! changes it, and says what the operator has to run instead.
+//! One `tailscaled` per machine. Parallax sets one up only when it's
+//! Parallax's own (started by its unit or its image, [`own_marker`]) and
+//! logged out, or logged in as Parallax's own node (user [`USER`] on the
+//! configured Headscale): it logs it in with a single-use pre-auth key,
+//! keeps its settings and routes as they should be, and approves the
+//! routes. A client logged in as anyone else's node is the operator's:
+//! Parallax never changes it, and says what the operator has to run
+//! instead. A host's own `tailscaled` is never logged in (#130).
 
 use std::fmt;
 
@@ -63,11 +65,23 @@ pub fn routes(model: &Model<'_>) -> Vec<Ipv4Net> {
     all.iter().filter(|n| !inside(n, &all)).copied().collect()
 }
 
+/// The file next to a `tailscaled`'s socket that says Parallax started
+/// it: `parallax-tailscaled.service` and the image leave it. Theirs start
+/// with `--config` set to stopped and no routes, so after a crash or a power
+/// cut they route nothing until the daemon brings them up, after its
+/// firewall (#120). A host's own `tailscaled` starts on the routes it saved,
+/// before Parallax, so Parallax never logs one in (#130).
+pub fn own_marker(socket: &str) -> String {
+    format!("{socket}.parallax")
+}
+
 /// How to reach the `tailscaled` the router is.
 #[derive(Clone, Copy)]
 pub struct Tailscaled<'a> {
     /// Its socket (`tailscale --socket`).
     pub socket: &'a str,
+    /// Parallax started it: [`own_marker`] is there.
+    pub own: bool,
     /// The user this process runs as when that isn't root: `tailscale up`
     /// makes it the client's operator, so it can keep managing it.
     pub operator: Option<&'a str>,
@@ -117,6 +131,8 @@ pub struct Client {
     /// share a node key (one left over from an earlier login); this tells
     /// them apart.
     pub id: Option<String>,
+    /// Parallax started it ([`own_marker`]): it boots routing nothing.
+    pub own: bool,
 }
 
 impl Client {
@@ -204,6 +220,7 @@ pub fn client(ts: &Tailscaled<'_>) -> Result<Client> {
         state: status.backend_state,
         id: Some(id).filter(|id| !id.is_empty() && node_key.is_some()),
         node_key,
+        own: ts.own,
     })
 }
 
@@ -233,6 +250,16 @@ pub enum Router {
     /// The operator's own node, `id`: left alone. `todo` is what the
     /// operator still has to run; empty when it's all in place.
     Theirs { id: u64, todo: Vec<String> },
+    /// Parallax's node `id` (key `key`), on a `tailscaled` Parallax didn't
+    /// start: the host's own, logged in by an older Parallax. It would bring
+    /// its saved routes back at boot, before Parallax's firewall (#130), so
+    /// Parallax takes them away (`withdraw`: it still advertises some) and
+    /// uses it no more.
+    Stray {
+        id: u64,
+        key: String,
+        withdraw: bool,
+    },
     /// Not a node of the configured Headscale; Parallax can't use it.
     Elsewhere(String),
     /// Starting, or waiting on something; looked at again next time.
@@ -390,9 +417,15 @@ pub fn decide(
             )))
         }
     };
+    // Logged out, only Parallax's own is Parallax's to log in (#130).
+    let instead = if client.own {
+        "log it out (`tailscale logout`) to let Parallax log it in"
+    } else {
+        "use Parallax's own tailscaled (parallax-tailscaled.service, or the image's)"
+    };
     let elsewhere = || {
         Router::Elsewhere(format!(
-            "the router's tailscaled is logged in, but not as a node of Headscale at {}. Log it out (`tailscale logout`) to let Parallax log it in there",
+            "the router's tailscaled is logged in, but not as a node of Headscale at {}. Log it in there as your own node, or {instead}",
             server.server_url
         ))
     };
@@ -406,6 +439,12 @@ pub fn decide(
             // login that didn't finish (`LoggedOut` false, but no profile).
             let no_profile = read.profile.as_ref().is_none_or(|p| p.node_id.is_empty());
             if read.logged_out || (client.node_key.is_none() && no_profile) {
+                if !client.own {
+                    return Ok(Router::Elsewhere(format!(
+                        "the router's tailscaled isn't logged in, and Parallax didn't start it. Parallax logs in only its own (parallax-tailscaled.service, or the image's), which routes nothing after a crash until Parallax is back. Log this one in to Headscale at {} as your own node, or use Parallax's own",
+                        server.server_url
+                    )));
+                }
                 if needs_login {
                     return Ok(Router::LoggedOut);
                 }
@@ -418,7 +457,7 @@ pub fn decide(
             // no node key, only its profile's node (#76). It may be anyone's.
             let Some(node) = profile_node(&read, server, nodes) else {
                 return Ok(Router::Elsewhere(format!(
-                    "the router's tailscaled is set up for a node Headscale at {} doesn't have. Log it in there (`tailscale up`), or log it out (`tailscale logout`) to let Parallax log it in",
+                    "the router's tailscaled is set up for a node Headscale at {} doesn't have. Log it in there (`tailscale up`), or {instead}",
                     server.server_url
                 )));
             };
@@ -427,6 +466,18 @@ pub fn decide(
     };
     if node.user != USER {
         return Ok(theirs(node, &client.state, &wanted));
+    }
+    if !client.own {
+        let advertised = prefs()?;
+        return Ok(Router::Stray {
+            id: node.id,
+            key: node.node_key.clone(),
+            withdraw: !advertised
+                .advertise_routes
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty(),
+        });
     }
     // Its own node, logged out or expired: log it in again.
     if needs_login {
@@ -619,7 +670,18 @@ pub fn sync(
                 done.push(format!("router: {step}"));
             }
         }
-        Router::Theirs { .. } | Router::Elsewhere(_) | Router::Waiting(_) => {}
+        Router::Stray {
+            id, withdraw: true, ..
+        } => {
+            ts.run(&WITHDRAW, None)?;
+            done.push(format!(
+                "took the routes away from Parallax's node {id}: its tailscaled isn't Parallax's own, and would route them before Parallax's firewall after a crash"
+            ));
+        }
+        Router::Stray { .. }
+        | Router::Theirs { .. }
+        | Router::Elsewhere(_)
+        | Router::Waiting(_) => {}
     }
     Ok((router, done))
 }
@@ -683,14 +745,13 @@ pub fn withdraw(
     if !ours {
         return Ok(false);
     }
-    // tailscaled drops forwarded packets outside what it advertises, so
-    // this holds even while Headscale is unreachable.
-    ts.run(
-        &["set", "--advertise-routes=", "--advertise-exit-node=false"],
-        None,
-    )?;
+    ts.run(&WITHDRAW, None)?;
     Ok(true)
 }
+
+/// Advertise nothing more. tailscaled drops forwarded packets outside what
+/// it advertises, so this holds even while Headscale is unreachable.
+const WITHDRAW: [&str; 3] = ["set", "--advertise-routes=", "--advertise-exit-node=false"];
 
 /// What the router's state means for an operator, one line.
 pub fn describe(model: &Model<'_>, router: &Router) -> std::result::Result<String, String> {
@@ -720,6 +781,9 @@ pub fn describe(model: &Model<'_>, router: &Router) -> std::result::Result<Strin
         Router::Theirs { id, todo } => Err(format!(
             "this machine's own Tailscale (node {id}) is the router, and Parallax leaves its settings to you: {}",
             todo.join("; ")
+        )),
+        Router::Stray { id, .. } => Err(format!(
+            "Parallax's node {id} is on a tailscaled Parallax didn't start, which would route before Parallax's firewall after a crash; Parallax took its routes away and doesn't use it. Log it out (`tailscale logout`) and use Parallax's own (parallax-tailscaled.service, or the image's), or log it in as your own node"
         )),
         Router::Elsewhere(why) | Router::Waiting(why) => Err(why.clone()),
     }
@@ -839,6 +903,7 @@ mod tests {
             state: state.into(),
             node_key: Some(KEY.into()),
             id: None,
+            own: true,
         }
     }
 
@@ -875,6 +940,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         // Never logged in: the all-zero key is no key.
@@ -884,6 +950,7 @@ mod tests {
                 state: "NeedsLogin".into(),
                 node_key: None,
                 id: None,
+                own: true,
             }
         );
         assert_eq!(super::client(&ts).unwrap(), client("Running"));
@@ -1031,6 +1098,7 @@ mod tests {
                 state: "NeedsLogin".into(),
                 node_key: None,
                 id: None,
+                own: true,
             },
             || Ok(serde_json::from_str(LOGGED_OUT_PREFS).unwrap()),
             &[],
@@ -1081,6 +1149,7 @@ mod tests {
             state: "NoState".into(),
             node_key: None,
             id: None,
+            own: true,
         };
         let router = decide(&model, &fresh, never, &[]).unwrap();
         assert!(matches!(router, Router::Waiting(_)), "{router:?}");
@@ -1145,6 +1214,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         let e = sync(&model, &ts, &api, true, &|| true)
@@ -1165,6 +1235,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         let (router, done) = sync(&model, &ts, &api, false, &|| true).unwrap();
@@ -1193,6 +1264,7 @@ mod tests {
             .reply("POST /api/v1/preauthkey", 200, KEY_CREATED);
         let ts = Tailscaled {
             socket: SOCKET,
+            own: true,
             operator: Some("parallax"),
             runner: &runner,
         };
@@ -1217,6 +1289,174 @@ mod tests {
     }
 
     #[test]
+    fn the_unit_and_the_image_leave_the_marker_next_to_their_socket() {
+        let read = |path: &str| {
+            std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../..")
+                    .join(path),
+            )
+            .unwrap()
+        };
+        let unit = read("packaging/systemd/parallax-tailscaled.service");
+        assert!(unit.contains(&format!("--socket={SOCKET} ")), "{unit}");
+        assert!(
+            unit.contains(&format!(
+                "ExecStartPre=/usr/bin/touch {}\n",
+                own_marker(SOCKET)
+            )),
+            "{unit}"
+        );
+        let entrypoint = read("docker/entrypoint.sh");
+        let socket = "/var/run/tailscale/tailscaled.sock";
+        assert!(
+            entrypoint.contains(&format!("--socket={socket} ")),
+            "{entrypoint}"
+        );
+        assert!(
+            entrypoint.contains(&format!(": >{}\n", own_marker(socket))),
+            "{entrypoint}"
+        );
+    }
+
+    #[test]
+    fn a_logged_out_client_parallax_didnt_start_is_never_logged_in() {
+        // A host's own tailscaled starts on its saved routes before
+        // Parallax's firewall (#130).
+        let config = config();
+        let model = Model::resolve(&config, today()).unwrap();
+        let host = |state: &str| Client {
+            state: state.into(),
+            node_key: None,
+            id: None,
+            own: false,
+        };
+        let logged_out = || Ok(serde_json::from_str(LOGGED_OUT_PREFS).unwrap());
+        for state in ["NeedsLogin", "Stopped"] {
+            let router = decide(&model, &host(state), logged_out, &[]).unwrap();
+            let Router::Elsewhere(why) = &router else {
+                panic!("{router:?}");
+            };
+            assert!(why.contains("Parallax didn't start it"), "{why}");
+            assert!(why.contains("parallax-tailscaled.service"), "{why}");
+            assert!(describe(&model, &router).is_err());
+        }
+        // Logged in elsewhere, it isn't Parallax's to log out and in.
+        let router = decide(
+            &model,
+            &Client {
+                own: false,
+                ..client("Running")
+            },
+            || prefs(ROUTES),
+            &[],
+        )
+        .unwrap();
+        let Router::Elsewhere(why) = router else {
+            panic!("{router:?}");
+        };
+        assert!(!why.contains("tailscale logout"), "{why}");
+        assert!(why.contains("Parallax's own tailscaled"), "{why}");
+
+        let runner = RecordingRunner::new();
+        runner.respond("tailscale", ok(LOGGED_OUT));
+        runner.respond("tailscale", ok(LOGGED_OUT_PREFS));
+        let api = FakeHeadscale::new().reply("/api/v1/node", 200, r#"{"nodes":[]}"#);
+        let ts = Tailscaled {
+            socket: SOCKET,
+            own: false,
+            operator: Some("parallax"),
+            runner: &runner,
+        };
+        let (router, done) = sync(&model, &ts, &api, true, &|| true).unwrap();
+        assert!(matches!(router, Router::Elsewhere(_)), "{router:?}");
+        assert!(done.is_empty(), "{done:?}");
+        // No user, no pre-auth key, no `tailscale up`.
+        assert!(api.posted.borrow().is_empty());
+        assert_eq!(runner.calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn parallaxs_node_on_a_client_it_didnt_start_has_its_routes_taken_away() {
+        let config = config();
+        let model = Model::resolve(&config, today()).unwrap();
+        let nodes = [node(USER, ROUTES, ROUTES)];
+        let host = Client {
+            own: false,
+            ..client("Running")
+        };
+        let router = decide(&model, &host, || prefs(ROUTES), &nodes).unwrap();
+        assert_eq!(
+            router,
+            Router::Stray {
+                id: 1,
+                key: KEY.into(),
+                withdraw: true
+            }
+        );
+        let Err(why) = describe(&model, &router) else {
+            panic!("a stray router reads as fine");
+        };
+        assert!(why.contains("tailscale logout"), "{why}");
+        // Expired, it isn't logged in again either.
+        let expired = Client {
+            own: false,
+            ..client("NeedsLogin")
+        };
+        let router = decide(&model, &expired, || prefs(""), &nodes).unwrap();
+        assert_eq!(
+            router,
+            Router::Stray {
+                id: 1,
+                key: KEY.into(),
+                withdraw: false
+            }
+        );
+
+        let routes_api = || {
+            FakeHeadscale::new().reply(
+                "/api/v1/node",
+                200,
+                &format!(
+                    r#"{{"nodes":[{{"id":"1","nodeKey":"{KEY}","ipAddresses":["100.64.0.1"],"givenName":"parallax-gateway","user":{{"id":"3","name":"parallax"}},"online":true,"availableRoutes":["10.8.0.1/32","198.18.1.0/24"],"approvedRoutes":["10.8.0.1/32","198.18.1.0/24"]}}]}}"#
+                ),
+            )
+        };
+        let runner = RecordingRunner::new();
+        runner.respond("tailscale", ok(&running()));
+        runner.respond("tailscale", ok(&prefs_json(ROUTES)));
+        runner.respond("tailscale", ok(""));
+        let ts = Tailscaled {
+            socket: SOCKET,
+            own: false,
+            operator: Some("parallax"),
+            runner: &runner,
+        };
+        let api = routes_api();
+        // Even with no peer on Tailscale: it's a takeaway, not a login.
+        let (_, done) = sync(&model, &ts, &api, false, &|| true).unwrap();
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!(
+            runner.command_lines()[2],
+            format!(
+                "tailscale --socket={SOCKET} set --advertise-routes= --advertise-exit-node=false"
+            )
+        );
+        assert!(api.posted.borrow().is_empty());
+        // Nothing left to take away: nothing more is run.
+        let runner = RecordingRunner::new();
+        runner.respond("tailscale", ok(&running()));
+        runner.respond("tailscale", ok(&prefs_json("")));
+        let ts = Tailscaled {
+            runner: &runner,
+            ..ts
+        };
+        let (_, done) = sync(&model, &ts, &routes_api(), true, &|| true).unwrap();
+        assert!(done.is_empty(), "{done:?}");
+        assert_eq!(runner.calls.borrow().len(), 2);
+    }
+
+    #[test]
     fn sets_and_approves_its_own_router() {
         let config = config();
         let model = Model::resolve(&config, today()).unwrap();
@@ -1232,6 +1472,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         let (_, done) = sync(&model, &ts, &api, true, &|| true).unwrap();
@@ -1263,6 +1504,7 @@ mod tests {
             state: "NeedsLogin".into(),
             node_key: None,
             id: None,
+            own: true,
         };
         let nodes = [node("family", ROUTES, ROUTES)];
         let router = decide(&model, &restarted, expired, &nodes).unwrap();
@@ -1353,6 +1595,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         let (_, done) = sync(&model, &ts, &api, true, &|| true).unwrap();
@@ -1383,6 +1626,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         let (router, done) = sync(&model, &ts, &api, true, &|| false).unwrap();
@@ -1398,6 +1642,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         let (_, done) = sync(&model, &ts, &api, true, &|| false).unwrap();
@@ -1421,6 +1666,7 @@ mod tests {
             state: "NeedsLogin".into(),
             node_key: None,
             id: None,
+            own: true,
         };
         let router = decide(&model, &fresh, failed, &[]).unwrap();
         assert_eq!(router, Router::LoggedOut);
@@ -1436,6 +1682,7 @@ mod tests {
             state: "Stopped".into(),
             node_key: None,
             id: None,
+            own: true,
         };
         let profile = || Ok(serde_json::from_str(EXPIRED_PREFS).unwrap());
         let nodes = [node(USER, ROUTES, ROUTES)];
@@ -1479,6 +1726,7 @@ mod tests {
             let ts = Tailscaled {
                 socket: SOCKET,
                 operator: None,
+                own: true,
                 runner: &runner,
             };
             let api = FakeHeadscale::new().reply("/api/v1/node", 200, r#"{"nodes":[]}"#);
@@ -1515,6 +1763,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         let api = FakeHeadscale::new().reply("/api/v1/node", 200, ours);
@@ -1528,6 +1777,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         assert!(!withdraw(server, &ts, &FakeHeadscale::new(), None).unwrap());
@@ -1557,6 +1807,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         assert_eq!(super::client(&ts).unwrap(), theirs);
@@ -1571,6 +1822,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         assert!(!withdraw(&config.server.headscale, &ts, &api, None).unwrap());
@@ -1597,6 +1849,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         let asked = std::cell::Cell::new(0);
@@ -1625,6 +1878,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         let api = FakeHeadscale::new().reply("/api/v1/node", 200, &ours);
@@ -1641,6 +1895,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         let theirs = ours.replace(r#""name":"parallax""#, r#""name":"family""#);
@@ -1656,6 +1911,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         assert!(withdraw(server, &ts, &down(), Some(KEY)).unwrap());
@@ -1668,6 +1924,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         let elsewhere = FakeHeadscale::new().reply("/api/v1/node", 200, r#"{"nodes":[]}"#);
@@ -1677,6 +1934,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         assert!(withdraw(server, &ts, &down(), Some("nodekey:other")).is_err());
@@ -1698,6 +1956,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         assert!(!withdraw(server, &ts, &down(), None).unwrap());
@@ -1709,6 +1968,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         assert!(withdraw(server, &ts, &down(), None).is_err());
@@ -1731,6 +1991,7 @@ mod tests {
         let ts = Tailscaled {
             socket: SOCKET,
             operator: None,
+            own: true,
             runner: &runner,
         };
         let check = check(&model, &ts, &FakeHeadscale::new());
