@@ -2381,6 +2381,12 @@ sys.exit(0 if "phone-laptop.ts.mydomain.com" in domains else 1)'
     # reach the internet over their own connection: Parallax is never an exit
     # node (ADR 0017), so `internet` gives a Tailscale device nothing through
     # the gateway, and neither does anything Headscale doesn't route there.
+    # A device's own tailscaled drops what it has no route for before it leaves
+    # the device, so what Headscale and the router offer is checked as offered
+    # (the policy, the netmap and table 52), and the firewall where packets do
+    # reach the gateway's tailscale0. Processes in tsp and tsf stay out of PIDS:
+    # the teardown below ends them, and cleanup ends whatever is in a namespace.
+    AE_PIDS=()
     veth wan2 gw wan0 tsp
     inns gw ip addr add 10.116.0.1/24 dev wan2; inns gw ip link set wan2 up
     inns tsp ip addr add 10.116.0.2/24 dev wan0; inns tsp ip link set wan0 up
@@ -2388,16 +2394,17 @@ sys.exit(0 if "phone-laptop.ts.mydomain.com" in domains else 1)'
     inns tsp ip addr add 192.168.1.10/24 dev lan0; inns tsp ip link set lan0 up
     inns tsf ip addr add 192.168.1.5/24 dev lan0; inns tsf ip link set lan0 up
     serve tsf 0.0.0.0 8080 ts-foreign-lan
+    AE_PIDS+=("${PIDS[-1]}"); unset 'PIDS[-1]'
     inns tsf dnsmasq --conf-file=/dev/null --no-daemon --no-resolv --no-hosts --listen-address=192.168.1.5 --bind-interfaces \
         --address=/immich.hisdomain.com/192.168.1.5 >/dev/null 2>&1 &
-    PIDS+=($!)
+    AE_PIDS+=($!)
     inns gw $P peer add desk --transport tailscale --grant personal > /dev/null 2>&1 || fail "(ae) could not add the desktop's peer"
     DESK_AUTH=$(inns gw $P export desk 2>/dev/null | sed -n 's/^tailscale up .* --auth-key \(hskey-auth-[^ ]*\)$/\1/p')
     [ -n "$DESK_AUTH" ] || fail "(ae) parallax export printed no login key for the desktop"
     mkdir -p "$HS/desk"
     no_host_dns tsp "$TAILSCALED" --tun=tailscale0 --state=mem: --socket="$HS/desk/sock" --statedir="$HS/desk" \
         --port=0 >> "$HS/desk.log" 2>&1 &
-    PIDS+=($!)
+    AE_PIDS+=($!)
     for _ in $(seq 50); do [ -S "$HS/desk/sock" ] && break; sleep 0.1; done
     printf '%s' "$DESK_AUTH" | inns tsp timeout 30 "$TAILSCALE" --socket="$HS/desk/sock" up \
         --login-server=http://10.116.0.1:18080 --auth-key=file:/dev/stdin --hostname=desk --accept-routes \
@@ -2406,7 +2413,53 @@ sys.exit(0 if "phone-laptop.ts.mydomain.com" in domains else 1)'
     read -r DESK_NODE DESK_IP < <(node_ip desk)
     wait_set "$DESK_IP" in || fail "(ae) the desktop's address $DESK_IP never reached the firewall"
     desk() { inns tsp curl -s -m 3 "$@" || echo BLOCKED; }
-    ts_route() { inns "$1" ip route show table 52 | grep >/dev/null "^$2 dev tailscale0"; } # namespace, route
+    tcp_open() { # namespace, address, port: whether a TCP connection opens
+        inns "$1" python3 -I -c 'import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2).close()' \
+            "$2" "$3" 2>/dev/null
+    }
+    # The routes in a device's table 52 (what its tailscaled sends into
+    # tailscale0), sorted, the tailnet's own addresses left out; "unreadable"
+    # when `ip route` fails, which no expected value matches, so a failed read
+    # is never an absent route.
+    ts_routes() { # namespace, 4 | 6
+        local out
+        out=$(inns "$1" ip -"$2" route show table 52) || { echo unreadable; return 0; }
+        python3 -c '
+import ipaddress, sys
+tailnet = [ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48")]
+seen = []
+for line in sys.stdin.read().splitlines():
+    f = line.split()
+    # throw and the like send nothing into tailscale0
+    if not f or f[0] in ("throw", "unreachable", "prohibit", "blackhole"):
+        continue
+    if f[0] != "default" and " dev tailscale0" in line:
+        net = ipaddress.ip_network(f[0], strict=False)
+        if any(net.version == t.version and net.subnet_of(t) for t in tailnet):
+            continue
+        seen.append(f[0])
+    else:
+        seen.append(line.strip())
+print(" ".join(sorted(seen)))' <<<"$out"
+    }
+    # Every route a device's netmap offers it (its peers' AllowedIPs), sorted,
+    # the tailnet's own addresses left out; "unreadable" if the netmap isn't.
+    offered_routes() { # socket dir
+        { inns tsc "$TAILSCALE" --socket="$HS/$1/sock" debug netmap 2>/dev/null || true; } | python3 -c '
+import ipaddress, json, sys
+try:
+    peers = json.load(sys.stdin).get("Peers") or []
+except ValueError:
+    print("unreadable"); sys.exit()
+tailnet = [ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48")]
+seen = set()
+for p in peers:
+    for a in p.get("AllowedIPs") or []:
+        net = ipaddress.ip_network(a, strict=False)
+        if not any(net.version == t.version and net.subnet_of(t) for t in tailnet):
+            seen.add(a)
+print(" ".join(sorted(seen)))'
+    }
     # What a user's devices may send to, by Headscale's policy: the comment
     # lines dropped, it's JSON.
     policy_dst() { # Headscale user -> its destinations, sorted
@@ -2418,8 +2471,16 @@ p = json.loads("\n".join(l for l in sys.stdin.read().splitlines() if not l.lstri
 user = sys.argv[1] + "@"
 print(" ".join(sorted({d for g in p.get("grants", []) if user in g["src"] for d in g["dst"]})))' "$1" <<<"$p"
     }
-    ad_wait 60 ts_route tsp 198.18.1.0/24 \
-        || { inns tsp ip route show table 52; fail "(ae) the desktop has no route to the mapped network"; }
+    policy_all_dst() { # every destination the policy gives anyone, sorted
+        local p
+        p=$(hs_policy) || return 1
+        python3 -c '
+import json, sys
+p = json.loads("\n".join(l for l in sys.stdin.read().splitlines() if not l.lstrip().startswith("//")))
+print(" ".join(sorted({d for g in p.get("grants", []) for d in g["dst"]})))' <<<"$p"
+    }
+    ad_wait 60 eval '[ "$(ts_routes tsp 4)" = "10.8.0.1 198.18.1.0/24" ]' \
+        || { inns tsp ip route show table 52; fail "(ae) the desktop's routes are not the DNS address and the mapped network ('$(ts_routes tsp 4)')"; }
     ad_wait 40 eval '[ "$(desk http://198.18.1.5:8080/)" = home-other ]' \
         || fail "(ae) personal over Tailscale -> 198.18.1.5:8080"
 
@@ -2437,12 +2498,26 @@ print(" ".join(sorted({d for g in p.get("grants", []) if user in g["src"] for d 
     [ "$(phone http://198.18.1.1:9091/)" = BLOCKED ] || fail "(ae) family over Tailscale reached personal's gateway port"
     [ "$(inns tsc dig +time=2 +tries=1 @10.8.0.1 example.org | sed -n 's/.*status: \([A-Z]*\).*/\1/p')" = REFUSED ] \
         || fail "(ae) family over Tailscale looked up a public name"
-    # No exit node, for any tier: nothing past the advertised routes, so the
-    # desktop's internet is its own (here it has none).
-    inns tsp ip route show table 52 | grep >/dev/null '^default' && fail "(ae) the desktop was given a default route"
-    hs_policy | grep >/dev/null '0\.0\.0\.0/0\|autogroup:internet' && { hs_policy; fail "(ae) the policy has an exit route"; }
-    [ "$(desk http://9.9.9.9/)" = BLOCKED ] || fail "(ae) the desktop reached the internet through the gateway"
-    [ "$(desk http://10.99.0.5/)" = BLOCKED ] || fail "(ae) the desktop reached a private subnet the router knows"
+    # No exit node, for any tier, and nothing else routed: the router
+    # advertises, Headscale approves, the policy gives and the devices are
+    # offered and take the DNS address and the mapped network, no more (no
+    # 0.0.0.0/0 or ::/0, no public, private or Docker addresses, no IPv6
+    # outside the tailnet). The desktop's internet is its own (here it has none).
+    [ "$(router_routes)" = "10.8.0.1/32,198.18.1.0/24 10.8.0.1/32,198.18.1.0/24" ] \
+        || { hs_api GET /api/v1/node; fail "(ae) the router advertises or Headscale approves more than Parallax's routes ('$(router_routes)')"; }
+    ad_wait 40 eval '[ "$(policy_all_dst)" = "10.8.0.1/32 198.18.1.0/24 autogroup:self" ]' \
+        || { hs_policy; fail "(ae) the policy gives destinations past Parallax's routes ('$(policy_all_dst)')"; }
+    hs_policy | grep >/dev/null 'autogroup:internet\|autoApprovers' && { hs_policy; fail "(ae) the policy has an exit route or approves routes"; }
+    for dev in phone desk; do
+        [ "$(offered_routes $dev)" = "10.8.0.1/32 198.18.1.0/24" ] \
+            || fail "(ae) $dev's netmap offers '$(offered_routes $dev)', not just Parallax's routes"
+    done
+    for ns in tsc tsp; do
+        [ "$(ts_routes $ns 4)" = "10.8.0.1 198.18.1.0/24" ] \
+            || { inns $ns ip route show table 52; fail "(ae) $ns took IPv4 routes '$(ts_routes $ns 4)', not just Parallax's"; }
+        [ "$(ts_routes $ns 6)" = "" ] \
+            || { inns $ns ip -6 route show table 52; fail "(ae) $ns took IPv6 routes outside the tailnet ('$(ts_routes $ns 6)')"; }
+    done
 
     # The colliding foreign LAN: the desktop's own 192.168.1.5 and the home's
     # 198.18.1.5, both, and each name from its own resolver.
@@ -2486,47 +2561,43 @@ print(" ".join(sorted({d for g in p.get("grants", []) if user in g["src"] for d 
     [ "$(phone http://198.18.1.5:443/)" = BLOCKED ] || fail "(ae) the phone spoke plain HTTP to 443"
     pass "(ae) over Tailscale the phone reaches immich by name through the proxy; raw IP, sibling vhost, Host and :authority mismatches fail, on a reused connection too"
 
-    # Nothing else on the gateway, as in (i): other ports on its addresses, the
-    # proxy's port without a proxied grant, the router's own tailnet address
-    # (the policy gives no user Parallax's node), and the Docker bridge, which
-    # Headscale doesn't route (forced onto tailscale0 here, it still goes nowhere).
+    # Nothing else on the gateway, as in (i), where packets reach its
+    # tailscale0 (the DNS address, the only one of its own Headscale routes):
+    # other ports, and the proxy's port without a proxied grant. The phone,
+    # which has one, opens it: the control. (i)'s Docker bridge and (j)'s
+    # fd00:1::/64 are never routed to a Tailscale device, as checked above.
+    for who in phone desk; do
+        [ "$($who http://10.8.0.1:9091/)" = BLOCKED ] || fail "(ae) $who reached another port on the gateway's DNS address"
+    done
+    [ "$(phone http://10.8.0.1:9090/)" = BLOCKED ] || fail "(ae) the phone reached its gateway service on the DNS address"
+    tcp_open tsc 10.8.0.1 8443 || fail "(ae) the phone (proxied grant) could not open the proxy port (the control)"
+    tcp_open tsp 10.8.0.1 8443 && fail "(ae) the desktop opened the proxy port without a proxied grant"
+
+    # The router's own tailnet addresses, IPv4 and IPv6: Parallax's firewall
+    # leaves tailscale0 traffic to them to Tailscale's policy (ADR 0018), which
+    # gives no user Parallax's node. A listener on every address of the
+    # gateway, so a way through would answer; the phone's own user's laptop
+    # still answers over IPv6 (the control; (ad) has more).
     read -r ROUTER_IP ROUTER_IP6 < <(hs_api GET /api/v1/node | python3 -c '
 import json, sys
 n = next(n for n in json.load(sys.stdin)["nodes"] if n["givenName"] == "parallax-gateway" and n["user"]["name"] == "parallax")
 print(next(a for a in n["ipAddresses"] if "." in a), next(a for a in n["ipAddresses"] if ":" in a))')
-    for who in phone desk; do
-        [ "$($who http://10.8.0.1:9091/)" = BLOCKED ] || fail "(ae) $who reached another port on the gateway's DNS address"
-        [ "$($who "http://$ROUTER_IP:9090/")" = BLOCKED ] || fail "(ae) $who reached the gateway through the router's tailnet address"
-    done
-    [ "$(phone http://10.8.0.1:9090/)" = BLOCKED ] || fail "(ae) the phone reached its gateway service on the DNS address"
-    [ "$(desk -k --resolve immich.mydomain.com:8443:10.8.0.1 https://immich.mydomain.com:8443/)" = BLOCKED ] \
-        || fail "(ae) the desktop reached the proxy port without a proxied grant"
-    inns tsc ip route add 172.17.0.0/16 dev tailscale0
-    [ "$(phone http://172.17.0.1:9090/)" = BLOCKED ] || fail "(ae) the phone reached the Docker bridge address"
-    [ "$(phone http://172.17.0.2/)" = BLOCKED ] || fail "(ae) the phone reached a container"
-    inns tsc ip route del 172.17.0.0/16 dev tailscale0
-
-    # IPv6, as in (j): (j)'s fd00:1::/64 on the gateway and home, forced onto
-    # the phone's tailscale0, and the router's own tailnet IPv6, all dropped;
-    # the phone's own user's laptop still answers over IPv6 ((ad) has more).
-    inns gw ip -6 addr show dev eth0 | grep >/dev/null 'fd00:1::1/64' || fail "(ae) (j)'s IPv6 address on the gateway is gone"
     ip netns exec "${PREFIX}gw" python3 -I -m http.server --bind :: 9098 --directory "$WORK/gwts" >/dev/null 2>&1 &
     V6=$!
-    PIDS+=($V6)
-    ad_wait 30 eval '[ "$(inns gw curl -s -m 1 "http://[fd00:1::1]:9098/" || true)" = gw-tailnet ]' || fail "(ae) the IPv6 listener did not start"
+    ad_wait 30 eval '[ "$(inns gw curl -s -m 1 "http://[::1]:9098/" || true)" = gw-tailnet ]' || fail "(ae) the IPv6 listener did not start"
     PL_IP6=$(hs_api GET /api/v1/node | python3 -c '
 import json, sys
 n = next(n for n in json.load(sys.stdin)["nodes"] if n["givenName"] == "phone-laptop")
 print(next(a for a in n["ipAddresses"] if ":" in a))')
     ad_wait 20 inns tsc ping -6 -c 1 -W 2 "$PL_IP6" >/dev/null 2>&1 \
         || fail "(ae) the phone can't reach its user's laptop over IPv6 (the control)"
-    inns tsc ip -6 route add fd00:1::/64 dev tailscale0
-    [ "$(phone -g "http://[fd00:1::1]:9098/")" = BLOCKED ] || fail "(ae) IPv6 from the phone reached the gateway"
-    inns tsc ping -6 -c 1 -W 2 fd00:1::5 >/dev/null 2>&1 && fail "(ae) IPv6 from the phone was forwarded to the home"
-    [ "$(phone -g "http://[$ROUTER_IP6]:9098/")" = BLOCKED ] || fail "(ae) IPv6 from the phone reached the router's tailnet address"
-    inns tsc ip -6 route del fd00:1::/64 dev tailscale0
+    for who in phone desk; do
+        [ "$($who "http://$ROUTER_IP:9090/")" = BLOCKED ] || fail "(ae) $who reached the gateway through the router's tailnet address"
+        [ "$($who -g "http://[$ROUTER_IP6]:9098/")" = BLOCKED ] || fail "(ae) $who reached the gateway through the router's tailnet IPv6 address"
+    done
     kill "$V6" 2>/dev/null || true
-    pass "(ae) over Tailscale nothing else on the gateway: other ports, the proxy port, the router's tailnet address, the Docker bridge; IPv6 dropped, the tailnet's own kept"
+    wait "$V6" 2>/dev/null || true
+    pass "(ae) over Tailscale nothing else on the gateway: other ports, the proxy port without a proxied grant (with one, it opens), the router's tailnet addresses (Headscale's policy); Headscale and the router route only Parallax's routes, no exit, no IPv6 past the tailnet's own"
 
     # A revoked grant, as in (k): the phone's connections to the LAN, the
     # gateway host and the proxy are cut at once, its name goes, and the
@@ -2578,9 +2649,9 @@ PY
     rm -f "$WORK/ts-hold"
     inns tsc python3 -I "$WORK/hold.py" "$WORK/ts-hold" "$CA" phone-lan tcp 198.18.1.5 phone-gateway tcp 198.18.1.1 \
         phone-proxy https 198.18.1.5 > "$WORK/ts-hold.out" 2>&1 &
-    PIDS+=($!)
+    HOLD_PIDS=($!)
     inns tsp python3 -I "$WORK/hold.py" "$WORK/ts-hold" "$CA" desk-lan tcp 198.18.1.5 > "$WORK/ts-hold-desk.out" 2>&1 &
-    PIDS+=($!)
+    HOLD_PIDS+=($!)
     held() { cat "$WORK/ts-hold.out" "$WORK/ts-hold-desk.out" 2>/dev/null; }
     ad_wait 20 eval '[ "$(held | grep -c "^open")" = 4 ]' || { held; fail "(ae) could not open the held connections"; }
     [ "$(policy_dst phone)" = "10.8.0.1/32 198.18.1.0/24 autogroup:self" ] \
@@ -2588,6 +2659,7 @@ PY
     g grant detach family --from phone
     touch "$WORK/ts-hold"
     ad_wait 20 eval '[ "$(held | grep -cE " (ALIVE|CLOSED|BROKEN)$")" = 4 ]' || { held; fail "(ae) the held connections never finished"; }
+    wait "${HOLD_PIDS[@]}" 2>/dev/null || true
     for c in phone-lan phone-gateway phone-proxy; do
         held | grep >/dev/null "^$c CLOSED$" || { held; fail "(ae) $c survived the revoked grant"; }
     done
@@ -2597,8 +2669,9 @@ PY
         || fail "(ae) the phone still looked up immich after the revoke"
     ad_wait 40 eval '[ "$(policy_dst phone)" = "10.8.0.1/32 autogroup:self" ]' \
         || { hs_policy; fail "(ae) the policy kept the phone's route after the revoke ('$(policy_dst phone)')"; }
-    ad_wait 60 eval '! ts_route tsc 198.18.1.0/24' \
-        || { inns tsc ip route show table 52; fail "(ae) the phone is still offered the mapped network after the revoke"; }
+    ad_wait 60 eval '[ "$(ts_routes tsc 4)" = 10.8.0.1 ]' \
+        || { inns tsc ip route show table 52; fail "(ae) the phone's routes after the revoke are '$(ts_routes tsc 4)', not just the DNS address"; }
+    [ "$(offered_routes phone)" = 10.8.0.1/32 ] || fail "(ae) the phone's netmap offers '$(offered_routes phone)' after the revoke"
     [ "$(policy_dst desk)" = "10.8.0.1/32 198.18.1.0/24 autogroup:self" ] || fail "(ae) the revoke changed the desktop's policy"
     [ "$(desk http://198.18.1.5:8080/)" = home-other ] || fail "(ae) the desktop lost access with the phone's revoke"
     g grant attach family --to phone
@@ -2612,37 +2685,44 @@ PY
 
     # internet without all_networks, as in (h) and (o): over WireGuard the
     # public addresses only, never the home's public IP. Over Tailscale the
-    # device's own connection: the gateway offers it none of it (forced onto
-    # tailscale0: the public address, a private subnet, the home's public IP,
-    # the Docker bridge, all go nowhere), nor public names without public_dns.
+    # device's own connection: the gateway offers it the DNS address alone (no
+    # network, no exit to public or private addresses, the home's public IP or
+    # the Docker bridge), nor public names without public_dns.
     g peer grants desk set friend
     ad_wait 40 eval '[ "$(policy_dst desk)" = "10.8.0.1/32 autogroup:self" ]' \
         || { hs_policy; fail "(ae) the policy gives the desktop on friend '$(policy_dst desk)'"; }
-    ad_wait 60 eval '! ts_route tsp 198.18.1.0/24' \
-        || { inns tsp ip route show table 52; fail "(ae) the desktop on friend is still offered the mapped network"; }
-    ts_route tsp 10.8.0.1 || { inns tsp ip route show table 52; fail "(ae) the desktop on friend lost the DNS address"; }
+    ad_wait 60 eval '[ "$(ts_routes tsp 4)" = 10.8.0.1 ]' \
+        || { inns tsp ip route show table 52; fail "(ae) the desktop on friend took routes '$(ts_routes tsp 4)', not just the DNS address"; }
+    [ "$(ts_routes tsp 6)" = "" ] \
+        || { inns tsp ip -6 route show table 52; fail "(ae) the desktop on friend took IPv6 routes outside the tailnet ('$(ts_routes tsp 6)')"; }
+    [ "$(offered_routes desk)" = 10.8.0.1/32 ] || fail "(ae) the desktop on friend is offered '$(offered_routes desk)'"
+    [ "$(router_routes)" = "10.8.0.1/32,198.18.1.0/24 10.8.0.1/32,198.18.1.0/24" ] \
+        || { hs_api GET /api/v1/node; fail "(ae) the router advertises or Headscale approves more than Parallax's routes ('$(router_routes)')"; }
     [ "$(desk http://198.18.1.5:8080/)" = BLOCKED ] || fail "(ae) the desktop on friend reached a configured network"
-    for dst in 9.9.9.9 10.99.0.5 1.2.3.4 172.17.0.1; do inns tsp ip route add "$dst/32" dev tailscale0; done
-    [ "$(desk http://9.9.9.9/)" = BLOCKED ] || fail "(ae) the gateway was the desktop's exit to a public address"
-    [ "$(desk http://10.99.0.5/)" = BLOCKED ] || fail "(ae) the desktop on friend reached a private subnet through the router"
-    [ "$(desk http://1.2.3.4/)" = BLOCKED ] || fail "(ae) the desktop on friend reached the home's public IP"
-    [ "$(desk http://172.17.0.1:9090/)" = BLOCKED ] || fail "(ae) the desktop on friend reached the Docker bridge address"
-    for dst in 9.9.9.9 10.99.0.5 1.2.3.4 172.17.0.1; do inns tsp ip route del "$dst/32" dev tailscale0; done
     [ "$(inns tsp dig +time=2 +tries=1 @10.8.0.1 example.org | sed -n 's/.*status: \([A-Z]*\).*/\1/p')" = REFUSED ] \
         || fail "(ae) the desktop on friend (no public_dns) looked up a public name"
     [ "$(inns tsp dig +time=2 +tries=1 @10.8.0.1 immich.mydomain.com | sed -n 's/.*status: \([A-Z]*\).*/\1/p')" = REFUSED ] \
         || fail "(ae) the desktop on friend looked up a home name"
-    [ "$(desk -k --resolve immich.mydomain.com:8443:10.8.0.1 https://immich.mydomain.com:8443/)" = BLOCKED ] \
-        || fail "(ae) the desktop on friend reached the proxy port"
-    pass "(ae) over Tailscale internet without all_networks gets nothing through the gateway: no network, no exit to public or private addresses or the home's public IP, no public names"
+    tcp_open tsc 10.8.0.1 8443 || fail "(ae) the phone (proxied grant) could not open the proxy port (the control)"
+    tcp_open tsp 10.8.0.1 8443 && fail "(ae) the desktop on friend opened the proxy port"
+    pass "(ae) over Tailscale internet without all_networks gets nothing through the gateway: the DNS address alone is routed (no network, no exit, no public or private addresses), no public names, no proxy port"
 
     # Gone again: the desktop's peer, node, user and namespaces.
     $P peer remove desk >/dev/null 2>&1 || fail "(ae) could not remove the desktop's peer"
     wait_set "$DESK_IP" out || fail "(ae) the removed desktop kept its access"
     hs_api DELETE "/api/v1/node/$DESK_NODE" >/dev/null || fail "(ae) could not delete the desktop's node"
     hs_api DELETE "/api/v1/user/$(user_id desk)" >/dev/null || fail "(ae) could not delete the desktop's Headscale user"
-    for ns in tsp tsf; do ip netns pids "$PREFIX$ns" | xargs -r kill 2>/dev/null || true; done
-    sleep 0.5
+    # Everything in the two namespaces ended before they go: TERM, up to 5 s,
+    # then KILL, each until none is left.
+    ns_empty() { [ -z "$(ip netns pids "$PREFIX$1")" ]; }
+    for ns in tsp tsf; do
+        ip netns pids "$PREFIX$ns" | xargs -r kill 2>/dev/null || true
+        if ! ad_wait 10 ns_empty "$ns"; then
+            ip netns pids "$PREFIX$ns" | xargs -r kill -KILL 2>/dev/null || true
+            ad_wait 10 ns_empty "$ns" || fail "(ae) processes in $ns would not end: $(ip netns pids "$PREFIX$ns" | tr '\n' ' ')"
+        fi
+    done
+    wait "${AE_PIDS[@]}" 2>/dev/null || true
     inns gw ip link del wan2
     for ns in tsp tsf; do ip netns del "$PREFIX$ns"; done
     wait_policy 'desk@' out || { hs_policy; fail "(ae) the removed desktop's user stayed in the policy"; }

@@ -88,6 +88,8 @@ jobs:
       - run: docker run --rm --network host --cap-add NET_ADMIN -v "$PWD/example/parallax.toml:/etc/parallax/parallax.toml:ro" --entrypoint sh parallax:ci -c 'parallax config import --if-empty /etc/parallax/parallax.toml && parallax doctor'
       # Both images together, as docker/compose.yml runs them: Parallax logs its
       # router in to Headscale, which loads the policy and split DNS it's given.
+      # It checks the host's firewall with nft.
+      - run: command -v nft || (sudo apt-get update && sudo apt-get install -y nftables)
       - run: sudo ./tests/integration/compose-smoke.sh
 
   package:

@@ -8,11 +8,14 @@
 # onto the shared volume, which restart Headscale with them. `parallax
 # doctor` must then see it all in place.
 #
-# Needs root, docker with compose, curl and python3; ip_forward=1 and the
-# wireguard module on the host. Parallax runs host-networked, so wg0,
-# tailscale0 and its nftables table land in this machine's own namespace:
-# the test refuses to start if any of them, or a port it needs, is taken, and
-# removes what it made, whatever happens. Nothing in docker/ is written: the
+# Needs root, docker with compose, curl, python3, nft, ip, ss and flock;
+# ip_forward=1 and the wireguard module on the host. Parallax runs
+# host-networked, so wg0, tailscale0, its nftables table and tailscaled's
+# routing rules land in this machine's own namespace: the test refuses to start
+# if any of them, a route into its addresses or a port it needs is there
+# already, and removes what it made once its containers are gone (if they
+# won't go, it leaves everything and says how to recover). One run at a time
+# on a host, by a lock. Nothing in docker/ is written: the
 # configuration and state live in a temporary directory and the project's
 # own volumes.
 #
@@ -34,7 +37,13 @@ HS=$PROJECT-headscale
 LAN_IF=pxsmoke0
 
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
-for t in docker curl python3 ip nft ss; do command -v $t >/dev/null || { echo "missing $t"; exit 2; }; done
+for t in docker curl python3 ip nft ss flock; do command -v $t >/dev/null || { echo "missing $t"; exit 2; }; done
+# Held from the checks below to the end of the cleanup: a second run would pass
+# the same checks, then take down the first one's gateway.
+LOCK=/run/lock/parallax-compose-smoke.lock
+[ -d /run/lock ] || LOCK=/run/parallax-compose-smoke.lock
+exec 9>>"$LOCK"
+flock -n 9 || { echo "another compose-smoke run holds $LOCK; wait for it to finish"; exit 2; }
 docker compose version >/dev/null || { echo "docker compose is missing"; exit 2; }
 for image in "$PARALLAX_IMAGE" "$HEADSCALE_IMAGE"; do
     docker image inspect "$image" >/dev/null 2>&1 || { echo "no image $image; build it first (.github/workflows/ci.yml)"; exit 2; }
@@ -46,9 +55,27 @@ for link in wg0 tailscale0 "$LAN_IF"; do
     ! ip link show "$link" >/dev/null 2>&1 || { echo "$link already exists on this host; is a gateway running?"; exit 2; }
 done
 ! nft list table inet parallax >/dev/null 2>&1 || { echo "table inet parallax already exists on this host; is a gateway running?"; exit 2; }
-# The routing rules the router's tailscaled adds (table 52).
-{ ip rule; ip -6 rule; } 2>/dev/null | grep >/dev/null 'lookup 52' \
-    && { echo "a tailscaled's routing rules (table 52) are on this host; is Tailscale running?"; exit 2; }
+# The routing rules the router's tailscaled adds (table 52), at the
+# priorities it adds them at: the cleanup removes those.
+{ ip rule; ip -6 rule; } 2>/dev/null | grep >/dev/null -E 'lookup 52|^(5210|5230|5250|5270):' \
+    && { echo "a tailscaled's routing rules (table 52, or priorities 5210-5270) are on this host; is Tailscale running?"; exit 2; }
+# Parallax's supernet and mapped network must not be routed anywhere here already.
+ip -4 route show table all | python3 -c '
+import ipaddress, sys
+ours = [ipaddress.ip_network("10.8.0.0/16"), ipaddress.ip_network("198.18.1.0/24")]
+types = {"unicast", "local", "broadcast", "multicast", "throw", "unreachable", "prohibit", "blackhole", "nat", "anycast"}
+bad = []
+for line in sys.stdin:
+    f = line.split()
+    if f and f[0] in types:
+        f = f[1:]
+    if not f or f[0] == "default":
+        continue
+    if any(ipaddress.ip_network(f[0], strict=False).overlaps(n) for n in ours):
+        bad.append(line.strip())
+if bad:
+    print("routes on this host overlap 10.8.0.0/16 or 198.18.1.0/24:", *bad, sep="\n  ")
+    sys.exit(1)' || exit 2
 for port in 8080 8443; do
     [ -z "$(ss -Hltn "sport = :$port")" ] || { echo "TCP port $port is taken on this host"; exit 2; }
 done
@@ -66,7 +93,9 @@ compose() {
     docker compose -p "$PROJECT" --project-directory "$WORK" -f "$ROOT/docker/compose.yml" \
         -f "$WORK/compose.smoke.yml" "$@"
 }
-UP=
+LAN_CREATED= # this run made $LAN_IF
+STARTED=     # this run started containers, so what they make on the host is its own
+UP=          # the project is up
 cleanup() {
     status=$?
     trap '' INT TERM HUP
@@ -76,12 +105,26 @@ cleanup() {
         echo "--- logs"; compose logs --no-color --timestamps
         echo "--- tailscaled (parallax)"; docker exec "$PX" cat /var/log/tailscaled.log 2>/dev/null | tail -40
     fi
-    [ -n "$UP" ] && compose down -v --remove-orphans --timeout 30
-    # Made here, after the checks above found none: a gateway that died
-    # without its teardown leaves them on the host.
-    for link in wg0 tailscale0 "$LAN_IF"; do ip link del "$link" 2>/dev/null; done
-    nft delete table inet parallax 2>/dev/null
-    for v in 4 6; do for pref in 5210 5230 5250 5270; do ip -$v rule del pref $pref 2>/dev/null; done; done
+    if [ -n "$STARTED" ]; then
+        stopped=1
+        if [ -n "$UP" ]; then compose down -v --remove-orphans --timeout 30 || stopped=; fi
+        for c in "$PX" "$HS"; do
+            running=$(docker ps -q --filter "name=^$c\$") && [ -z "$running" ] || stopped=
+        done
+        if [ -z "$stopped" ]; then
+            # A gateway still running needs its interfaces, firewall and files.
+            echo "RECOVER: compose project $PROJECT did not stop; wg0, tailscale0, $LAN_IF, table inet parallax,"
+            echo "  tailscaled's routing rules (priorities 5210-5270) and $WORK are left on the host. Stop it with"
+            echo "  docker compose -p $PROJECT down -v --remove-orphans, then remove them and $WORK."
+            exit "$((status == 0 ? 1 : status))"
+        fi
+        # Made by the containers, after the checks above found none: a
+        # gateway that died without its teardown leaves them on the host.
+        for link in wg0 tailscale0; do ip link del "$link" 2>/dev/null; done
+        nft delete table inet parallax 2>/dev/null
+        for v in 4 6; do for pref in 5210 5230 5250 5270; do ip -$v rule del pref $pref 2>/dev/null; done; done
+    fi
+    [ -n "$LAN_CREATED" ] && ip link del "$LAN_IF"
     rm -rf "$WORK"
     exit "$status"
 }
@@ -113,20 +156,22 @@ services:
 YAML
 # Every bind mount from the temporary directory, none from docker/.
 compose config --format json | python3 -c '
-import json, sys
-work = sys.argv[1]
+import json, os, sys
+work = os.path.realpath(sys.argv[1])
 binds = [v["source"] for s in json.load(sys.stdin)["services"].values()
          for v in s.get("volumes", []) if v["type"] == "bind"]
-bad = [b for b in binds if not b.startswith(work + "/")]
+bad = [b for b in binds if not os.path.realpath(b).startswith(work + os.sep)]
 assert binds and not bad, bad' "$WORK" || fail "the compose project would mount something outside $WORK"
 # The shipped Headscale configuration, reached where Parallax reaches it.
 sed 's|^server_url: .*|server_url: http://127.0.0.1:8080|' "$ROOT/docker/headscale/config.yaml" \
     > "$WORK/headscale/config.yaml"
 grep -q '^server_url: http://127.0.0.1:8080$' "$WORK/headscale/config.yaml" || fail "could not set Headscale's server_url"
 ip link add "$LAN_IF" type dummy
+LAN_CREATED=1
 ip link set "$LAN_IF" up
 
 # 1. Headscale, under the image's entrypoint, answering its API and CLI.
+STARTED=1
 UP=1
 compose up -d headscale
 wait_for 60 curl -sf -m 2 -o /dev/null http://127.0.0.1:8080/health || fail "Headscale did not answer on :8080"
@@ -177,8 +222,9 @@ compose up -d parallax
 px() { docker exec "$PX" parallax "$@"; }
 wait_for 60 px status >/dev/null 2>&1 || fail "Parallax's daemon did not answer"
 docker logs "$PX" 2>&1 | grep >/dev/null "parallax: imported" || fail "the first start did not import parallax.toml"
-docker top "$PX" | grep >/dev/null ' tailscaled --config=/usr/share/parallax/tailscaled.json ' \
-    || { docker top "$PX"; fail "the entrypoint did not start Parallax's own tailscaled"; }
+# After its `tailscaled --cleanup`, which runs beside the daemon's start.
+own_tailscaled() { docker top "$PX" | grep >/dev/null ' tailscaled --config=/usr/share/parallax/tailscaled.json '; }
+wait_for 30 own_tailscaled || { docker top "$PX"; fail "the entrypoint did not start Parallax's own tailscaled"; }
 pass "Parallax starts under its entrypoint with its own tailscaled"
 
 # 3. The DNS settings, which the daemon writes at its start, on the shared
@@ -213,13 +259,15 @@ wait_for 90 routed || { hs_api /api/v1/node; fail "the router's routes were not 
 policy() { hs_api /api/v1/policy | python3 -c 'import json, sys; print(json.load(sys.stdin)["policy"])'; }
 policy_in() { policy 2>/dev/null | grep -F >/dev/null '{"src": ["phone@"], "dst": ["198.18.1.0/24"], "ip": ["*"]}'; }
 wait_for 60 policy_in || { policy || true; fail "Headscale does not have Parallax's policy for the peer"; }
-policy | head -n1 | grep >/dev/null '^// Generated by Parallax' || fail "the policy does not say Parallax wrote it"
+P=$(policy) || fail "could not read Headscale's policy"
+[[ ${P%%$'\n'*} == "// Generated by Parallax"* ]] || fail "the policy does not say Parallax wrote it"
 split_on || { hs_dns || true; fail "Headscale lost the split DNS settings"; }
 pass "a Tailscale peer is a new Headscale user; the daemon logs its router in, advertises and approves its routes, and gives Headscale the policy"
 
 # 5. doctor sees it all in place; headscale status works.
 ok_all() {
-    px doctor > "$WORK/doctor" 2>&1 || true
+    # A FAIL fails it; warnings (exit 0) don't.
+    px doctor > "$WORK/doctor" 2>&1 || return 1
     for check in "headscale" "headscale policy" "headscale dns" "tailscale router"; do
         grep >/dev/null "^ok    $check: " "$WORK/doctor" || return 1
     done
