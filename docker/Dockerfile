@@ -14,7 +14,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --release -p parallax-cli && strip target/release/parallax
 
-FROM alpine:3.21 AS runtime
+FROM alpine:3.24 AS runtime
 # wireguard-tools: wg/wg-quick; nftables: nft; iptables+ipset: fallback backend;
 # iproute2: ip; tailscale: subnet-router node (M2 drives it). DNS is built in.
 RUN apk add --no-cache \
