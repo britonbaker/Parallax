@@ -475,6 +475,52 @@ fn named_hosts_get_what_they_resolved_to() {
 }
 
 #[test]
+fn every_device_of_a_headscale_user_gets_its_peers_grants() {
+    use parallax_core::headscale::{Member, Tailnet};
+    use parallax_core::model::{Peer, TailscalePeer, TransportKind};
+    // Grandma is on Tailscale with the family grant, like sister-phone on
+    // WireGuard, and has logged in a phone and a tablet. A stranger's
+    // laptop is in the same tailnet.
+    let mut cfg = canonical_config();
+    cfg.peers.push(Peer {
+        name: "grandma".into(),
+        grants: vec!["family".into()],
+        log: None,
+        log_dns: None,
+        transport: TransportKind::Tailscale,
+        enabled: true,
+        expires: None,
+        wireguard: None,
+        tailscale: Some(TailscalePeer {
+            user: "grandma".into(),
+        }),
+    });
+    let member = |user_id, user: &str, address: &str| Member {
+        user_id,
+        user: user.into(),
+        address: address.parse().unwrap(),
+    };
+    let tailnet = Tailnet::from([
+        (1, member(4, "grandma", "100.64.0.1")),
+        (2, member(4, "grandma", "100.64.0.2")),
+        (3, member(5, "stranger", "100.64.0.3")),
+    ]);
+    let model = Model::resolve(&cfg, today())
+        .unwrap()
+        .with_tailnet(Some(tailnet));
+    let bundle = generate::generate_all(&model, &fs_with_server_key()).unwrap();
+    let fw = bundle.of_kind(ArtifactKind::Firewall).next().unwrap();
+    check_golden("variants/tailscale-users.nft", &tier_names(&fw.contents));
+    let dns = bundle.of_kind(ArtifactKind::DnsRoutes).next().unwrap();
+    check_golden("variants/tailscale-users-dns.toml", &dns.contents);
+    for text in [&fw.contents, &dns.contents] {
+        assert!(text.contains("100.64.0.1"), "{text}");
+        assert!(text.contains("100.64.0.2"), "{text}");
+        assert!(!text.contains("100.64.0.3"), "{text}");
+    }
+}
+
+#[test]
 fn names_on_the_home_public_ip_are_port_forwards() {
     // A guest with full tunnel and internet: a game server's port and an
     // HTTPS service by name, both behind port forwards on the public IP.

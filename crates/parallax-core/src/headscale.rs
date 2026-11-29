@@ -163,33 +163,7 @@ pub fn nodes(server: &HeadscaleServer, api: &dyn HeadscaleApi) -> Result<Vec<Nod
     nodes
         .nodes
         .into_iter()
-        .map(|n| {
-            let id = id(server, PATH, &n.id)?;
-            // Headscale's IPv4 prefix is configurable; the firewall only
-            // takes Tailscale traffic from the Tailscale range.
-            let address = n
-                .ip_addresses
-                .iter()
-                .filter_map(|a| a.parse::<Ipv4Addr>().ok())
-                .find(|a| TAILSCALE_CGNAT.contains(a));
-            let user_id = n
-                .user
-                .as_ref()
-                .map(|u| self::id(server, PATH, &u.id))
-                .transpose()?;
-            Ok(Node {
-                id,
-                name: n.given_name,
-                user: n.user.map(|u| u.name).unwrap_or_default(),
-                user_id,
-                tags: n.tags,
-                address,
-                online: n.online,
-                node_key: n.node_key,
-                available_routes: n.available_routes,
-                approved_routes: n.approved_routes,
-            })
-        })
+        .map(|n| n.into_node(server, PATH))
         .collect()
 }
 
@@ -221,6 +195,76 @@ pub fn create_user(server: &HeadscaleServer, api: &dyn HeadscaleApi, name: &str)
     let body = post(server, api, PATH, &serde_json::json!({ "name": name }))?;
     let created: Created = parse(server, PATH, &body)?;
     created.user.into_user(server, PATH)
+}
+
+/// The one user called `name`, with how many nodes it has; `None` when
+/// Headscale has no such user. An error when several share the name
+/// (possible with OIDC logins): a peer couldn't tell them apart.
+pub fn existing_user(
+    server: &HeadscaleServer,
+    api: &dyn HeadscaleApi,
+    name: &str,
+) -> Result<Option<(User, usize)>> {
+    let mut found: Vec<User> = users(server, api)?
+        .into_iter()
+        .filter(|u| u.name == name)
+        .collect();
+    let user = match (found.pop(), found.is_empty()) {
+        (None, _) => return Ok(None),
+        (Some(user), true) => user,
+        (Some(_), false) => {
+            return Err(Error::Headscale(format!(
+                "Headscale at {} has {} users called '{name}'; a peer can't tell them apart",
+                server.server_url,
+                found.len() + 1
+            )))
+        }
+    };
+    let count = nodes(server, api)?
+        .iter()
+        .filter(|n| n.user_id == Some(user.id) && n.tags.is_empty())
+        .count();
+    Ok(Some((user, count)))
+}
+
+/// Log a device in as `user`: the login it started from the Tailscale app
+/// (its id, `hskey-authreq-...`, is on the page the app opens) becomes a
+/// node of that user. Returns the node.
+pub fn register(
+    server: &HeadscaleServer,
+    api: &dyn HeadscaleApi,
+    user: &str,
+    auth_id: &str,
+) -> Result<Node> {
+    #[derive(Deserialize)]
+    struct Registered {
+        node: WireNode,
+    }
+    const PATH: &str = "/api/v1/auth/register";
+    let request = serde_json::json!({ "user": user, "authId": auth_id });
+    let body = post(server, api, PATH, &request)?;
+    let registered: Registered = parse(server, PATH, &body)?;
+    registered.node.into_node(server, PATH)
+}
+
+/// The login id in what someone pasted: the id itself, or the address of
+/// the page the Tailscale app opened (`.../register/hskey-authreq-...`).
+pub fn auth_id(pasted: &str) -> std::result::Result<&str, String> {
+    const PREFIX: &str = "hskey-authreq-";
+    let id = pasted
+        .trim()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let random = id.strip_prefix(PREFIX).unwrap_or_default();
+    if random.len() == 24 && random.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(id)
+    } else {
+        Err(format!(
+            "'{pasted}' isn't a Headscale login id: it looks like {PREFIX} and 24 hex digits, on the page the Tailscale app opens"
+        ))
+    }
 }
 
 /// A single-use pre-auth key for `user`, void after `expires` (UTC
@@ -256,6 +300,53 @@ pub fn create_pre_auth_key(
         ))
     })?;
     Ok(Secret::new(created.pre_auth_key.key))
+}
+
+/// How a device logs in as a Tailscale peer's Headscale user: a fresh
+/// single-use pre-auth key, void at the start of `expires` (UTC), for a
+/// computer, and the steps for a phone or TV, whose app signs in through
+/// Headscale's page instead (`parallax peer register`).
+#[derive(Debug)]
+pub struct Login {
+    pub key: Secret,
+    pub expires: crate::date::Date,
+}
+
+/// A new [`Login`] for `user`, which must exist. The key works until the
+/// end of the next day (UTC), as the subnet router's does.
+pub fn login(
+    server: &HeadscaleServer,
+    api: &dyn HeadscaleApi,
+    user: &str,
+    today: crate::date::Date,
+) -> Result<Login> {
+    let Some((found, _)) = existing_user(server, api, user)? else {
+        return Err(Error::Headscale(format!(
+            "Headscale at {} has no user '{user}'; add the peer again to create it",
+            server.server_url
+        )));
+    };
+    let expires = crate::date::Date::from_unix_days(today.to_unix_days() + 2);
+    let key = create_pre_auth_key(server, api, found.id, expires)?;
+    Ok(Login { key, expires })
+}
+
+impl Login {
+    /// What `parallax export` prints for `peer`, Headscale user `user`.
+    /// It holds the key: shown once, never stored.
+    pub fn instructions(&self, server: &HeadscaleServer, peer: &str, user: &str) -> String {
+        let url = server.server_url.trim_end_matches('/');
+        format!(
+            "# Tailscale login for peer '{peer}' (Headscale user {user}).\n\
+             # On a computer: run this once. The key logs in one device, until {} 00:00 UTC.\n\
+             tailscale up --login-server {url} --auth-key {}\n\
+             # On a phone or TV: in the Tailscale app, use the custom server {url} and\n\
+             # sign in. Then approve the login with the id on the page it opens:\n\
+             #   parallax peer register {peer} <id>\n",
+            self.expires,
+            self.key.expose()
+        )
+    }
 }
 
 /// Approve exactly `routes` for node `id`; any other approved route is
@@ -451,6 +542,35 @@ struct WireNode {
     tags: Vec<String>,
     #[serde(default)]
     online: bool,
+}
+
+impl WireNode {
+    fn into_node(self, server: &HeadscaleServer, path: &str) -> Result<Node> {
+        let user_id = self
+            .user
+            .as_ref()
+            .map(|u| id(server, path, &u.id))
+            .transpose()?;
+        // Headscale's IPv4 prefix is configurable; the firewall only takes
+        // Tailscale traffic from the Tailscale range.
+        let address = self
+            .ip_addresses
+            .iter()
+            .filter_map(|a| a.parse::<Ipv4Addr>().ok())
+            .find(|a| TAILSCALE_CGNAT.contains(a));
+        Ok(Node {
+            id: id(server, path, &self.id)?,
+            name: self.given_name,
+            user: self.user.map(|u| u.name).unwrap_or_default(),
+            user_id,
+            tags: self.tags,
+            address,
+            online: self.online,
+            node_key: self.node_key,
+            available_routes: self.available_routes,
+            approved_routes: self.approved_routes,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -819,6 +939,93 @@ mod tests {
             panic!("not a warning");
         };
         assert!(w.contains("2 Headscale users are called 'sister'"), "{w}");
+    }
+
+    #[test]
+    fn an_existing_user_comes_with_its_device_count() {
+        let api = answering();
+        let (user, nodes) = existing_user(&server(), &api, "sister").unwrap().unwrap();
+        assert_eq!((user.id, nodes), (1, 1));
+        assert!(existing_user(&server(), &api, "brother").unwrap().is_none());
+        let users = r#"{"users":[{"id":"1","name":"sister"},{"id":"2","name":"sister"}]}"#;
+        let api = answering().reply("/api/v1/user", 200, users);
+        let e = existing_user(&server(), &api, "sister")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("has 2 users called 'sister'"), "{e}");
+    }
+
+    /// The node in [`NODES`], as Headscale answers a registration.
+    fn registered() -> String {
+        let node = NODES
+            .strip_prefix(r#"{"nodes":["#)
+            .and_then(|n| n.strip_suffix("]}"))
+            .unwrap();
+        format!(r#"{{"node":{node}}}"#)
+    }
+
+    #[test]
+    fn a_login_from_the_app_becomes_a_node_of_the_user() {
+        let api = FakeHeadscale::new().reply("POST /api/v1/auth/register", 200, &registered());
+        let id = "hskey-authreq-0123456789abcdef01234567";
+        let node = register(&server(), &api, "sister", id).unwrap();
+        assert_eq!((node.id, node.user_id), (1, Some(1)));
+        let posted = api.posted.borrow();
+        let body: serde_json::Value = serde_json::from_str(&posted[0].1).unwrap();
+        assert_eq!(posted[0].0, "/api/v1/auth/register");
+        assert_eq!(body, serde_json::json!({ "user": "sister", "authId": id }));
+    }
+
+    #[test]
+    fn a_login_id_is_found_in_the_page_address() {
+        let id = "hskey-authreq-0123456789abcdef01234567";
+        assert_eq!(auth_id(id), Ok(id));
+        let page = format!("https://headscale.mydomain.com/register/{id}");
+        assert_eq!(auth_id(&page), Ok(id));
+        assert_eq!(auth_id(&format!(" {page}/ ")), Ok(id));
+        for bad in [
+            "",
+            "hskey-authreq-short",
+            "hskey-auth-0123456789abcdef01234567",
+            "hskey-authreq-0123456789abcdef0123456z",
+        ] {
+            assert!(auth_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_login_is_a_fresh_single_use_key_for_the_user() {
+        const KEY: &str = r#"{"preAuthKey":{"id":"9","key":"hskey-auth-test-0123456789"}}"#;
+        let api = answering().reply("POST /api/v1/preauthkey", 200, KEY);
+        let today = crate::testing::today();
+        let login = login(&server(), &api, "sister", today).unwrap();
+        assert_eq!(login.expires.to_unix_days(), today.to_unix_days() + 2);
+        let posted = api.posted.borrow();
+        let body: serde_json::Value = serde_json::from_str(&posted[0].1).unwrap();
+        assert_eq!(body["user"], "1");
+        assert_eq!(body["reusable"], false);
+        let text = login.instructions(&server(), "sister-tablet", "sister");
+        assert!(
+            text.contains("tailscale up --login-server https://headscale.mydomain.com --auth-key hskey-auth-test-0123456789"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("until {} 00:00 UTC", login.expires)),
+            "{text}"
+        );
+        assert!(
+            text.contains("parallax peer register sister-tablet <id>"),
+            "{text}"
+        );
+        assert!(
+            !format!("{login:?}").contains("hskey-auth-test"),
+            "the key is redacted"
+        );
+
+        let e = super::login(&server(), &answering(), "brother", today)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("has no user 'brother'"), "{e}");
     }
 
     #[test]

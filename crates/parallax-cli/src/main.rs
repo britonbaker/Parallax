@@ -280,9 +280,25 @@ enum PeerCommand {
         /// Platform flavour of the printed config.
         #[arg(long, default_value = "linux")]
         platform: Platform,
+        /// Tailscale: the Headscale user it is (default: its name). Every
+        /// device that user logs in gets its grants. Parallax creates it.
+        #[arg(long)]
+        user: Option<String>,
+        /// Tailscale: the Headscale user exists already, and its devices
+        /// get this peer's grants.
+        #[arg(long)]
+        existing: bool,
     },
-    /// Remove a peer from the configuration.
+    /// Remove a peer from the configuration. A Tailscale peer's Headscale
+    /// user and its devices stay in Headscale, without its grants.
     Remove { name: String },
+    /// Log a device in as a Tailscale peer: approve the login its Tailscale
+    /// app started, by the id on the page the app opens.
+    Register {
+        peer: String,
+        /// The login id (`hskey-authreq-...`) or the page's address.
+        id: String,
+    },
     /// Show peers, their addresses and what they can reach.
     Show { name: Option<String> },
     /// Change which grants a peer has. Its address stays, and so does its
@@ -1668,11 +1684,98 @@ fn run() -> anyhow::Result<()> {
             let (config, learned) = ctx.load_for_generation()?;
             let model = model_for(&config, today(), &learned)?;
             let p = model.peer(&peer)?;
+            if let (TransportKind::Tailscale, Some(t)) = (p.transport, &p.tailscale) {
+                let api = headscale::Api::new(&config.server, ctx.config_files());
+                let server = &config.server.headscale;
+                let login = parallax_core::headscale::login(server, &api, &t.user, today())?;
+                eoutln!("the key below is shown once and not stored");
+                out!("{}", login.instructions(server, &p.name, &t.user))?;
+                return Ok(());
+            }
             let export = transport::by_kind(p.transport).export(&model, p, platform)?;
             print_export(&export)?;
         }
     }
     Ok(())
+}
+
+/// `peer add --transport tailscale`: the peer is a Headscale user. The
+/// configuration with it must validate before Headscale is touched; then
+/// the user is created, or, with `existing`, taken as it is. A user that
+/// already exists is never taken without `existing`, so a typo can't give
+/// someone else's devices these grants.
+fn add_tailscale_peer(
+    ctx: &Ctx,
+    name: &str,
+    grants: &[String],
+    user: Option<String>,
+    existing: bool,
+    expires: Option<Date>,
+) -> anyhow::Result<()> {
+    let opts = ProvisionOptions {
+        expires,
+        user,
+        ..ProvisionOptions::default()
+    };
+    let config = ctx.load()?;
+    let peer = transport::by_kind(TransportKind::Tailscale).provision(
+        &resolve(&config)?,
+        grants,
+        name,
+        &OsKeyGenerator,
+        &opts,
+    )?;
+    let mut with_peer = config.clone();
+    with_peer.peers.push(peer.clone());
+    resolve(&with_peer)?;
+    let user = peer.tailscale.as_ref().map_or(name, |t| t.user.as_str());
+
+    let api = headscale::Api::new(&config.server, ctx.config_files());
+    let server = &config.server.headscale;
+    match (parallax_core::headscale::existing_user(server, &api, user)?, existing) {
+        (Some((_, nodes)), false) => bail!(
+            "Headscale at {} already has a user '{user}' with {nodes} device(s); pass --existing to give it this peer's grants, or --user to pick another name",
+            server.server_url
+        ),
+        (None, true) => bail!(
+            "Headscale at {} has no user '{user}'; leave out --existing to create it",
+            server.server_url
+        ),
+        (Some((_, nodes)), true) => {
+            eoutln!("Headscale user '{user}' exists with {nodes} device(s); they get this peer's grants")
+        }
+        (None, false) => {
+            parallax_core::headscale::create_user(server, &api, user)?;
+            eoutln!("created Headscale user '{user}'");
+        }
+    }
+
+    let ((), saved) = ctx.update(|config| {
+        if config.peer(name).is_some() {
+            bail!("a peer named '{name}' already exists");
+        }
+        config.peers.push(peer.clone());
+        Ok(())
+    })?;
+    eoutln!(
+        "added peer '{name}' (grants {}, tailscale, Headscale user {user})",
+        if grants.is_empty() {
+            "none".to_string()
+        } else {
+            grants.join(",")
+        }
+    );
+    match parallax_core::headscale::login(server, &api, user, today()) {
+        Ok(login) => {
+            eoutln!("the key below is shown once and not stored; `parallax export {name}` makes another");
+            out!("{}", login.instructions(server, name, user))?;
+        }
+        Err(e) => eoutln!("warning: no login key yet ({e}); `parallax export {name}` asks again"),
+    }
+    report(
+        saved,
+        "run `parallax apply` to give its devices their grants",
+    )
 }
 
 fn doctor(ctx: &Ctx) -> anyhow::Result<()> {
@@ -2335,7 +2438,18 @@ fn peer_command(ctx: &Ctx, command: PeerCommand) -> anyhow::Result<()> {
             preshared_key,
             expires,
             platform,
+            user,
+            existing,
         } => {
+            if kind == TransportKind::Tailscale {
+                if dns.is_some() || allowed_ips.is_some() || keep_private_key || preshared_key {
+                    bail!("--dns, --allowed-ips, --keep-private-key and --preshared-key are for WireGuard peers; a Tailscale device gets its settings from Headscale");
+                }
+                return add_tailscale_peer(ctx, &name, &grants, user, existing, expires);
+            }
+            if user.is_some() || existing {
+                bail!("--user and --existing are for Tailscale peers (--transport tailscale)");
+            }
             // For the export: a grant by name reaches what it resolved to.
             let (_, learned) = ctx.load_for_generation()?;
             let ((peer, export), saved) = ctx.update(|config| {
@@ -2345,6 +2459,7 @@ fn peer_command(ctx: &Ctx, command: PeerCommand) -> anyhow::Result<()> {
                     retain_private_key: keep_private_key,
                     preshared_key,
                     expires,
+                    user: None,
                 };
                 let mut peer = tr.provision(&model, &grants, &name, &OsKeyGenerator, &opts)?;
                 if let Some(w) = peer.wireguard.as_mut() {
@@ -2391,16 +2506,45 @@ fn peer_command(ctx: &Ctx, command: PeerCommand) -> anyhow::Result<()> {
             report(saved, "run `parallax apply` to let the gateway accept it")?;
         }
         PeerCommand::Remove { name } => {
-            let ((), saved) = ctx.update(|config| {
-                let before = config.peers.len();
-                config.peers.retain(|p| p.name != name);
-                if config.peers.len() == before {
+            let (removed_user, saved) = ctx.update(|config| {
+                let Some(at) = config.peers.iter().position(|p| p.name == name) else {
                     bail!("peer '{name}' not found");
-                }
-                Ok(())
+                };
+                Ok(config.peers.remove(at).tailscale.map(|t| t.user))
             })?;
             outln!("removed peer '{name}'")?;
+            if let Some(user) = removed_user {
+                eoutln!(
+                    "Headscale user '{user}' and its devices stay in Headscale, without this peer's grants; to remove them, use `headscale nodes delete` and `headscale users destroy`"
+                );
+            }
             report(saved, "run `parallax apply` to revoke it on the gateway")?;
+        }
+        PeerCommand::Register { peer, id } => {
+            let id = parallax_core::headscale::auth_id(&id).map_err(|e| anyhow!("{e}"))?;
+            let config = ctx.load()?;
+            let p = config
+                .peer(&peer)
+                .ok_or_else(|| anyhow!("peer '{peer}' not found"))?;
+            let user = match (&p.transport, &p.tailscale) {
+                (TransportKind::Tailscale, Some(t)) => t.user.as_str(),
+                _ => bail!("peer '{peer}' is on WireGuard; only Tailscale peers log devices in"),
+            };
+            let api = headscale::Api::new(&config.server, ctx.config_files());
+            let node =
+                parallax_core::headscale::register(&config.server.headscale, &api, user, id)?;
+            let address = node
+                .address
+                .map_or("no IPv4 address yet".into(), |a| a.to_string());
+            outln!(
+                "logged {} in as Headscale user {user} (peer '{peer}'): node {}, {address}",
+                node.name,
+                node.id
+            )?;
+            eoutln!(
+                "it gets the peer's grants within {} seconds, once the daemon sees it",
+                parallax_core::headscale::POLL_SECONDS
+            );
         }
         PeerCommand::Grants { peer, change } => peer_grants(ctx, &peer, change)?,
         PeerCommand::Show { name } => {

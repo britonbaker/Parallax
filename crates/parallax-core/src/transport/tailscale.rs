@@ -9,7 +9,7 @@ use ipnet::Ipv4Net;
 use super::{ProvisionOptions, Transport};
 use crate::generate::{Artifact, Export};
 use crate::io::{FileSystem, KeyGenerator, System};
-use crate::model::{Peer, Platform, ServerConfig, TransportKind};
+use crate::model::{Peer, Platform, ServerConfig, TailscalePeer, TransportKind};
 use crate::tier::Tier;
 use crate::validate::Model;
 use crate::{Error, Result, TAILSCALE_CGNAT};
@@ -62,17 +62,38 @@ impl Transport for TailscaleTransport {
         members
     }
 
+    /// The peer only: creating its Headscale user is the caller's, after
+    /// the configuration with it validates.
     fn provision(
         &self,
-        _model: &Model<'_>,
-        _grants: &[String],
-        _name: &str,
+        model: &Model<'_>,
+        grants: &[String],
+        name: &str,
         _keys: &dyn KeyGenerator,
-        _opts: &ProvisionOptions,
+        opts: &ProvisionOptions,
     ) -> Result<Peer> {
-        Err(Error::NotImplemented(
-            "Tailscale peers are provisioned through Headscale in M2",
-        ))
+        if model.config().peer(name).is_some() {
+            return Err(Error::Malformed {
+                what: "peer",
+                detail: format!("a peer named '{name}' already exists"),
+            });
+        }
+        for g in grants {
+            model.grant(g)?;
+        }
+        Ok(Peer {
+            name: name.to_string(),
+            grants: grants.to_vec(),
+            log: None,
+            log_dns: None,
+            transport: TransportKind::Tailscale,
+            enabled: true,
+            expires: opts.expires,
+            wireguard: None,
+            tailscale: Some(TailscalePeer {
+                user: opts.user.clone().unwrap_or_else(|| name.to_string()),
+            }),
+        })
     }
 
     fn generate(&self, _model: &Model<'_>, _fs: &dyn FileSystem) -> Result<Vec<Artifact>> {
@@ -82,7 +103,7 @@ impl Transport for TailscaleTransport {
 
     fn export(&self, _model: &Model<'_>, _peer: &Peer, _platform: Platform) -> Result<Export> {
         Err(Error::NotImplemented(
-            "Tailscale export (preauth key + login instructions) arrives in M2",
+            "a Tailscale login needs a pre-auth key from Headscale: `parallax export` asks for one (headscale::login)",
         ))
     }
 
@@ -104,7 +125,6 @@ mod tests {
 
     use super::*;
     use crate::headscale::{Member, Tailnet};
-    use crate::model::TailscalePeer;
     use crate::testing::{canonical_config, today};
 
     const PHONE: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
