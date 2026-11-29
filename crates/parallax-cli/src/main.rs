@@ -2580,10 +2580,14 @@ fn peer_command(ctx: &Ctx, command: PeerCommand) -> anyhow::Result<()> {
                 node.name,
                 node.id
             )?;
-            eoutln!(
-                "it gets the peer's grants within {} seconds, once the daemon sees it",
-                parallax_core::headscale::POLL_SECONDS
-            );
+            if p.is_active(today()) {
+                eoutln!(
+                    "it gets the peer's grants within {} seconds, once the daemon sees it",
+                    parallax_core::headscale::POLL_SECONDS
+                );
+            } else {
+                eoutln!("peer '{peer}' is disabled or expired: the device gets its grants only once the peer is active again");
+            }
         }
         PeerCommand::Grants { peer, change } => peer_grants(ctx, &peer, change)?,
         PeerCommand::Show { name } => {

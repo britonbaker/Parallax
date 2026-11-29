@@ -1443,7 +1443,7 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a))' "$1"
     hs_api DELETE "/api/v1/node/$NODE" >/dev/null || fail "(u) could not delete the tablet"
     wait_set "$NODE_IP" out || fail "(u) a deleted node kept its peer's access"
     in_set "$LAPTOP_IP" || fail "(u) deleting the tablet took the laptop's access too"
-    # Back to one device of the user (the phone in (w)), none of the stranger's.
+    # Neither the laptop nor the stranger's device stays for the sections below.
     for n in "$LAPTOP" "$STRANGER_NODE"; do
         hs_api DELETE "/api/v1/node/$n" >/dev/null || fail "(u) could not delete node $n"
     done

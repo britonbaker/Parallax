@@ -38,13 +38,14 @@ the node id copied from Headscale.
 - **Removing a peer only takes its grants away.** Parallax never deletes a
   Headscale user or node; the operator does, with Headscale's own commands.
 - **Storage.** Migration 0009 adds `tailscale_user`; an existing Tailscale
-  peer becomes the user of its own name. The node id and address columns
+  peer becomes the user of its own name, disabled: its name was only a
+  label, and a Headscale user of that name may be someone else. The node id and address columns
   stay, always empty, rather than rebuilding `peers` under the tables that
   refer to it. Configuration files with `node_id` or `address` are refused
   as unknown fields.
 - The daemon protocol carries each node's user (protocol 9). Apply ordering
-  keys Tailscale addresses by node id, as before, so an address that moves to
-  another node is caught.
+  keys Tailscale addresses by node, its user and the Headscale, so an address
+  that moves to another node, user or Headscale is caught.
 
 ## Consequences
 
