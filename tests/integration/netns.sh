@@ -2061,7 +2061,8 @@ JSON
             --auth-key=file:/dev/stdin --hostname="$name" "$@" >/dev/null 2>&1 \
             || { tail -20 "$HS/$name.log"; fail "(ad) $name did not log in"; }
     }
-    ts_device tsc phone-laptop "$PHONE_USER" http://10.114.0.1:18080 --ssh
+    # --accept-routes: its resolver reaches Parallax's DNS server through them.
+    ts_device tsc phone-laptop "$PHONE_USER" http://10.114.0.1:18080 --ssh --accept-routes
     ts_device tsc outsider "$HS_USER" http://10.114.0.1:18080
     read -r PL_NODE PL_IP < <(node_ip phone-laptop)
     read -r OUT_NODE OUT_IP < <(node_ip outsider)
@@ -2139,9 +2140,21 @@ print(" ".join(sorted(out)))'
     HOME_ANS=$(inns tsc dig +short +time=2 +tries=1 @10.8.0.1 immich.mydomain.com || true)
     [ -n "$HOME_ANS" ] || fail "(ad) the phone no longer resolves the home name through Parallax's DNS server"
     # And through Tailscale's own resolver, which has MagicDNS and the split
-    # DNS Parallax gives Headscale side by side.
-    ad_wait 20 eval '[ "$(mdns phone immich.mydomain.com)" = "$HOME_ANS" ]' \
-        || fail "(ad) the phone's Tailscale resolver does not send the home name to Parallax's DNS server ('$(mdns phone immich.mydomain.com)')"
+    # DNS Parallax gives Headscale side by side: the device is told both, and
+    # the laptop (which takes Headscale's DNS settings) gets the home name.
+    split_route() { # socket dir -> the resolvers its netmap gives mydomain.com
+        { inns tsc "$TAILSCALE" --socket="$HS/$1/sock" debug netmap 2>/dev/null || true; } | python3 -c '
+import json, sys
+try:
+    dns = json.load(sys.stdin).get("DNS") or {}
+except ValueError:
+    sys.exit(2)
+routes = dns.get("Routes") or {}
+print(" ".join(r.get("Addr", "") for r in routes.get("mydomain.com.") or routes.get("mydomain.com") or []))'
+    }
+    [ "$(split_route phone)" = 10.8.0.1 ] || fail "(ad) the phone's netmap lacks the split DNS route to Parallax's DNS server ('$(split_route phone)')"
+    ad_wait 30 eval '[ "$(mdns phone-laptop immich.mydomain.com)" = "$HOME_ANS" ]' \
+        || fail "(ad) the laptop's Tailscale resolver does not send the home name to Parallax's DNS server ('$(mdns phone-laptop immich.mydomain.com)')"
     inns gw $P doctor > "$WORK/doctor-features" 2>&1 || true
     grep -q "^ok    headscale features: .*MagicDNS names under ts.mydomain.com, certificates off.*, Taildrop on" "$WORK/doctor-features" \
         || { cat "$WORK/doctor-features"; fail "(ad) doctor does not report Headscale's Tailscale features"; }
