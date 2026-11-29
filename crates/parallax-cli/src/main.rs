@@ -202,7 +202,8 @@ enum Command {
         #[command(subcommand)]
         command: HeadscaleCommand,
     },
-    /// Render a peer's client config for a platform.
+    /// Render a peer's client config for a platform; for a Tailscale peer, a
+    /// fresh login key.
     Export {
         peer: String,
         #[arg(long, default_value = "linux")]
@@ -219,7 +220,7 @@ struct OutArgs {
 
 #[derive(Subcommand)]
 enum HeadscaleCommand {
-    /// Show Headscale's version, users and nodes, and which peer each node is.
+    /// Show Headscale's version, users and nodes, and which peer each user is.
     Status,
 }
 
@@ -251,7 +252,9 @@ enum ConfigCommand {
 
 #[derive(Subcommand)]
 enum PeerCommand {
-    /// Add a peer: allocates an address, generates keys, prints the one-time client config.
+    /// Add a peer: allocates an address, generates keys, prints the one-time
+    /// client config. On Tailscale: creates its Headscale user and prints a
+    /// login key.
     Add {
         name: String,
         /// A grant it gets (repeat, or separate with commas). Without any,
