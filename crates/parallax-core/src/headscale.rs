@@ -954,6 +954,111 @@ pub fn check_dns(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
     }
 }
 
+/// A scalar of the YAML `GET /api/v1/config` returns, at `path`
+/// (`["dns", "base_domain"]`), unquoted. Headscale's own rendering, two
+/// spaces an indent, as [`DnsSettings::from_config`] reads it.
+fn config_scalar(yaml: &str, path: &[&str]) -> Option<String> {
+    let mut above: Vec<(usize, String)> = Vec::new();
+    for line in yaml.lines() {
+        let text = line.trim_end();
+        let content = text.trim_start();
+        if content.is_empty() || content.starts_with('#') || content.starts_with("- ") {
+            continue;
+        }
+        let indent = text.len() - content.len();
+        while above.last().is_some_and(|(i, _)| *i >= indent) {
+            above.pop();
+        }
+        let Some((key, value)) = content.split_once(':') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if value.is_empty() {
+            above.push((indent, key.to_string()));
+            continue;
+        }
+        let here = above.iter().map(|(_, k)| k.as_str()).chain([key]);
+        if here.eq(path.iter().copied()) {
+            return Some(value.trim_matches('"').trim_matches('\'').to_string());
+        }
+    }
+    None
+}
+
+/// `parallax doctor`: the Tailscale features Headscale's own configuration
+/// turns on (ADR 0018): MagicDNS names, `tailscale cert` and HTTPS
+/// `tailscale serve`, Taildrop. Parallax takes none of them away; they're
+/// the operator's to turn on. Warns only when MagicDNS names would clash
+/// with a network's zone. Only asked while a peer is on Tailscale.
+pub fn check_features(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
+    let config = model.config();
+    let server = &config.server.headscale;
+    const PATH: &str = "/api/v1/config?docs=false";
+    let outcome = if !needed(config) {
+        Outcome::Ok("not asked: no peer is on Tailscale".into())
+    } else {
+        match get(server, api, PATH) {
+            Err(e) => Outcome::Warn(e.to_string()),
+            Ok(yaml) => {
+                let on = |path: &[&str]| config_scalar(&yaml, path).as_deref() == Some("true");
+                let magic = on(&["dns", "magic_dns"]);
+                let base = config_scalar(&yaml, &["dns", "base_domain"])
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let mut said = vec![if magic {
+                    format!("MagicDNS names under {base}")
+                } else {
+                    "MagicDNS off".to_string()
+                }];
+                said.push(if on(&["dns", "certificates", "enabled"]) {
+                    "certificates on (tailscale cert, HTTPS tailscale serve)".to_string()
+                } else {
+                    "certificates off (dns.certificates in Headscale's configuration)".to_string()
+                });
+                said.push(if on(&["taildrop", "enabled"]) {
+                    "Taildrop on".to_string()
+                } else {
+                    "Taildrop off".to_string()
+                });
+                // A zone that is the MagicDNS domain, or inside it, takes
+                // names from MagicDNS on devices (the longer suffix wins).
+                // MagicDNS inside a zone is fine: its names win there.
+                let clashes: Vec<&str> = if magic && !base.is_empty() {
+                    model
+                        .zones()
+                        .into_iter()
+                        .map(|(z, _)| z)
+                        .filter(|z| {
+                            let z = z.to_ascii_lowercase();
+                            z == base || z.ends_with(&format!(".{base}"))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if clashes.is_empty() {
+                    Outcome::Ok(format!(
+                        "Headscale at {}: {}",
+                        server.server_url,
+                        said.join(", ")
+                    ))
+                } else {
+                    Outcome::Warn(format!(
+                        "Headscale at {} puts MagicDNS names under {base}, and network zones {} are that domain or inside it: on Tailscale devices one hides the other. Give dns.base_domain a name of its own (a subdomain of a zone is fine). It has {}",
+                        server.server_url,
+                        clashes.join(", "),
+                        said.join(", ")
+                    ))
+                }
+            }
+        }
+    };
+    Check {
+        name: "headscale features".into(),
+        outcome,
+    }
+}
+
 /// Fields of Headscale's replies that Parallax reads. Unknown fields are
 /// ignored, unlike in the configuration: Headscale adds fields between
 /// releases, and that must not stop the gateway.
@@ -1348,6 +1453,15 @@ mod tests {
         assert!(same_access(&before, &Tailnet::from([(1, phone.clone())])));
         assert!(!same_access(&before, &renamed), "a user renamed");
         assert!(!same_access(&before, &Tailnet::new()));
+        // A route its user's devices may reach (ADR 0018).
+        let mut router = member(4, "grandma", a);
+        router.routes = vec!["192.168.50.0/24".parse().unwrap()];
+        let routed = Tailnet::from([(1, router)]);
+        assert!(!same_access(&before, &routed), "a route served");
+        assert_eq!(
+            changes(Some(&before), &routed),
+            vec!["Headscale node 1 of user grandma serves routes 192.168.50.0/24 (was none)"]
+        );
         assert_eq!(
             changes(
                 Some(&Tailnet::from([(1, member(4, "grandma", a))])),
@@ -1606,6 +1720,52 @@ mod tests {
         assert_eq!(dns.global, vec!["10.8.0.1".to_string()]);
         assert!(dns.split.is_empty());
         assert_eq!(DnsSettings::from_config("log:\n  level: info\n"), None);
+    }
+
+    #[test]
+    fn reads_scalars_of_the_running_config() {
+        let yaml = format!("{RUNNING}taildrop:\n  enabled: true\n");
+        assert_eq!(
+            config_scalar(&yaml, &["dns", "base_domain"]).as_deref(),
+            Some("ts.example.net")
+        );
+        assert_eq!(
+            config_scalar(&yaml, &["taildrop", "enabled"]).as_deref(),
+            Some("true")
+        );
+        assert_eq!(config_scalar(&yaml, &["log", "enabled"]), None);
+        // A key of the same name elsewhere isn't it.
+        assert_eq!(config_scalar(&yaml, &["level"]), None);
+    }
+
+    #[test]
+    fn doctor_names_the_tailscale_features_and_warns_on_a_magicdns_clash() {
+        let config = with_user("sister");
+        let model = crate::Model::resolve(&config, crate::testing::today()).unwrap();
+        let with = |yaml: &str| FakeHeadscale::new().reply("/api/v1/config?docs=false", 200, yaml);
+        let features = "dns:\n  magic_dns: true\n  base_domain: ts.mydomain.com\n  certificates:\n    enabled: true\n    zone: \"\"\ntaildrop:\n  enabled: true\n";
+        // Below the scenario's zone mydomain.com: MagicDNS wins there.
+        let Outcome::Ok(ok) = check_features(&model, &with(features)).outcome else {
+            panic!()
+        };
+        assert!(ok.contains("MagicDNS names under ts.mydomain.com"), "{ok}");
+        assert!(ok.contains("certificates on"), "{ok}");
+        assert!(ok.contains("Taildrop on"), "{ok}");
+        let same = features.replace("ts.mydomain.com", "mydomain.com");
+        let Outcome::Warn(w) = check_features(&model, &with(&same)).outcome else {
+            panic!()
+        };
+        assert!(w.contains("network zones mydomain.com"), "{w}");
+        let off = "dns:\n  magic_dns: false\n  base_domain: mydomain.com\n  certificates:\n    enabled: false\ntaildrop:\n  enabled: false\n";
+        let Outcome::Ok(ok) = check_features(&model, &with(off)).outcome else {
+            panic!()
+        };
+        assert!(
+            ok.contains("MagicDNS off")
+                && ok.contains("certificates off")
+                && ok.contains("Taildrop off"),
+            "{ok}"
+        );
     }
 
     #[test]

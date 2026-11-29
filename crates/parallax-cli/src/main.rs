@@ -1993,6 +1993,7 @@ fn doctor(ctx: &Ctx) -> anyhow::Result<()> {
         if let Ok(model) = model_for(config, today(), learned) {
             checks.push(parallax_core::headscale::check_policy(&model, &api));
             checks.push(parallax_core::headscale::check_dns(&model, &api));
+            checks.push(parallax_core::headscale::check_features(&model, &api));
         }
     }
     let mut failed = 0;
