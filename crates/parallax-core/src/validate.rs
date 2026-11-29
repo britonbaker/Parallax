@@ -699,6 +699,13 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
         ("server.proxy.listen", server.proxy.listen),
     ] {
         let Some(listen) = listen else { continue };
+        // The firewall leaves the Tailscale range to Tailscale (ADR 0018),
+        // and the policy opens these addresses to every Tailscale device.
+        if TAILSCALE_CGNAT.contains(&listen) {
+            errors.push(format!(
+                "{what} {listen} is in the Tailscale range {TAILSCALE_CGNAT}, which Parallax leaves to Tailscale; use one of the gateway's own addresses outside it"
+            ));
+        }
         for n in &config.networks {
             if n.mapped_to.is_some_and(|v| v.contains(&listen)) {
                 errors.push(format!(
@@ -1430,6 +1437,22 @@ mod tests {
         assert!(has(&e, &inside("server.proxy.listen")), "{e:?}");
         let e = errors_of(|c| c.server.dns.listen = Some(host));
         assert!(has(&e, &inside("server.dns.listen")), "{e:?}");
+        // Not in the Tailscale range, which the firewall leaves to Tailscale
+        // (ADR 0018).
+        let tailnet: Ipv4Addr = "100.64.0.5".parse().unwrap();
+        let e = errors_of(|c| c.server.dns.listen = Some(tailnet));
+        assert!(
+            has(&e, "server.dns.listen 100.64.0.5 is in the Tailscale range"),
+            "{e:?}"
+        );
+        let e = errors_of(|c| c.server.proxy.listen = Some(tailnet));
+        assert!(
+            has(
+                &e,
+                "server.proxy.listen 100.64.0.5 is in the Tailscale range"
+            ),
+            "{e:?}"
+        );
         // Inside the supernet is fine, unless a peer holds the address.
         assert!(
             errors_of(|c| c.server.proxy.listen = Some("10.8.2.9".parse().unwrap())).is_empty()

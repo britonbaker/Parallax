@@ -1765,13 +1765,23 @@ fn run() -> anyhow::Result<()> {
             let (config, learned) = ctx.load_for_generation()?;
             let model = model_for(&config, today(), &learned)?;
             print_warnings(&model.name_problems());
-            for p in generate::headscale::own_routes(&model).1 {
+            let api = headscale::Api::new(&config.server, ctx.config_files());
+            let server = &config.server.headscale;
+            // With Headscale's nodes, also the routes a node outside the
+            // peers' serves too; without, what the model alone says.
+            let left_out = match parallax_core::headscale::users(server, &api)
+                .and_then(|users| Ok((parallax_core::headscale::nodes(server, &api)?, users)))
+            {
+                Ok((nodes, users)) => {
+                    parallax_core::headscale::left_out_routes(&model, &nodes, &users)
+                }
+                Err(_) => generate::headscale::own_routes(&model).1,
+            };
+            for p in left_out {
                 eoutln!("warning: left out of the policy: {p}");
             }
             let wanted = generate::headscale::policy(&model);
             out!("{wanted}")?;
-            let api = headscale::Api::new(&config.server, ctx.config_files());
-            let server = &config.server.headscale;
             let state = if take_over {
                 // The policy follows the firewall, never ahead of it: with a
                 // daemon, only while its last apply (of this configuration) worked.

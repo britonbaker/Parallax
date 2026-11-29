@@ -92,6 +92,10 @@ pub enum Ct {
 pub enum Action {
     Accept,
     Drop,
+    /// Leave the packet to the host's own rules: nftables accepts it in
+    /// Parallax's table (other tables still see it), iptables returns from
+    /// Parallax's chain (an ACCEPT there would skip the host's INPUT rules).
+    Pass,
     /// Rewrite the destination to one address and port.
     Dnat {
         to: SocketAddrV4,
@@ -541,7 +545,7 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
     rs.rules.push(own_tailnet(
         Rule::new(
             Chain::Input,
-            Action::Accept,
+            Action::Pass,
             "this node's own tailnet address: Tailscale's policy decides",
         )
         .dst6(TAILSCALE_ULA),
@@ -571,7 +575,7 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
     rs.rules.push(own_tailnet(
         Rule::new(
             Chain::Input,
-            Action::Accept,
+            Action::Pass,
             "this node's own tailnet address: Tailscale's policy decides",
         )
         .dst(Match::Cidr(TAILSCALE_CGNAT)),
@@ -1193,7 +1197,7 @@ pub mod nft {
             parts.push(format!("{} dport {ports}", l4.proto.as_str()));
         }
         parts.push(match &r.action {
-            Action::Accept => "accept".into(),
+            Action::Accept | Action::Pass => "accept".into(),
             Action::Drop => "drop".into(),
             Action::Dnat { to } => format!("dnat ip to {to}"),
             Action::Jump(i) => format!("jump {}", tier_chain(*i)),
@@ -1434,6 +1438,7 @@ pub mod iptables {
                         }
                         parts.push(match &r.action {
                             Action::Accept => "-j ACCEPT".into(),
+                            Action::Pass => "-j RETURN".into(),
                             Action::Drop => "-j DROP".into(),
                             Action::Dnat { to } => format!("-j DNAT --to-destination {to}"),
                             Action::Jump(i) => format!("-j {}", own_chain(Chain::Tier(*i))),

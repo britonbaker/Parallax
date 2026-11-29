@@ -542,9 +542,32 @@ fn member_of(n: &Node, users: &[User]) -> Option<Member> {
 /// Whether `node` serves a route, other than an exit route, that
 /// overlaps `route`.
 fn serves_overlapping(node: &Node, route: &ipnet::IpNet) -> bool {
+    // An exit route is never given (ADR 0018), so it's never contested.
+    if route.prefix_len() == 0 {
+        return false;
+    }
     served_routes(node)
         .iter()
         .any(|o| o.prefix_len() > 0 && (o.contains(route) || route.contains(o)))
+}
+
+/// The routes of active Tailscale peers' own nodes the policy leaves out,
+/// each with why (ADR 0018): those [`contested_routes`] names, then those
+/// [`crate::generate::headscale::own_routes`] does. `parallax doctor` and
+/// `parallax headscale policy` show them.
+pub fn left_out_routes(model: &crate::Model<'_>, nodes: &[Node], users: &[User]) -> Vec<String> {
+    let peers: Vec<String> = model
+        .active_peers()
+        .filter(|p| p.transport == crate::model::TransportKind::Tailscale)
+        .filter_map(|p| p.tailscale.as_ref())
+        .filter(|t| !t.user.contains('@'))
+        .map(|t| format!("user {}'s ", t.user))
+        .collect();
+    contested_routes(nodes, users)
+        .into_iter()
+        .filter(|p| peers.iter().any(|u| p.starts_with(u)))
+        .chain(crate::generate::headscale::own_routes(model).1)
+        .collect()
 }
 
 /// The routes members serve that [`tailnet`] leaves out because a node
@@ -836,25 +859,8 @@ pub fn check_policy(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
                     })
                     .map(|n| n.name.as_str())
                     .collect();
-                let peer_users: Vec<&str> = config
-                    .peers
-                    .iter()
-                    .filter_map(|p| p.tailscale.as_ref())
-                    .map(|t| t.user.as_str())
-                    .collect();
                 problems.extend(
-                    contested_routes(&nodes, &users)
-                        .into_iter()
-                        .filter(|p| {
-                            peer_users
-                                .iter()
-                                .any(|u| p.starts_with(&format!("user {u}'s ")))
-                        })
-                        .map(|p| format!("has a route Parallax leaves out of the policy: {p}")),
-                );
-                problems.extend(
-                    crate::generate::headscale::own_routes(model)
-                        .1
+                    left_out_routes(model, &nodes, &users)
                         .into_iter()
                         .map(|p| format!("has a route Parallax leaves out of the policy: {p}")),
                 );
@@ -1428,7 +1434,12 @@ mod tests {
             approved_routes: routes.iter().map(|r| r.to_string()).collect(),
         };
         let nodes = vec![
-            node(1, "sister", &[], &["192.168.50.0/24", "192.168.60.0/24"]),
+            node(
+                1,
+                "sister",
+                &[],
+                &["0.0.0.0/0", "192.168.50.0/24", "192.168.60.0/24"],
+            ),
             // Tagged, so not in the tailnet, but Headscale may pick it.
             node(
                 2,
@@ -1438,9 +1449,13 @@ mod tests {
             ),
         ];
         let net = tailnet(&nodes, &sister());
+        // An exit route is never contested: it's never given.
         assert_eq!(
             net[&1].routes,
-            vec!["192.168.60.0/24".parse::<ipnet::IpNet>().unwrap()]
+            vec![
+                "0.0.0.0/0".parse::<ipnet::IpNet>().unwrap(),
+                "192.168.60.0/24".parse().unwrap()
+            ]
         );
         assert_eq!(
             contested_routes(&nodes, &sister()),
