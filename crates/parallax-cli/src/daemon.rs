@@ -1140,8 +1140,9 @@ struct Engine {
     /// again, even with nothing new to narrow (#103).
     proxy_confirmed: bool,
     /// What the proxy's certificate check covered at the last apply that
-    /// changed the firewall: a change granting no more goes through without
-    /// its CA bundle or a certificate (#116).
+    /// changed the firewall, narrowed by every failed one since to what
+    /// both grant: a change granting no more goes through without its CA
+    /// bundle or a certificate (#116).
     applied_proxy: Option<ProxyRoutes>,
     /// Who may hold each tunnel address live: what a good apply set up,
     /// and what every apply since may have, failed ones too. Narrowing
@@ -1267,7 +1268,9 @@ fn nothing_served(before: &ProxyRoutes) -> ProxyRoutes {
 /// changed. `confirmed` says whether the proxy has confirmed `served`.
 ///
 /// Routes that don't load leave the proxy serving nothing, which grants
-/// less than either, so the apply goes on, recorded as just that (#114).
+/// less than either, so the apply goes on, recorded as just that (#114),
+/// unless another program holds a port they listen on: the firewall would
+/// send connections there, so the apply stops (#116).
 fn narrow_proxy(
     rt: &tokio::runtime::Runtime,
     proxy: Option<&parallax_proxy::Reload>,
@@ -1312,10 +1315,18 @@ fn narrow_proxy(
         Err(_) => bail!(STOPPED),
         Ok(Ok(())) => {}
         Ok(Err(why)) => {
+            *served = Some(refused);
+            // The firewall would send connections to whatever holds the
+            // port (#116). An address not on the interface yet is fine:
+            // nobody holds it, and the full routes open it after the apply.
+            if why.in_use {
+                bail!(
+                    "the HTTPS proxy can't listen where the change moves it ({why}); something else holds that port, so the firewall and WireGuard weren't changed. The proxy refuses every connection until a reload works"
+                );
+            }
             warn(format!(
                 "the HTTPS proxy couldn't load its routes for the change ({why}); it refuses every connection until a reload works"
             ));
-            *served = Some(refused);
         }
     }
     match rt.block_on(checked).map_err(|_| late())? {
@@ -1649,8 +1660,14 @@ impl Engine {
             }
             Err(e) => {
                 // Past the narrowing, WireGuard may have changed hands.
-                if let Some((_, _, holders, _)) = made {
+                if let Some((_, _, holders, checked)) = made {
                     self.holders.add(holders);
+                    // Either configuration's firewall may be live: a change
+                    // gets past a missing CA bundle only if it grants no
+                    // more than both (#116).
+                    if let Some(applied) = &mut self.applied_proxy {
+                        *applied = generate::proxy::overlap(applied, &checked, &[]);
+                    }
                 }
                 let e = format!("{e:#}");
                 warn(format!("apply failed, trying again in a minute: {e}"));
@@ -2208,6 +2225,39 @@ mod tests {
         }
         assert!(closed, "the old port is still open");
         assert!(connects(port.into()));
+    }
+
+    /// #116: a port another program holds stops the apply before the
+    /// firewall sends connections there; the proxy refuses everything.
+    #[test]
+    fn a_port_held_elsewhere_stops_the_apply() {
+        let proxy_rt = tokio::runtime::Runtime::new().unwrap();
+        let proxy = parallax_proxy::Proxy::new(routes(&[])).unwrap();
+        let reload = proxy.reloader();
+        let listener = proxy_rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        proxy_rt.spawn(proxy.run(listener));
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(port) = held.local_addr().unwrap() else {
+            unreachable!("bound on IPv4")
+        };
+        let mut new = routes(&[]);
+        new.listen = port;
+        let mut served = Some(routes(&[]));
+        let mut confirmed = true;
+        let err = narrow_proxy(
+            &engine_rt(),
+            Some(&reload),
+            &mut served,
+            &mut confirmed,
+            &new,
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("something else holds that port"), "{err}");
+        assert!(err.contains("weren't changed"), "{err}");
+        assert_eq!(served, Some(routes(&[])));
+        assert!(!confirmed);
     }
 
     /// Nothing to take away: the proxy isn't asked, so a stopped one

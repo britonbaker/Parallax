@@ -301,7 +301,8 @@ every open connection, WebSocket relay and still-streaming response has
 moved on from the routes they replace, and stops the apply if that takes
 more than 10 s. Narrowed routes that don't load leave the proxy refusing
 everything, which grants less than either; the daemon records that and
-goes on (issue #114). The proxy puts routes in force in the order it gets them, even when
+goes on (issue #114), unless another program holds a port they listen on:
+the firewall would send connections there, so the apply stops (issue #116). The proxy puts routes in force in the order it gets them, even when
 the daemon has stopped waiting, so after a failure the daemon counts the
 overlap as served (issue #103), and narrows it again on each failed retry,
 until an apply succeeds. Until the proxy has confirmed what it was last

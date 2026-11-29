@@ -295,7 +295,7 @@ impl Env {
 
     /// Hand the proxy `routes` and wait until every connection has checked
     /// them. Returns whether they loaded.
-    async fn reload_with(&self, routes: ProxyRoutes) -> Result<(), String> {
+    async fn reload_with(&self, routes: ProxyRoutes) -> Result<(), parallax_proxy::Unloaded> {
         let taking = self.reload.send(routes);
         assert!(taking.checked.await.unwrap(), "connections didn't move on");
         taking.loaded.await.unwrap()
@@ -698,7 +698,7 @@ async fn a_failed_reload_refuses_everything() {
     broken.upstream_ca = env.dir.join("missing.pem");
     // The daemon is told, so it can count the apply as failed (#103).
     let why = env.reload_with(broken).await.unwrap_err();
-    assert!(why.contains("missing.pem"), "{why}");
+    assert!(why.why.contains("missing.pem") && !why.in_use, "{why}");
     assert!(env.connect(IMMICH, b"http/1.1").await.is_err());
     env.reload_with(env.routes.clone()).await.unwrap();
     assert!(env.connect(IMMICH, b"http/1.1").await.is_ok());
@@ -771,7 +771,8 @@ async fn a_listener_that_cannot_open_fails_the_reload() {
     let mut moved = env.routes.clone();
     moved.listen = busy;
     let why = env.reload_with(moved).await.unwrap_err();
-    assert!(why.contains(&busy.to_string()), "{why}");
+    // The daemon stops the apply on this one, before the firewall moves.
+    assert!(why.in_use && why.why.contains(&busy.to_string()), "{why}");
     let tcp = TcpStream::connect(env.proxy).await;
     assert!(tcp.is_ok(), "the old listener stays open");
     assert!(env.connect(IMMICH, b"http/1.1").await.is_err());

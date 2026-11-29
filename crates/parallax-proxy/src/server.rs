@@ -141,8 +141,24 @@ type Shared = watch::Receiver<Arc<State>>;
 /// Routes on their way to the proxy, and who to tell what came of them.
 struct Handover {
     routes: ProxyRoutes,
-    loaded: oneshot::Sender<std::result::Result<(), String>>,
+    loaded: oneshot::Sender<std::result::Result<(), Unloaded>>,
     checked: oneshot::Sender<bool>,
+}
+
+/// Why routes didn't load ([`Taking::loaded`]). The proxy then refuses
+/// every connection until some do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unloaded {
+    pub why: String,
+    /// Another socket already holds an address they listen on, so what the
+    /// firewall sends there would reach whatever holds it (#116).
+    pub in_use: bool,
+}
+
+impl std::fmt::Display for Unloaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
 }
 
 /// Hands a proxy new routes ([`Proxy::reloader`]).
@@ -155,7 +171,7 @@ pub struct Reload(mpsc::UnboundedSender<Handover>);
 pub struct Taking {
     /// Once they're in force: `Ok` when they loaded, or why they didn't,
     /// in which case the proxy refuses every connection until some do.
-    pub loaded: oneshot::Receiver<std::result::Result<(), String>>,
+    pub loaded: oneshot::Receiver<std::result::Result<(), Unloaded>>,
     /// Once they're in force, whether every open connection has checked
     /// them in time (`false` when some still held older routes after a few
     /// seconds). Drop it when nobody waits: the proxy then doesn't wait
@@ -183,7 +199,10 @@ impl Reload {
 
     /// [`Reload::send`] for routes nobody waits on open connections for:
     /// the proxy doesn't wait either. The receiver says whether they loaded.
-    pub fn load(&self, routes: ProxyRoutes) -> oneshot::Receiver<std::result::Result<(), String>> {
+    pub fn load(
+        &self,
+        routes: ProxyRoutes,
+    ) -> oneshot::Receiver<std::result::Result<(), Unloaded>> {
         let (loaded, loaded_rx) = oneshot::channel();
         // Closed before it's sent, so the reloader never starts a wait
         // that would hold up the next routes.
@@ -317,18 +336,36 @@ async fn accept_any(listeners: &Listeners) -> std::io::Result<(TcpStream, Socket
     .await
 }
 
-/// The listeners `routes` need: those of `held` they still name, and new
-/// ones for the rest. Fails if one can't be opened.
-async fn listeners_for(routes: &ProxyRoutes, held: &Listeners) -> Result<Listeners> {
+/// The listeners `routes` need: those already open in `current` or a
+/// replaced state still held (a move straight back mustn't find its own old
+/// socket in the way), and new ones for the rest. Fails if one can't be
+/// opened.
+async fn listeners_for(
+    routes: &ProxyRoutes,
+    current: &State,
+    replaced: &[Weak<State>],
+) -> std::result::Result<Listeners, Unloaded> {
+    let held: Vec<Arc<State>> = replaced.iter().filter_map(Weak::upgrade).collect();
+    let open = |addr: SocketAddrV4| {
+        std::iter::once(current)
+            .chain(held.iter().map(|s| &**s))
+            .flat_map(|s| &s.listeners)
+            .find(|(a, _)| *a == addr)
+            .map(|(_, l)| Arc::clone(l))
+    };
     let mut out = Vec::new();
     for addr in routes.listens() {
-        let listener = match held.iter().find(|(a, _)| *a == addr) {
-            Some((_, l)) => Arc::clone(l),
-            None => Arc::new(
-                TcpListener::bind(addr)
-                    .await
-                    .map_err(|e| Error::io(format!("listening on {addr}"), e))?,
-            ),
+        let listener = match open(addr) {
+            Some(l) => l,
+            None => match TcpListener::bind(addr).await {
+                Ok(l) => Arc::new(l),
+                Err(e) => {
+                    return Err(Unloaded {
+                        in_use: e.kind() == std::io::ErrorKind::AddrInUse,
+                        why: Error::io(format!("listening on {addr}"), e).to_string(),
+                    })
+                }
+            },
         };
         out.push((addr, listener));
     }
@@ -485,7 +522,7 @@ async fn reloader(
                 };
                 // Put in force even when nobody waits any more: the daemon
                 // counts on routes being taken in the order sent (#103).
-                let (old, outcome) = reload(routes, &tx).await;
+                let (old, outcome) = reload(routes, &tx, &replaced).await;
                 replaced.push(Arc::downgrade(&old));
                 drop(old);
                 let _ = loaded.send(outcome);
@@ -538,16 +575,20 @@ async fn drained(replaced: &mut Vec<Weak<State>>) -> bool {
 async fn reload(
     routes: ProxyRoutes,
     tx: &watch::Sender<Arc<State>>,
-) -> (Arc<State>, std::result::Result<(), String>) {
+    replaced: &[Weak<State>],
+) -> (Arc<State>, std::result::Result<(), Unloaded>) {
     let old = Arc::clone(&tx.borrow());
     let loaded = match load_state(routes) {
-        Ok(mut state) => listeners_for(&state.routes, &old.listeners)
+        Ok(mut state) => listeners_for(&state.routes, &old, replaced)
             .await
             .map(|listeners| {
                 state.listeners = listeners;
                 state
             }),
-        Err(e) => Err(e),
+        Err(e) => Err(Unloaded {
+            why: e.to_string(),
+            in_use: false,
+        }),
     };
     match loaded {
         Ok(state) => {
@@ -566,7 +607,7 @@ async fn reload(
                 certs_fingerprint: old.certs_fingerprint,
                 listeners: old.listeners.clone(),
             }));
-            (old, Err(e.to_string()))
+            (old, Err(e))
         }
     }
 }
