@@ -1065,22 +1065,48 @@ pub fn check_features(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check
         match get(server, api, PATH) {
             Err(e) => Outcome::Warn(e.to_string()),
             Ok(yaml) => {
-                let on = |path: &[&str]| config_scalar(&yaml, path).as_deref() == Some("true");
-                let magic = on(&["dns", "magic_dns"]);
+                // Each must read as true or false: anything else (a sign-in
+                // page from a proxy in between, a renamed key) is unknown,
+                // never off.
+                let flag = |path: &[&str]| match config_scalar(&yaml, path).as_deref() {
+                    Some("true") => Ok(true),
+                    Some("false") => Ok(false),
+                    _ => Err(path.join(".")),
+                };
+                let (magic, certificates, taildrop) = match (
+                    flag(&["dns", "magic_dns"]),
+                    flag(&["dns", "certificates", "enabled"]),
+                    flag(&["taildrop", "enabled"]),
+                ) {
+                    (Ok(m), Ok(c), Ok(t)) => (m, c, t),
+                    (m, c, t) => {
+                        let unread: Vec<String> =
+                            [m, c, t].into_iter().filter_map(|r| r.err()).collect();
+                        return Check {
+                            name: "headscale features".into(),
+                            outcome: Outcome::Warn(format!(
+                                "Headscale at {} answered {PATH} without a readable {}",
+                                server.server_url,
+                                unread.join(", ")
+                            )),
+                        };
+                    }
+                };
                 let base = config_scalar(&yaml, &["dns", "base_domain"])
                     .unwrap_or_default()
+                    .trim_end_matches('.')
                     .to_ascii_lowercase();
                 let mut said = vec![if magic {
                     format!("MagicDNS names under {base}")
                 } else {
                     "MagicDNS off".to_string()
                 }];
-                said.push(if on(&["dns", "certificates", "enabled"]) {
+                said.push(if certificates {
                     "certificates on (tailscale cert, HTTPS tailscale serve)".to_string()
                 } else {
                     "certificates off (dns.certificates in Headscale's configuration)".to_string()
                 });
-                said.push(if on(&["taildrop", "enabled"]) {
+                said.push(if taildrop {
                     "Taildrop on".to_string()
                 } else {
                     "Taildrop off".to_string()
@@ -1094,7 +1120,7 @@ pub fn check_features(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check
                         .into_iter()
                         .map(|(z, _)| z)
                         .filter(|z| {
-                            let z = z.to_ascii_lowercase();
+                            let z = z.trim_end_matches('.').to_ascii_lowercase();
                             z == base || z.ends_with(&format!(".{base}"))
                         })
                         .collect()
@@ -1866,6 +1892,18 @@ mod tests {
                 && ok.contains("Taildrop off"),
             "{ok}"
         );
+        let Outcome::Warn(w) = check_features(&model, &with("<html>sign in</html>")).outcome else {
+            panic!()
+        };
+        assert!(
+            w.contains("dns.magic_dns, dns.certificates.enabled, taildrop.enabled"),
+            "{w}"
+        );
+        let dotted = features.replace("ts.mydomain.com", "mydomain.com.");
+        assert!(matches!(
+            check_features(&model, &with(&dotted)).outcome,
+            Outcome::Warn(_)
+        ));
     }
 
     #[test]

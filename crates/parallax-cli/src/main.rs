@@ -1973,7 +1973,7 @@ fn doctor(ctx: &Ctx) -> anyhow::Result<()> {
         .map(|(config, _, _)| config)
         .map_err(Clone::clone);
     let mut checks = parallax_core::doctor::diagnose(config.clone(), sys);
-    if let Ok((config, _, learned)) = &loaded {
+    if let Ok((config, revision, learned)) = &loaded {
         let known = public_ip::effective(&config.server, learned.public_ip);
         checks.push(parallax_core::doctor::public_ip_check(config, known));
         let api = headscale::Api::new(&config.server, files);
@@ -1990,7 +1990,14 @@ fn doctor(ctx: &Ctx) -> anyhow::Result<()> {
             checks.push(parallax_core::subnet_router::check(&model, &ts, &api));
         }
         // With what names resolved to, as the daemon's policy has them.
-        if let Ok(model) = model_for(config, today(), learned) {
+        // Without a daemon, the nodes as Headscale has them now, as
+        // `parallax headscale policy` reads them: the policy gives users their
+        // nodes' routes (ADR 0018). A failed read is the checks' to report.
+        let mut learned = learned.clone();
+        if revision.is_none() && learned.tailnet.is_none() {
+            learned.tailnet = find_tailnet(config).ok().flatten();
+        }
+        if let Ok(model) = model_for(config, today(), &learned) {
             checks.push(parallax_core::headscale::check_policy(&model, &api));
             checks.push(parallax_core::headscale::check_dns(&model, &api));
             checks.push(parallax_core::headscale::check_features(&model, &api));
