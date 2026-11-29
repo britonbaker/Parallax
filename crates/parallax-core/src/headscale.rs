@@ -71,22 +71,26 @@ pub struct Member {
 /// The nodes that can be peers, by node id: what generation needs.
 pub type Tailnet = BTreeMap<u64, Member>;
 
-/// The nodes of `user`, as node id and address, by id. None when two
-/// Headscale users share the name (possible with OIDC logins): the grants
-/// can't tell them apart, so neither gets them.
-pub fn nodes_of(tailnet: &Tailnet, user: &str) -> Vec<(u64, Ipv4Addr)> {
-    let nodes: Vec<(&u64, &Member)> = tailnet.iter().filter(|(_, m)| m.user == user).collect();
+/// The nodes of `user`, by id. None when two Headscale users share the
+/// name (possible with OIDC logins): the grants can't tell them apart, so
+/// neither gets them.
+pub fn nodes_of<'t>(tailnet: &'t Tailnet, user: &str) -> Vec<(u64, &'t Member)> {
+    let nodes: Vec<(u64, &Member)> = tailnet
+        .iter()
+        .filter(|(_, m)| m.user == user)
+        .map(|(id, m)| (*id, m))
+        .collect();
     if nodes.windows(2).any(|w| w[0].1.user_id != w[1].1.user_id) {
         return Vec::new();
     }
-    nodes.into_iter().map(|(id, m)| (*id, m.address)).collect()
+    nodes
 }
 
 /// The addresses of `user`'s nodes, sorted ([`nodes_of`]).
 pub fn addresses_of(tailnet: &Tailnet, user: &str) -> Vec<Ipv4Addr> {
     let mut out: Vec<Ipv4Addr> = nodes_of(tailnet, user)
         .into_iter()
-        .map(|(_, a)| a)
+        .map(|(_, m)| m.address)
         .collect();
     out.sort();
     out
@@ -205,26 +209,35 @@ pub fn existing_user(
     api: &dyn HeadscaleApi,
     name: &str,
 ) -> Result<Option<(User, usize)>> {
-    let mut found: Vec<User> = users(server, api)?
-        .into_iter()
-        .filter(|u| u.name == name)
-        .collect();
-    let user = match (found.pop(), found.is_empty()) {
-        (None, _) => return Ok(None),
-        (Some(user), true) => user,
-        (Some(_), false) => {
-            return Err(Error::Headscale(format!(
-                "Headscale at {} has {} users called '{name}'; a peer can't tell them apart",
-                server.server_url,
-                found.len() + 1
-            )))
-        }
+    let Some(user) = unique_user(server, api, name)? else {
+        return Ok(None);
     };
     let count = nodes(server, api)?
         .iter()
         .filter(|n| n.user_id == Some(user.id) && n.tags.is_empty())
         .count();
     Ok(Some((user, count)))
+}
+
+/// The one user called `name`: [`existing_user`] without the nodes.
+fn unique_user(
+    server: &HeadscaleServer,
+    api: &dyn HeadscaleApi,
+    name: &str,
+) -> Result<Option<User>> {
+    let mut found: Vec<User> = users(server, api)?
+        .into_iter()
+        .filter(|u| u.name == name)
+        .collect();
+    match (found.pop(), found.is_empty()) {
+        (None, _) => Ok(None),
+        (Some(user), true) => Ok(Some(user)),
+        (Some(_), false) => Err(Error::Headscale(format!(
+            "Headscale at {} has {} users called '{name}'; a peer can't tell them apart",
+            server.server_url,
+            found.len() + 1
+        ))),
+    }
 }
 
 /// Log a device in as `user`: the login it started from the Tailscale app
@@ -239,6 +252,10 @@ pub fn register(
     #[derive(Deserialize)]
     struct Registered {
         node: WireNode,
+    }
+    // Headscale picks the user by name: make sure the name is one user's.
+    if unique_user(server, api, user)?.is_none() {
+        return Err(no_user(server, user));
     }
     const PATH: &str = "/api/v1/auth/register";
     let request = serde_json::json!({ "user": user, "authId": auth_id });
@@ -320,15 +337,29 @@ pub fn login(
     user: &str,
     today: crate::date::Date,
 ) -> Result<Login> {
-    let Some((found, _)) = existing_user(server, api, user)? else {
-        return Err(Error::Headscale(format!(
-            "Headscale at {} has no user '{user}'; add the peer again to create it",
-            server.server_url
-        )));
+    let Some(found) = unique_user(server, api, user)? else {
+        return Err(no_user(server, user));
     };
+    login_for(server, api, &found, today)
+}
+
+/// [`login`] for a user already looked up.
+pub fn login_for(
+    server: &HeadscaleServer,
+    api: &dyn HeadscaleApi,
+    user: &User,
+    today: crate::date::Date,
+) -> Result<Login> {
     let expires = crate::date::Date::from_unix_days(today.to_unix_days() + 2);
-    let key = create_pre_auth_key(server, api, found.id, expires)?;
+    let key = create_pre_auth_key(server, api, user.id, expires)?;
     Ok(Login { key, expires })
+}
+
+fn no_user(server: &HeadscaleServer, user: &str) -> Error {
+    Error::Headscale(format!(
+        "Headscale at {} has no user '{user}'; create it with `headscale users create {user}`, or remove the peer and add it again",
+        server.server_url
+    ))
 }
 
 impl Login {
@@ -367,10 +398,19 @@ pub fn approve_routes(
 /// of the same name (possible with OIDC logins) may have no nodes at all,
 /// so the node list alone can't tell.
 pub fn tailnet(nodes: &[Node], users: &[User]) -> Tailnet {
-    let unique = |name: &str| users.iter().filter(|u| u.name == name).count() == 1;
+    // The one user of the node's name must be the node's own: the users
+    // were listed before the nodes, and another of that name may have come
+    // since.
+    let unique = |n: &Node| {
+        let mut named = users.iter().filter(|u| u.name == n.user);
+        match (named.next(), named.next()) {
+            (Some(only), None) => n.user_id == Some(only.id),
+            _ => false,
+        }
+    };
     nodes
         .iter()
-        .filter(|n| n.tags.is_empty() && unique(&n.user))
+        .filter(|n| n.tags.is_empty() && unique(n))
         .filter_map(|n| {
             let member = Member {
                 user_id: n.user_id?,
@@ -391,10 +431,18 @@ pub fn changes(before: Option<&Tailnet>, after: &Tailnet) -> Vec<String> {
         let (user, address) = (&m.user, m.address);
         match before.get(id) {
             Some(old) if old == m => {}
-            Some(old) if old.user_id == m.user_id && old.user != m.user => lines.push(format!(
-                "Headscale node {id}: its user {} is now called {user}",
-                old.user
-            )),
+            Some(old) if old.user_id == m.user_id && old.user != m.user => {
+                lines.push(format!(
+                    "Headscale node {id}: its user {} is now called {user}",
+                    old.user
+                ));
+                if old.address != address {
+                    lines.push(format!(
+                        "Headscale node {id} of user {user} moved from {} to {address}",
+                        old.address
+                    ));
+                }
+            }
             Some(old) if old.user_id != m.user_id => lines.push(format!(
                 "Headscale node {id} moved from user {} to user {user}, at {address}",
                 old.user
@@ -820,7 +868,11 @@ mod tests {
             (2, member(4, "grandma", a)),
             (3, member(5, "stranger", c)),
         ]);
-        assert_eq!(nodes_of(&tailnet, "grandma"), vec![(1, b), (2, a)]);
+        let ids: Vec<(u64, Ipv4Addr)> = nodes_of(&tailnet, "grandma")
+            .into_iter()
+            .map(|(id, m)| (id, m.address))
+            .collect();
+        assert_eq!(ids, vec![(1, b), (2, a)]);
         assert_eq!(addresses_of(&tailnet, "grandma"), vec![a, b]);
         assert!(addresses_of(&tailnet, "nobody").is_empty());
         // An OIDC login can make a second user of the same name.
@@ -1004,7 +1056,7 @@ mod tests {
 
     #[test]
     fn a_login_from_the_app_becomes_a_node_of_the_user() {
-        let api = FakeHeadscale::new().reply("POST /api/v1/auth/register", 200, &registered());
+        let api = answering().reply("POST /api/v1/auth/register", 200, &registered());
         let id = "hskey-authreq-0123456789abcdef01234567";
         let node = register(&server(), &api, "sister", id).unwrap();
         assert_eq!((node.id, node.user_id), (1, Some(1)));

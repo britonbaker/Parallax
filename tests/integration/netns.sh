@@ -1521,8 +1521,12 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a))' "$1"
     }
     start_router
 
-    # A fresh key from `parallax export`, on stdin, as Parallax passes its own.
-    PHONE_AUTH=$(inns gw $P export family-devices 2>/dev/null | sed -n 's/^tailscale up .* --auth-key \(hskey-auth-[^ ]*\)$/\1/p')
+    # The phone is a peer of its own, added now that the router is there: a
+    # saved change also wakes the router's look from the backoff it was in
+    # without one. Its key from `parallax export`, on stdin, as Parallax
+    # passes its own.
+    inns gw $P peer add phone --transport tailscale --grant family > /dev/null 2>&1 || fail "(w) could not add the phone's peer"
+    PHONE_AUTH=$(inns gw $P export phone 2>/dev/null | sed -n 's/^tailscale up .* --auth-key \(hskey-auth-[^ ]*\)$/\1/p')
     [ -n "$PHONE_AUTH" ] || fail "(w) parallax export printed no login key for the Tailscale peer"
     mkdir -p "$HS/phone"
     no_host_dns tsc "$TAILSCALED" --tun=tailscale0 --state=mem: --socket="$HS/phone/sock" --statedir="$HS/phone" \
@@ -1534,7 +1538,6 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a))' "$1"
         --login-server=http://10.114.0.1:18080 --auth-key=file:/dev/stdin --hostname=phone --accept-routes \
         --accept-dns=false >/dev/null 2>&1 \
         || { tail -20 "$HS/phone.log"; fail "(w) the phone did not log in"; }
-    # The phone is the family-devices peer's (user family): no change to save.
     $P config export > "$WORK/current.toml"
     router_routes() {
         hs_api GET /api/v1/node | python3 -c '

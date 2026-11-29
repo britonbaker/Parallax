@@ -323,7 +323,7 @@ pub fn overlap(served: &ProxyRoutes, new: &ProxyRoutes, moved: &[Ipv4Addr]) -> P
 }
 
 /// The devices that may hold each tunnel address: a WireGuard key, or a
-/// Tailscale node (a peer that names none yet: the peer). Kept by the
+/// Tailscale node of a user, in one Headscale. Kept by the
 /// daemon so narrowing knows which addresses may still be someone else's
 /// ([`overlap`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -345,12 +345,13 @@ impl Holders {
             let (Some(ts), Some(tailnet)) = (&p.tailscale, model.tailnet()) else {
                 continue;
             };
-            // The user too: a node that changed hands is another device.
-            for (id, addr) in crate::headscale::nodes_of(tailnet, &ts.user) {
-                let user = tailnet.get(&id).map_or(0, |m| m.user_id);
-                held.entry(addr)
+            // The user and the Headscale too: a node that changed hands, or
+            // one of another Headscale, is another device.
+            let at = model.server().headscale.server_url.trim_end_matches('/');
+            for (id, m) in crate::headscale::nodes_of(tailnet, &ts.user) {
+                held.entry(m.address)
                     .or_default()
-                    .insert(format!("tailscale node {id} of user {user}"));
+                    .insert(format!("tailscale node {id} of user {} at {at}", m.user_id));
             }
         }
         Holders(held)

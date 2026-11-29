@@ -1687,17 +1687,24 @@ fn run() -> anyhow::Result<()> {
             }
         }
         Command::Export { peer, platform } => {
-            let (config, learned) = ctx.load_for_generation()?;
-            let model = model_for(&config, today(), &learned)?;
-            let p = model.peer(&peer)?;
-            if let (TransportKind::Tailscale, Some(t)) = (p.transport, &p.tailscale) {
+            // A Tailscale login needs only Headscale, not what generation does.
+            let config = ctx.load()?;
+            if let Some(Peer {
+                transport: TransportKind::Tailscale,
+                tailscale: Some(t),
+                ..
+            }) = config.peer(&peer)
+            {
                 let api = headscale::Api::new(&config.server, ctx.config_files());
                 let server = &config.server.headscale;
                 let login = parallax_core::headscale::login(server, &api, &t.user, today())?;
                 eoutln!("the key below is shown once and not stored");
-                out!("{}", login.instructions(server, &p.name, &t.user))?;
+                out!("{}", login.instructions(server, &peer, &t.user))?;
                 return Ok(());
             }
+            let (config, learned) = ctx.load_for_generation()?;
+            let model = model_for(&config, today(), &learned)?;
+            let p = model.peer(&peer)?;
             let export = transport::by_kind(p.transport).export(&model, p, platform)?;
             print_export(&export)?;
         }
@@ -1739,7 +1746,7 @@ fn add_tailscale_peer(
     let api = headscale::Api::new(&config.server, ctx.config_files());
     let server = &config.server.headscale;
     let mut created = false;
-    match (parallax_core::headscale::existing_user(server, &api, user)?, existing) {
+    let found = match (parallax_core::headscale::existing_user(server, &api, user)?, existing) {
         (Some((_, nodes)), false) => bail!(
             "Headscale at {} already has a user '{user}' with {nodes} device(s); pass --existing to give it this peer's grants, or --user to pick another name",
             server.server_url
@@ -1748,16 +1755,19 @@ fn add_tailscale_peer(
             "Headscale at {} has no user '{user}'; leave out --existing to create it",
             server.server_url
         ),
-        (Some((_, nodes)), true) => {
-            eoutln!("Headscale user '{user}' exists with {nodes} device(s); they get this peer's grants")
+        (Some((found, nodes)), true) => {
+            eoutln!("Headscale user '{user}' exists with {nodes} device(s); they get this peer's grants");
+            found
         }
         (None, false) => {
-            parallax_core::headscale::create_user(server, &api, user)?;
+            let found = parallax_core::headscale::create_user(server, &api, user)?;
             eoutln!("created Headscale user '{user}'");
             created = true;
+            found
         }
-    }
+    };
 
+    let mut moved = false;
     let saved = ctx.update(|latest| {
         if latest.peer(name).is_some() {
             bail!("a peer named '{name}' already exists");
@@ -1765,6 +1775,7 @@ fn add_tailscale_peer(
         // The user was looked at in this Headscale; another one's user of
         // the same name is someone else.
         if latest.server.headscale.server_url != server.server_url {
+            moved = true;
             bail!(
                 "server.headscale.server_url changed to {} meanwhile",
                 latest.server.headscale.server_url
@@ -1775,6 +1786,10 @@ fn add_tailscale_peer(
     });
     let ((), saved) = match saved {
         Ok(saved) => saved,
+        Err(e) if created && moved => bail!(
+            "{e:#}. Headscale user '{user}' was created at {}, which the configuration no longer uses; remove it there if it's not wanted",
+            server.server_url
+        ),
         Err(e) if created => bail!(
             "{e:#}. Headscale user '{user}' at {} was created but no peer has it; check the configuration, then run this again with --existing",
             server.server_url
@@ -1789,7 +1804,7 @@ fn add_tailscale_peer(
             grants.join(",")
         }
     );
-    match parallax_core::headscale::login(server, &api, user, today()) {
+    match parallax_core::headscale::login_for(server, &api, &found, today()) {
         Ok(login) => {
             eoutln!("the key below is shown once and not stored; `parallax export {name}` makes another");
             out!("{}", login.instructions(server, name, user))?;
