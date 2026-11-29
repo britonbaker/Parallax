@@ -21,6 +21,7 @@ RUN apk add --no-cache \
         wireguard-tools nftables iptables ipset iproute2 tailscale \
         bind-tools curl ca-certificates tini
 COPY docker/entrypoint.sh /usr/local/bin/parallax-entrypoint
+COPY packaging/tailscale/tailscaled.json /usr/share/parallax/tailscaled.json
 COPY LICENSE-MIT LICENSE-APACHE /usr/share/licenses/parallax/
 RUN chmod +x /usr/local/bin/parallax-entrypoint \
     && mkdir -p /etc/parallax /var/lib/parallax /var/lib/tailscale

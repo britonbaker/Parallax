@@ -53,7 +53,8 @@
 # tailscaled in to Headscale, advertises and approves the mapped routes, and a phone
 # on Tailscale reaches what its grant allows, DNS included, (x) a stopping daemon
 # withdraws the router's routes, (z) and keeps the firewall when it can't
-# tell they're gone, (y) an operator's expired node, its tailscaled
+# tell they're gone, (aa) after an unclean stop the router routes nothing until
+# the daemon is back, (y) an operator's expired node, its tailscaled
 # restarted, stays theirs. Every change goes through
 # the daemon and takes effect without SIGHUP.
 set -euo pipefail
@@ -1344,6 +1345,8 @@ PY
     # exactly what the WireGuard guest with the same grant reaches.
     TSD_UNIT="$(cd "$(dirname "$0")/../.." && pwd)/packaging/systemd/parallax-tailscaled.service"
     ROUTER_ARGS=(--state="$WORK/tsr/state" --statedir="$WORK/tsr" --socket="$TS_SOCK" --tun=tailscale0 --port=41641)
+    # Started stopped and advertising nothing, as the unit and the image do (#120).
+    install -m 0644 "$(dirname "$TSD_UNIT")/../tailscale/tailscaled.json" "$WORK/tailscaled.json"
     if [ "$MODE" = unit ]; then
         # parallax-tailscaled.service's sandbox, root as there, then its
         # ExecStartPost: the daemon's user may manage it.
@@ -1363,8 +1366,11 @@ PY
         chown root:root "$WORK/tsr"
         chmod 0755 "$WORK/tsr"
     fi
-    # Started again with the same state in (y).
-    start_router() {
+    # Started again with the same state in (aa) and (y). "host": as the host's
+    # own tailscaled, without Parallax's --config.
+    start_router() { # [host]
+        local args=("${ROUTER_ARGS[@]}")
+        [ "${1:-}" = host ] || args=(--config="$WORK/tailscaled.json" "${args[@]}")
         rm -f "$TS_SOCK"
         if [ "$MODE" = unit ]; then
             ROUTER_UNIT="${PREFIX}tailscaled-${#UNITS[@]}"
@@ -1372,11 +1378,11 @@ PY
             systemd-run --quiet --collect --unit="$ROUTER_UNIT" -p "NetworkNamespacePath=/run/netns/${PREFIX}gw" \
                 -p "ReadWritePaths=$WORK" -p "StandardOutput=append:$HS/router.log" -p "StandardError=append:$HS/router.log" \
                 -p "BindReadOnlyPaths=$WORK/ts-resolv.conf:/etc/resolv.conf" -p "TemporaryFileSystem=/run/dbus" \
-                "${TSD_SANDBOX[@]}" "$WORK/bin/tailscaled" "${ROUTER_ARGS[@]}"
+                "${TSD_SANDBOX[@]}" "$WORK/bin/tailscaled" "${args[@]}"
         else
             # Its own pid, to stop it in (y).
             no_host_dns gw sh -c 'echo $$ > "$0"; exec "$@"' "$HS/router.pid" \
-                "$WORK/bin/tailscaled" "${ROUTER_ARGS[@]}" >> "$HS/router.log" 2>&1 &
+                "$WORK/bin/tailscaled" "${args[@]}" >> "$HS/router.log" 2>&1 &
             PIDS+=($!)
         fi
         for _ in $(seq 50); do [ -S "$TS_SOCK" ] && break; sleep 0.1; done
@@ -1561,6 +1567,97 @@ assert not json.load(sys.stdin)["AdvertiseRoutes"]' || fail "(z) the router stil
     wait_router_back "(z)"
     pass "(z) a stopping daemon keeps the firewall when its router's socket is hidden, and withdraws its router after Headscale moved"
 
+    # (aa) After an unclean stop (SIGKILL, a crash, power loss) nothing took
+    # the router's routes away (#120). A daemon whose first apply then fails
+    # withdraws them before it removes what it added; a router restarted (as
+    # at boot) comes up stopped and advertising nothing until a daemon brings
+    # it up. A host at 198.18.1.77 on the gateway stands in for an unmapped
+    # LAN's: without Parallax's firewall nothing stops the phone reaching it.
+    mkdir -p "$WORK/probe"
+    echo unfiltered > "$WORK/probe/index.html"
+    chmod -R a+rX "$WORK/probe"
+    inns gw ip link add probe0 type dummy
+    inns gw ip addr add 198.18.1.77/32 dev probe0
+    inns gw ip link set probe0 up
+    ip netns exec "${PREFIX}gw" python3 -I -m http.server --bind 198.18.1.77 9077 --directory "$WORK/probe" >/dev/null 2>&1 &
+    PROBE=$!
+    PIDS+=($PROBE)
+    for _ in $(seq 30); do inns gw curl -s -m 1 http://198.18.1.77:9077/ | grep >/dev/null unfiltered && break; sleep 0.2; done
+    probe() { # what it should answer
+        local r
+        for _ in $(seq 8); do
+            r=$(phone http://198.18.1.77:9077/)
+            [ "$r" = "$1" ] && return 0
+            sleep 0.5
+        done
+        return 1
+    }
+    advertises() {
+        inns gw tailscale --socket="$TS_SOCK" debug prefs | python3 -c '
+import json, sys
+print(",".join(sorted(json.load(sys.stdin)["AdvertiseRoutes"] or [])))'
+    }
+    unclean_stop() { # what for
+        local pid
+        pid=$(cat "$WORK/daemon.pid")
+        kill -KILL "$pid"
+        for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -0 "$pid" 2>/dev/null && fail "$1: the daemon did not die on SIGKILL"
+        # As after a reboot: the kernel's state is gone.
+        inns gw nft delete table inet parallax
+        inns gw ip link del wg0
+    }
+    unclean_stop "(aa)"
+    [ "$(advertises)" = "10.8.0.1/32,198.18.1.0/24" ] || fail "(aa) the router lost its routes in an unclean stop (not the case under test)"
+    probe unfiltered || fail "(aa) the phone can't reach the probe through the router with no firewall (the probe is broken)"
+    # A first apply that fails partway, as in (n).
+    ip netns exec "${PREFIX}gw" python3 -c 'import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 51820)); time.sleep(60)' &
+    HOLDER=$!
+    PIDS+=($HOLDER)
+    for _ in $(seq 50); do inns gw ss -Hlun 'sport = :51820' | grep >/dev/null . && break; sleep 0.1; done
+    inns gw ss -Hlun 'sport = :51820' | grep >/dev/null . || fail "(aa) could not hold WireGuard's port"
+    if [ "$MODE" = unit ]; then
+        UNITS+=("${PREFIX}held-router")
+        held=(timeout 90 "${AS_UNIT[@]}" --unit="${PREFIX}held-router" --wait --pipe "$WORK/parallax"
+            --db "$WORK/parallax.db" --socket "$SOCK" --tailscale-socket "$TS_SOCK" daemon -o "$WORK/out")
+    else
+        held=(inns gw timeout 90 $P daemon -o "$WORK/out")
+    fi
+    status=0
+    "${held[@]}" > "$WORK/held-router.log" 2>&1 || status=$?
+    case $status in 0|124) cat "$WORK/held-router.log"; fail "(aa) the daemon started with WireGuard's port taken" ;; esac
+    kill "$HOLDER" 2>/dev/null || true
+    wait "$HOLDER" 2>/dev/null || true
+    grep -q "the first apply failed" "$WORK/held-router.log" && grep -q "subnet router: withdrew its routes" "$WORK/held-router.log" \
+        || { cat "$WORK/held-router.log"; fail "(aa) a failed first apply did not withdraw the router's routes"; }
+    [ -z "$(advertises)" ] || fail "(aa) the router still advertises routes after a failed first apply"
+    inns gw nft list table inet parallax >/dev/null 2>&1 && { cat "$WORK/held-router.log"; fail "(aa) a failed first apply left the table"; }
+    probe BLOCKED || fail "(aa) the phone reaches the probe after a failed first apply"
+    start_daemon 3600
+    wait_router_back "(aa)"
+    # The reboot: the router starts again on the routes it saved.
+    unclean_stop "(aa)"
+    stop_router
+    start_router
+    for _ in $(seq 50); do
+        inns gw tailscale --socket="$TS_SOCK" status --json 2>/dev/null | grep >/dev/null '"BackendState": *"Stopped"' && break
+        sleep 0.2
+    done
+    inns gw tailscale --socket="$TS_SOCK" debug prefs | python3 -c '
+import json, sys
+p = json.load(sys.stdin)
+assert not p["WantRunning"] and not p["AdvertiseRoutes"], p' \
+        || fail "(aa) the restarted router is not stopped with no routes"
+    probe BLOCKED || fail "(aa) the phone reaches the probe through a router restarted with Parallax down"
+    start_daemon 3600
+    wait_router_back "(aa)"
+    for _ in $(seq 20); do [ "$(phone http://198.18.1.1:9090/)" = gw-self ] && break; sleep 0.5; done
+    [ "$(phone http://198.18.1.1:9090/)" = gw-self ] || fail "(aa) phone -> the granted service once the daemon is back"
+    kill "$PROBE" 2>/dev/null || true
+    inns gw ip link del probe0
+    pass "(aa) after an unclean stop, a failed first apply withdraws the router's routes first, and a restarted router routes nothing until the daemon is back"
+
     # (y) An operator's own node whose key expired, its tailscaled restarted, is
     # still theirs: no node key, but not logged out (#76). Parallax mints no key
     # and changes nothing, and says to log it in again.
@@ -1577,7 +1674,7 @@ import json, sys
 print(next(n["id"] for n in json.load(sys.stdin)["nodes"] if n["givenName"] == "operator-gw"))')
     hs_api POST "/api/v1/node/$OP_NODE/expire" >/dev/null || fail "(y) could not expire the operator's node"
     stop_router
-    start_router
+    start_router host
     for _ in $(seq 50); do
         inns gw tailscale --socket="$TS_SOCK" status --json 2>/dev/null | python3 -c '
 import json, sys
@@ -1615,7 +1712,7 @@ assert p["Hostname"] == "operator-gw" and not p["AdvertiseRoutes"], p' \
         || fail "(y) Parallax changed the operator's expired node"
     pass "(y) an operator's expired node, its tailscaled restarted, stays theirs: no key minted, nothing changed, told to log it in again"
 else
-    echo "SKIP: (u), (w), (x), (z) and (y), Headscale (set HEADSCALE, TAILSCALED and TAILSCALE; see tests/integration/headscale-binaries.sh)"
+    echo "SKIP: (u), (w), (x), (z), (aa) and (y), Headscale (set HEADSCALE, TAILSCALED and TAILSCALE; see tests/integration/headscale-binaries.sh)"
 fi
 
 echo "ALL PASS"

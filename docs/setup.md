@@ -417,7 +417,9 @@ DNS and proxy addresses, and approves exactly those routes. Its own
 filtering and NAT stay off: Parallax's firewall decides what each device
 reaches, and each network's `masquerade` decides NAT, as for WireGuard. The
 daemon looks every 30 seconds and after each saved change, and puts back
-any setting that drifted. `parallax doctor` shows its state.
+any setting that drifted. `parallax doctor` shows its state. The image's
+own client starts stopped and advertising nothing, even after a crash or a
+power cut, and the daemon brings it up once its firewall is in place.
 
 Devices accept the routes as usual (`tailscale up --accept-routes` on Linux;
 the apps on phones and TVs do by default). Point Headscale's split DNS for
@@ -430,7 +432,10 @@ client as the router and never changes its settings or its routes; the
 daemon's log and `parallax doctor` say what to run (`tailscale set
 --advertise-routes=...` and the route approval). Parallax uses a client only
 when it's logged out or logged in as its own node; one whose login expired
-stays yours to log in again. The Headscale user `parallax` is Parallax's:
+stays yours to log in again. A host client that Parallax logged in starts
+again with the routes it saved, before Parallax is back after a crash or a
+power cut, with no firewall in between; the image's own client doesn't.
+The Headscale user `parallax` is Parallax's:
 don't give your own account that name. A machine on Tailscale's hosted
 service rather than your Headscale can't be the router: Parallax reads its
 nodes from Headscale.
