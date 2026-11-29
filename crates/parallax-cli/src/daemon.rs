@@ -258,7 +258,30 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
         .context("starting the engine thread")?;
     let routes = match ready_rx.await {
         Ok(Ok(routes)) => routes,
-        Ok(Err(e)) => return Err(e),
+        Ok(Err(failed)) => {
+            if let Some((config, before)) = failed.added {
+                // The router may still route from a run before (a crash, or
+                // the host's own tailscaled): it stops first, as at shutdown,
+                // or what the apply added stays (#120).
+                let withdrawn = withdraw(
+                    &views,
+                    Some(Arc::clone(&config)),
+                    opts.tailscale_socket.clone(),
+                    None,
+                );
+                if withdrawn_in_time(tokio::time::timeout(ROUTER_STOP, withdrawn).await) {
+                    let removed = tokio::task::spawn_blocking(move || {
+                        reconcile::teardown_added(&config.server, before, sys())
+                    })
+                    .await;
+                    match removed {
+                        Ok(lines) => lines.into_iter().for_each(log),
+                        Err(e) => warn(format!("could not take down what the apply added: {e}")),
+                    }
+                }
+            }
+            return Err(failed.error);
+        }
         Err(_) => bail!("the engine stopped during startup"),
     };
 
@@ -1038,7 +1061,7 @@ fn engine_thread(
     out: PathBuf,
     publish: watch::Sender<Option<View>>,
     mut rx: mpsc::UnboundedReceiver<Msg>,
-    ready: oneshot::Sender<anyhow::Result<(ProxyRoutes, DnsRoutes)>>,
+    ready: oneshot::Sender<Result<(ProxyRoutes, DnsRoutes), FailedStart>>,
 ) {
     let (jobs, queue) = std::sync::mpsc::channel::<BackupJob>();
     let writer = match std::thread::Builder::new()
@@ -1047,14 +1070,14 @@ fn engine_thread(
     {
         Ok(writer) => writer,
         Err(e) => {
-            let _ = ready.send(Err(anyhow!("starting the backup thread: {e}")));
+            let _ = ready.send(Err(anyhow!("starting the backup thread: {e}").into()));
             return;
         }
     };
     let mut engine = match Engine::start(db, out, publish, jobs) {
         Ok(engine) => engine,
         Err(e) => {
-            let _ = ready.send(Err(e));
+            let _ = ready.send(Err(e.into()));
             return;
         }
     };
@@ -1070,20 +1093,22 @@ fn engine_thread(
     // A failed first apply takes down what it set up before failing: the
     // process exits, and nothing else would ever remove a table and an
     // interface left behind (#53). What was there before it started stays,
-    // whoever set it up. Docker or systemd starts it again.
+    // whoever set it up. Docker or systemd starts it again. The caller
+    // does it, once the router routes nothing (#120).
     let before = reconcile::parts_present(&engine.view.config.server, sys());
-    if let Err(e) = engine.first_apply() {
-        for line in reconcile::teardown_added(&engine.view.config.server, before, sys()) {
-            log(line);
-        }
-        let _ = ready.send(Err(e));
+    if let Err(error) = engine.first_apply() {
+        // Nothing added (it failed before touching the host): nothing to
+        // take down, and the router stays as it is.
+        let now = reconcile::parts_present(&engine.view.config.server, sys());
+        let added = (now != before).then(|| (Arc::clone(&engine.view.config), before));
+        let _ = ready.send(Err(FailedStart { error, added }));
         return;
     }
     let routes = engine
         .proxy_routes
         .clone()
         .zip(engine.dns_routes.clone())
-        .ok_or_else(|| anyhow!("the first apply made no proxy or DNS routes"));
+        .ok_or_else(|| anyhow!("the first apply made no proxy or DNS routes").into());
     let _ = ready.send(routes);
     // With its channel gone, nothing said otherwise.
     let mut teardown = true;
@@ -1103,6 +1128,21 @@ fn engine_thread(
     // Let a backup being written finish: the process ends when this returns.
     drop(engine);
     let _ = writer.join();
+}
+
+/// Why the engine didn't start. After a first apply that failed partway
+/// and added something, also the configuration and what was on the host
+/// before it: what it added comes down once the subnet router routes
+/// nothing (#120).
+struct FailedStart {
+    error: anyhow::Error,
+    added: Option<(Arc<Config>, reconcile::Parts)>,
+}
+
+impl From<anyhow::Error> for FailedStart {
+    fn from(error: anyhow::Error) -> Self {
+        FailedStart { error, added: None }
+    }
 }
 
 /// A backup whose database copy is taken, and who asked for it (`None`:

@@ -46,6 +46,7 @@ Either one installs:
 | `/usr/bin/parallax` | the binary (static, musl) |
 | `/usr/lib/systemd/system/parallax.service` | the service |
 | `/usr/lib/systemd/system/parallax-tailscaled.service` | Parallax's own subnet router, for Tailscale peers (below) |
+| `/usr/share/parallax/tailscaled.json` | its start-up settings: stopped, no routes (below) |
 | `/usr/lib/sysusers.d/parallax.conf` | the `parallax` system user: no shell, no login |
 | `/usr/lib/tmpfiles.d/parallax.conf` | `/etc/parallax`, mode 0700, owned by `parallax` |
 | `/usr/lib/modules-load.d/parallax.conf` | loads `wireguard` at boot |
@@ -67,6 +68,7 @@ only for Tailscale peers.
 sudo install -m 0755 parallax /usr/bin/parallax
 sudo install -m 0644 packaging/systemd/parallax.service /usr/lib/systemd/system/
 sudo install -m 0644 packaging/systemd/parallax-tailscaled.service /usr/lib/systemd/system/
+sudo install -D -m 0644 packaging/tailscale/tailscaled.json /usr/share/parallax/tailscaled.json
 sudo install -m 0644 packaging/sysusers.d/parallax.conf /usr/lib/sysusers.d/
 sudo install -m 0644 packaging/tmpfiles.d/parallax.conf /usr/lib/tmpfiles.d/
 sudo install -m 0644 packaging/modules-load.d/parallax.conf /usr/lib/modules-load.d/
@@ -294,7 +296,10 @@ distribution (Arch) or Tailscale's own repository (Debian, Ubuntu), then:
   (`systemd-analyze security` rates it 2.3). It makes `parallax` its
   operator, so the service can log it in and change its routes. Its state is
   in `/var/lib/parallax-tailscale`; its socket is Tailscale's usual one, so
-  `tailscale status` works as always.
+  `tailscale status` works as always. It starts stopped and advertising
+  nothing, whatever it saved (`/usr/share/parallax/tailscaled.json`), and
+  routes only once the service brings it up after its firewall: after a
+  crash or a power cut it starts before Parallax, with no firewall yet.
 - **This machine is already on Tailscale** (`tailscaled.service`, logged in
   to your Headscale): leave `parallax-tailscaled` off. Parallax uses that
   client without changing it; `parallax doctor` says what to run.

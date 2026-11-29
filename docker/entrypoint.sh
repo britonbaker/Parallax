@@ -67,12 +67,15 @@ parallax keygen --if-missing --write-config
 # The image's own is kept running: nothing else would start it again if it
 # exited, and the container stays up as long as the daemon does (#80).
 # `--cleanup` clears what an exited one left, as parallax-tailscaled.service does.
+# `--config` starts it stopped and advertising nothing, as that unit does: it
+# routes only once the daemon brings it up, after its firewall (#120).
 keep_tailscaled() {
     : >/var/log/tailscaled.log
     while :; do
         tailscaled --cleanup >>/var/log/tailscaled.log 2>&1 || true
-        tailscaled --state=/var/lib/tailscale/tailscaled.state --socket=/var/run/tailscale/tailscaled.sock \
-            --tun=tailscale0 --port=41641 >>/var/log/tailscaled.log 2>&1 || true
+        tailscaled --config=/usr/share/parallax/tailscaled.json --state=/var/lib/tailscale/tailscaled.state \
+            --socket=/var/run/tailscale/tailscaled.sock --tun=tailscale0 --port=41641 \
+            >>/var/log/tailscaled.log 2>&1 || true
         echo "parallax: warning: tailscaled exited; starting it again in 5 s (/var/log/tailscaled.log)" >&2
         sleep 5
     done
