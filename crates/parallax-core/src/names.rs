@@ -351,16 +351,17 @@ fn openings(config: &Config) -> Openings<'_> {
         .collect()
 }
 
-/// Each peer's grants (its own and every `everyone` grant), by peer name.
+/// Each peer's grants (its own and every `everyone` grant), by peer name;
+/// none for a peer without any.
 fn holdings(config: &Config) -> BTreeMap<&str, BTreeSet<&str>> {
-    let mut out = BTreeMap::new();
-    for t in tier::tiers(config) {
-        let grants: BTreeSet<&str> = t.grants.iter().map(|g| g.name.as_str()).collect();
-        for p in &t.peers {
-            out.insert(p.name.as_str(), grants.clone());
-        }
-    }
-    out
+    config
+        .peers
+        .iter()
+        .map(|p| {
+            let grants = tier::grant_names(config, p).into_iter().collect();
+            (p.name.as_str(), grants)
+        })
+        .collect()
 }
 
 /// What `old` had, for telling whether a rule's problem in `new` is old.
@@ -371,8 +372,8 @@ struct Before<'a> {
     gone: BTreeSet<&'a str>,
     /// `old`'s `everyone` grants.
     everyone: BTreeSet<&'a str>,
-    /// What gave a peer of `old` nothing on the home's public IP, by grant.
-    gave_nothing: Openings<'a>,
+    /// Grants a tier of `old` that doesn't reach everything held.
+    limited: BTreeSet<&'a str>,
     /// Names that didn't resolve under `old`, or whose answer it refused.
     broken: BTreeSet<&'a str>,
 }
@@ -384,18 +385,6 @@ impl<'a> Before<'a> {
         resolved: &Resolved,
         new: &Config,
     ) -> Before<'a> {
-        let mut gave_nothing: Openings<'a> = BTreeMap::new();
-        let mut broken = BTreeSet::new();
-        for (about, _) in problems_about(old, old_public_ip, resolved) {
-            match about {
-                About::Name(name) => {
-                    broken.insert(name);
-                }
-                About::Opening(grant, opening) => {
-                    gave_nothing.entry(grant).or_default().insert(opening);
-                }
-            }
-        }
         Before {
             openings: openings(old),
             holdings: holdings(old),
@@ -405,8 +394,19 @@ impl<'a> Before<'a> {
                 .filter(|g| g.everyone)
                 .map(|g| g.name.as_str())
                 .collect(),
-            gave_nothing,
-            broken,
+            limited: tier::tiers(old)
+                .into_iter()
+                .filter(|t| !t.reaches_everything())
+                .flat_map(|t| t.grants.into_iter().map(|g| g.name.as_str()))
+                .collect(),
+            broken: used(old)
+                .into_iter()
+                .filter(|name| {
+                    resolved.get(*name).is_none_or(|addresses| {
+                        refused(old, old_public_ip, name, addresses).is_some()
+                    })
+                })
+                .collect(),
             gone: old
                 .grants
                 .iter()
@@ -426,28 +426,29 @@ impl<'a> Before<'a> {
         }
     }
 
-    fn opened(map: &Openings<'_>, grant: &str, opening: &Opening<'_>) -> bool {
-        map.get(grant).is_some_and(|set| set.contains(opening))
+    fn opened(&self, grant: &str, opening: &Opening<'_>) -> bool {
+        self.openings
+            .get(grant)
+            .is_some_and(|set| set.contains(opening))
     }
 
     /// `peer` held `opening` through `grant` of `new` before. A peer new
     /// by name (or renamed) has no before of its own. It counts as having
-    /// held it if the rule already gave a limited peer nothing, or `grant`
-    /// is for everyone now and was before: adding a peer isn't refused for
-    /// what an `everyone` grant had all along (#85), but giving a new peer
-    /// a grant only the owner held is.
+    /// held it if a limited peer held it (the caller checks its name gave
+    /// nothing there then, so it gave that peer nothing too), or `grant` is
+    /// for everyone now and was before, held by a peer: adding a peer isn't
+    /// refused for what an `everyone` grant had all along (#85), but giving
+    /// a new peer a grant only the owner held is.
     fn held(&self, peer: &str, grant: &str, opening: &Opening<'_>, everyone: bool) -> bool {
         let was = self.was(grant);
         match self.holdings.get(peer) {
             Some(grants) => was
                 .into_iter()
-                .any(|g| grants.contains(g) && Self::opened(&self.openings, g, opening)),
+                .any(|g| grants.contains(g) && self.opened(g, opening)),
             None => was.into_iter().any(|g| {
-                Self::opened(&self.gave_nothing, g, opening)
-                    || (everyone
-                        && self.everyone.contains(g)
-                        && Self::opened(&self.openings, g, opening)
-                        && !self.holdings.is_empty())
+                self.opened(g, opening)
+                    && (self.limited.contains(g)
+                        || (everyone && self.everyone.contains(g) && !self.holdings.is_empty()))
             }),
         }
     }
@@ -1694,5 +1695,46 @@ mod tests {
             asked_by_save(Some(&old), &old, moved, &at_home),
             BTreeSet::from([NAS])
         );
+    }
+
+    #[test]
+    fn a_peer_without_grants_isnt_judged_as_new() {
+        // `family` gives every port of NAS, on the home's public IP: a
+        // problem for sister-phone already. The laptop had no grants.
+        let (mut old, known) = every_port_at_home();
+        old.peers[1].grants.clear();
+        let mut new = old.clone();
+        new.peers[1].grants = vec!["family".into()];
+        let r = FakeResolver::new();
+        assert!(check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &known).is_err());
+        let mut new = old.clone();
+        new.grants[1].everyone = true;
+        assert!(check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &known).is_err());
+    }
+
+    #[test]
+    fn renaming_a_peer_on_a_broken_name_keeps_its_problem_old() {
+        // The public IP moved; NAS's cached answer is the old one.
+        let (old, known) = every_port_at_home();
+        let moved = Ipv4Addr::new(5, 6, 7, 8);
+        let mut new = old.clone();
+        new.peers[2].name = "sisters-phone".into();
+        let r = FakeResolver::new().answer(NAS, home_dns(), &[moved]);
+        let saved = check_save(Some(&old), Some(moved), &new, Some(moved), &r, &known);
+        assert!(saved.is_ok(), "{saved:?}");
+    }
+
+    #[test]
+    fn the_first_peer_on_an_everyone_grant_is_judged_like_a_new_rule() {
+        // Nobody held `web` yet, so nobody had what it gives nothing.
+        let (mut old, known) = owner_only_web();
+        old.peers.clear();
+        old.grants[2].everyone = true;
+        let mut new = old.clone();
+        let mut guest = canonical_config().peers[2].clone();
+        guest.grants.clear();
+        new.peers.push(guest);
+        let r = FakeResolver::new();
+        assert!(check_save(Some(&old), Some(HOME), &new, Some(HOME), &r, &known).is_err());
     }
 }

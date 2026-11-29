@@ -80,8 +80,8 @@ home's DNS stays the only place a machine's address is written down.
   didn't resolve, or it was on the public IP already) and every peer it
   now gives nothing held the rule before, through the same grant or one a
   rename replaced. A peer new by name has no before: the rule counts as
-  held if it already gave a limited peer nothing, or its grant was and is
-  for everyone. So renaming, a new public IP, taking access away (a grant
+  held if it already gave a limited peer nothing, or its grant was for
+  everyone, held by a peer, and still is. So renaming, a new public IP, taking access away (a grant
   from a peer that reached everything) or adding a peer to an `everyone`
   grant is never refused for what it reveals, while adding the rule to a
   grant, giving a peer a grant whose rule gives it nothing, setting the
@@ -90,9 +90,10 @@ home's DNS stays the only place a machine's address is written down.
   answer for, the old resolvers are asked what it was. A name that
   doesn't resolve through new resolvers is refused when the old ones
   still answer for it. When a change moves where the public IP comes from
-  and the lookup fails, its names are judged with the IP unknown, not the
-  old settings' address. Without a daemon, the CLI saves without asking
-  DNS; the daemon warns when it starts.
+  (or the IP known wasn't found from the new settings) and the lookup
+  fails, its names are judged with the IP unknown, not the last address.
+  Without a daemon, the CLI saves without asking DNS; the daemon warns
+  when it starts.
 - **DNS for the tier.** A host granted by name, or a granted service whose
   host is a name, lets the tier look that name up (one name, not its zone),
   like a service's `hostnames`.

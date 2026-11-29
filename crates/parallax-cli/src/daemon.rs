@@ -668,18 +668,18 @@ fn public_ip_source(config: &Config) -> Source {
 }
 
 /// The home's public IP a save judges names by: what its own lookup found,
-/// else the last one known. Not when the change moved where the IP comes
-/// from (or needs it again after nothing did) and that lookup failed: the last address is the old settings', and
+/// else the last one known. A save looks only when the last one wasn't
+/// found from the new settings (they moved, nothing needed it for a while,
+/// it's from before a restart), so when that lookup fails the last address
 /// mustn't vouch for a name at it as the home's (#98).
 fn judged_public_ip(
     found: Option<&Result<Found, Vec<String>>>,
-    moved: bool,
     last: Option<Ipv4Addr>,
 ) -> Option<Ipv4Addr> {
     match found {
         Some(Ok(found)) => Some(found.address),
-        Some(Err(_)) if moved => None,
-        _ => last,
+        Some(Err(_)) => None,
+        None => last,
     }
 }
 
@@ -1896,7 +1896,7 @@ impl Engine {
             Some(Ok(found)) => Some(found.address),
             _ => self.view.public_ip,
         };
-        let judged_ip = judged_public_ip(found.as_ref(), elsewhere, self.view.public_ip);
+        let judged_ip = judged_public_ip(found.as_ref(), self.view.public_ip);
         // Blocks this thread for those names' lookups only, up to a few
         // seconds per resolver asked (a name nothing knows is asked through
         // the old resolvers too, when the change moved it): names with an
@@ -1912,7 +1912,7 @@ impl Engine {
         .map_err(|mut problems| {
             // Why a name at the home's public IP may have been refused.
             if let Some(Err(why)) = &found {
-                problems.push(crate::public_ip_lookup_failed(why, self.view.public_ip));
+                problems.push(crate::public_ip_lookup_failed(why, judged_ip));
             }
             refuse(anyhow!("{}", problems.join("; ")))
         })?;
@@ -2075,25 +2075,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_lookup_for_moved_settings_leaves_the_public_ip_unknown() {
+    fn a_failed_lookup_leaves_the_public_ip_unknown() {
         let last = Some(Ipv4Addr::new(1, 2, 3, 4));
         let found = Found {
             address: Ipv4Addr::new(1, 2, 3, 5),
             source: "the endpoint".into(),
         };
         let failed: Result<Found, Vec<String>> = Err(vec!["no answer".into()]);
-        assert_eq!(judged_public_ip(None, false, last), last);
-        assert_eq!(judged_public_ip(None, true, last), last);
-        for moved in [false, true] {
-            assert_eq!(
-                judged_public_ip(Some(&Ok(found.clone())), moved, last),
-                Some(found.address)
-            );
-        }
-        // The same settings, looked up again: the last address is theirs.
-        assert_eq!(judged_public_ip(Some(&failed), false, last), last);
-        // Moved: the last address was the old settings'.
-        assert_eq!(judged_public_ip(Some(&failed), true, last), None);
+        // Not looked: the last address was found from these settings.
+        assert_eq!(judged_public_ip(None, last), last);
+        assert_eq!(
+            judged_public_ip(Some(&Ok(found.clone())), last),
+            Some(found.address)
+        );
+        // Looked, since the last address wasn't found from these settings.
+        assert_eq!(judged_public_ip(Some(&failed), last), None);
     }
 
     #[test]
