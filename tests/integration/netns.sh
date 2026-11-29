@@ -1143,7 +1143,13 @@ for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
 kill -0 "$pid" 2>/dev/null && fail "(ab) the daemon did not stop on SIGTERM"
 start_daemon 1
 # wg0 is new: the clients' sessions are gone until they handshake again (up to ~15 s).
-for _ in $(seq 10); do [ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] && break; done
+# Traffic from each starts it; wait for all three, so a BLOCKED below means the firewall.
+for _ in $(seq 30); do
+    for src in $LAPTOP $GUEST $FRIEND; do curl_as $src -m 1 http://198.18.1.1:9090/ >/dev/null; done
+    inns gw wg show wg0 latest-handshakes | awk '$2 == 0 { n++ } END { exit n > 0 || NR < 3 }' && break
+done
+inns gw wg show wg0 latest-handshakes | awk '$2 == 0 { n++ } END { exit n > 0 || NR < 3 }' \
+    || { inns gw wg show wg0 latest-handshakes; fail "(ab) the clients did not reconnect after the restart"; }
 [ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] || fail "(ab) friend's direct access after a restart without the CA bundle"
 [ "$(curl_as $GUEST http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) guest got family back with the restart"
 [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the restarted proxy served friend without its CA bundle"
