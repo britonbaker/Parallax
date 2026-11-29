@@ -71,8 +71,11 @@ socket.
   either. Firewall, WireGuard and DNS take the whole change; the proxy gets
   only the proxied access the last apply had too. The apply counts as
   failed and is retried each minute, so the held-back access follows once
-  the file is back. Refusing the whole change kept its removals from going
-  live, and changes from Headscale have nobody to refuse them to.
+  the file is back. A daemon starting on such a change comes up the same
+  way, with no proxied site served until the check passes. Refusing the
+  whole change kept its removals from going live, changes from Headscale
+  have nobody to refuse them to, and a refused first apply would keep the
+  gateway down.
 - **One writer, in order.** A dedicated engine thread owns the database and
   does everything that changes state (saves, applies, restores), so blocking
   work (`nft`, `wg`, `ip`) never stalls DNS or the proxy. Only that has to

@@ -205,6 +205,8 @@ mkdir -p "$WORK/ca" "$WORK/certs/immich.mydomain.com"
 cat "$WORK/ca/leaf.pem" "$WORK/ca/ca.pem" > "$WORK/certs/immich.mydomain.com/fullchain.pem"
 cp "$WORK/ca/leaf.key" "$WORK/certs/immich.mydomain.com/privkey.pem"
 CA="$WORK/ca/ca.pem"
+# The clients' own copy: (ab) takes the proxy's bundle away, not theirs.
+cp "$CA" "$WORK/ca/client-ca.pem"
 
 # ---------------------------------------------------------------- services
 serve() { # ns, address, port, body
@@ -577,7 +579,7 @@ curl_as() { # src, [curl args...], url  -> body or "BLOCKED"
 }
 https_as() { # src, name, address, [curl args...]  -> body or "BLOCKED"
     local src=$1 name=$2 addr=$3; shift 3
-    curl_as "$src" --cacert "$CA" --resolve "$name:443:$addr" "$@" "https://$name/"
+    curl_as "$src" --cacert "$WORK/ca/client-ca.pem" --resolve "$name:443:$addr" "$@" "https://$name/"
 }
 
 LAPTOP=10.8.0.2 GUEST=10.8.0.3 FRIEND=10.8.0.4
@@ -1132,6 +1134,19 @@ sleep 0.3
 [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) guest kept Immich past the missing CA bundle"
 [ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] || fail "(ab) friend's direct access waited on the CA bundle"
 [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the proxy served friend without its CA bundle"
+# A restart still without the bundle: the saved change comes up the same way.
+pid=$(cat "$WORK/daemon.pid")
+kill -TERM "$pid"
+for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+kill -0 "$pid" 2>/dev/null && fail "(ab) the daemon did not stop on SIGTERM"
+start_daemon 1
+# wg0 is new: the clients' sessions are gone until they handshake again (up to ~15 s).
+for _ in $(seq 10); do [ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] && break; done
+[ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] || fail "(ab) friend's direct access after a restart without the CA bundle"
+[ "$(curl_as $GUEST http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) guest got family back with the restart"
+[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the restarted proxy served friend without its CA bundle"
+if $P status > "$WORK/status.out" 2>&1; then fail "(ab) status after the restart hides the held-back access"; fi
+grep >/dev/null 'waits until' "$WORK/status.out" || { cat "$WORK/status.out"; fail "(ab) status does not say what waits"; }
 mv "$CA.away" "$CA"
 # No apply asked for: the retry on the next tick brings friend's Immich.
 for _ in $(seq 50); do

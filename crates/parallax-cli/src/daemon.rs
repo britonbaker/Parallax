@@ -1416,21 +1416,32 @@ fn narrow_proxy(
 /// The routes an apply hands the proxy, and what the certificate check
 /// counts them as from then on: `new` and `checked` in full, or, when the
 /// proxied access the change adds is held back (#131), only what they and
-/// the last apply's `applied` both grant. Firewall, WireGuard and DNS take
-/// the change in full meanwhile: the proxy refuses who it doesn't serve.
+/// the last apply's `applied` both grant (nothing, with no apply before),
+/// on `new`'s listeners. Firewall, WireGuard and DNS take the change in
+/// full meanwhile: the proxy refuses who it doesn't serve.
 fn proxy_for(
     applied: Option<&ProxyRoutes>,
     new: ProxyRoutes,
     checked: ProxyRoutes,
     held_back: bool,
 ) -> (ProxyRoutes, ProxyRoutes) {
-    match applied.filter(|_| held_back) {
-        Some(applied) => (
-            generate::proxy::overlap(applied, &new, &[]),
-            generate::proxy::overlap(applied, &checked, &[]),
-        ),
-        None => (new, checked),
+    if !held_back {
+        return (new, checked);
     }
+    // The certificates and CA bundle stay the last apply's, as while
+    // narrowing (#104); the listeners are where the firewall now sends.
+    let both = |routes: ProxyRoutes| match applied {
+        Some(applied) => ProxyRoutes {
+            listen: routes.listen,
+            also_listen: routes.also_listen.clone(),
+            ..generate::proxy::overlap(applied, &routes, &[])
+        },
+        None => ProxyRoutes {
+            sites: Vec::new(),
+            ..routes
+        },
+    };
+    (both(new), both(checked))
 }
 
 /// After a good apply: the proxy serves the new `routes` in full, recorded
@@ -1533,10 +1544,12 @@ impl Engine {
         self.publish.send_replace(Some(self.view.clone()));
     }
 
+    /// Fails only if the gateway isn't up: proxied access held back for a
+    /// missing certificate (#131) is retried like any failed apply.
     fn first_apply(&mut self) -> anyhow::Result<()> {
         match self.apply("startup") {
-            (_, None) => Ok(()),
-            (_, Some(e)) => bail!("the first apply failed: {e}"),
+            (_, Some(e)) if self.view.applied.is_none() => bail!("the first apply failed: {e}"),
+            _ => Ok(()),
         }
     }
 
@@ -1677,6 +1690,7 @@ impl Engine {
             today,
             &self.view.learned(),
             applied_proxy,
+            true,
             |model, held_back| {
                 let (new, checked) = proxy_for(
                     applied_proxy,
@@ -1727,10 +1741,16 @@ impl Engine {
                         // connection or query may still hold.
                         self.dns_confirmed = dns_failed.is_none();
                         failed.extend(dns_failed);
-                        // Held back, the narrowing already gave the proxy
-                        // all it may serve. Without the CA bundle another
-                        // reload would only fail again.
-                        if applied.held_back.is_none() {
+                        // Held back, a proxy already serving the held routes
+                        // keeps them: without the CA bundle a reload fails
+                        // and refuses everyone. One that isn't (its routes
+                        // failed to load, or listeners to close) reloads.
+                        let serving = self.proxy_confirmed
+                            && self
+                                .proxy_routes
+                                .as_ref()
+                                .is_some_and(|served| served.serves_alike(&routes));
+                        if applied.held_back.is_none() || !serving {
                             let proxy_failed = widen_proxy(
                                 &self.rt,
                                 &servers.proxy,
@@ -2317,10 +2337,19 @@ mod tests {
             proxy_for(Some(&counted), new.clone(), checked.clone(), true).0,
             served
         );
-        // Not held back, or nothing applied to hold back to: the change in full.
+        // Not held back: the change in full.
         let full = proxy_for(Some(&applied), new.clone(), checked.clone(), false).0;
         assert!(allowed(&full, "10.8.2.2"));
-        assert!(allowed(&proxy_for(None, new, checked, true).0, "10.8.2.2"));
+        // Nothing applied yet (a restart): nothing served, but listening
+        // where the firewall sends.
+        let (none, counted) = proxy_for(None, new.clone(), checked.clone(), true);
+        assert!(none.sites.is_empty() && counted.sites.is_empty());
+        assert_eq!(none.listens(), new.listens());
+        // Moved to another port meanwhile: the old one isn't held open.
+        let mut elsewhere = applied.clone();
+        elsewhere.listen.set_port(9443);
+        let (served, _) = proxy_for(Some(&elsewhere), new.clone(), checked, true);
+        assert_eq!(served.listens(), new.listens());
     }
 
     /// `immich.mydomain.com` for `allowed`, or no site for none; neither
