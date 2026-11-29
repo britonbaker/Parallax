@@ -2,7 +2,7 @@
 //! its members are that user's nodes (ADR 0016). Creating users, pre-auth
 //! keys and logins go through the Headscale API (`parallax_core::headscale`),
 //! not through [`Transport::provision`] and [`Transport::export`], which
-//! have no API to call; the ACL policy is step 12.
+//! have no API to call. `generate` gives Headscale's policy (ADR 0017).
 
 use ipnet::Ipv4Net;
 
@@ -96,9 +96,10 @@ impl Transport for TailscaleTransport {
         })
     }
 
-    fn generate(&self, _model: &Model<'_>, _fs: &dyn FileSystem) -> Result<Vec<Artifact>> {
-        // M2: Headscale ACL policy (HuJSON), DNS config, advertised routes.
-        Ok(Vec::new())
+    /// Headscale's policy (ADR 0017). The daemon pushes it; the routes
+    /// are the subnet router's (ADR 0015).
+    fn generate(&self, model: &Model<'_>, _fs: &dyn FileSystem) -> Result<Vec<Artifact>> {
+        Ok(vec![crate::generate::headscale::render(model)?])
     }
 
     fn export(&self, _model: &Model<'_>, _peer: &Peer, _platform: Platform) -> Result<Export> {
