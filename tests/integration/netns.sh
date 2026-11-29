@@ -58,7 +58,7 @@
 # the daemon is back, (ac) a host's own tailscaled is never logged in, and one
 # Parallax logged in loses its routes, (y) an operator's expired node, its tailscaled
 # restarted, stays theirs, (ab) the proxy follows a port change without a restart,
-# and a missing CA bundle holds back only changes that add proxied access. Every change goes through
+# and without a CA bundle a change still applies, all but the proxied access it adds. Every change goes through
 # the daemon and takes effect without SIGHUP.
 set -euo pipefail
 # Under pipefail `cmd | grep -q` fails when grep stops reading before cmd has
