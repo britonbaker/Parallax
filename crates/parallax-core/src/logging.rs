@@ -229,8 +229,10 @@ fn node_holder<'a>(
 
 /// The enabled peers that `logged` picks, by tunnel address: WireGuard
 /// peers', and every node of a Tailscale peer's user in `tailnet`. From the
-/// configuration alone; expired peers count, which only means listening for
-/// traffic nobody sends.
+/// configuration alone; expired peers count. An expired WireGuard peer can't
+/// send anything, but an expired Tailscale peer's nodes stay in the tailnet
+/// and can still ask the DNS server, which refuses them: those refusals are
+/// recorded, as for a peer whose grants don't cover the name.
 fn logged_clients(
     config: &Config,
     tailnet: Option<&Tailnet>,

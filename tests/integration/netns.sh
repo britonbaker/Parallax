@@ -1599,11 +1599,14 @@ assert p["NetfilterMode"] == 0 and p["NoSNAT"] and not p["CorpDNS"] and not p["R
     phone http://198.18.1.5:8080/ >/dev/null
     inns tsc curl -s -m 3 --cacert "$CA" --resolve "immich.mydomain.com:443:$ANS" https://immich.mydomain.com/ >/dev/null || true
     inns tsc dig +short +time=2 +tries=1 @10.8.0.1 immich.mydomain.com >/dev/null || true
+    # Each kind is written on its own timer, and curl retries the blocked
+    # connection: wait for all three.
     for _ in $(seq 20); do
-        [ "$($P log show --peer phone --kind blocked,request,query | wc -l)" -ge 3 ] && break
+        LOGS=$($P log show --peer phone --limit 1000)
+        echo "$LOGS" | grep >/dev/null '  blocked  ' && echo "$LOGS" | grep >/dev/null '  request  ' \
+            && echo "$LOGS" | grep >/dev/null '  query  ' && break
         sleep 0.5
     done
-    LOGS=$($P log show --peer phone --limit 1000)
     # Under its peer, with the device: Headscale's node id and name for it.
     read -r PHONE_NODE PHONE_IP < <(node_ip phone)
     echo "$LOGS" | grep >/dev/null "  phone (device $PHONE_NODE \"phone\")  opened  tcp 198.18.1.1:9090 .*  grants family\$" \

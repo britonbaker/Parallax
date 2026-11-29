@@ -47,6 +47,17 @@ impl Owners {
         self.tailnet.as_deref()
     }
 
+    /// The very same configuration and Headscale answer: what the view
+    /// holds whenever the last save and Headscale's last answer are applied.
+    fn same(&self, other: &Owners) -> bool {
+        let tailnets = match (&self.tailnet, &other.tailnet) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        Arc::ptr_eq(&self.config, &other.config) && tailnets
+    }
+
     /// The peer `address` is, and which of its devices.
     fn holder(&self, address: Ipv4Addr) -> Option<(&str, Device<'_>)> {
         logging::holder(&self.config, self.tailnet(), address).map(|(p, d)| (p.name.as_str(), d))
@@ -81,6 +92,11 @@ fn same_holder(applied: &Owners, saved: &Owners, address: Ipv4Addr, peer: &str) 
 /// with a Tailscale device's name as Headscale gives it now: a rename isn't
 /// applied, since it changes no access.
 fn agreed(record: Option<Record>, applied: &Owners, saved: &Owners) -> Option<Record> {
+    // `record` was attributed by `applied`: with nothing saved or answered
+    // since, it agrees with itself (the per-event path's usual case).
+    if applied.same(saved) {
+        return record;
+    }
     let mut r = record.filter(|r| same_holder(applied, saved, r.source, &r.peer))?;
     if let Some(node) = r.device_id.and_then(|id| saved.tailnet()?.get(&id)) {
         r.device = Some(node.name.clone());
