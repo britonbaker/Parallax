@@ -2115,7 +2115,9 @@ print(" ".join(sorted(out)))'
         *" $OUT_IP "* | *" ANY "* | *" family "*) fail "(ad) the laptop's Tailscale SSH policy accepts another user's device ('$PRINCIPALS')" ;;
     esac
     if command -v ssh >/dev/null; then
-        [ "$(inns tsc timeout 30 "$TAILSCALE" --socket="$HS/phone/sock" ssh root@phone-laptop echo ssh-ok </dev/null 2>/dev/null)" = ssh-ok ] \
+        # Its own HOME: no ssh config of the machine's root applies.
+        mkdir -p "$WORK/ssh-home"
+        [ "$(inns tsc env HOME="$WORK/ssh-home" timeout 30 "$TAILSCALE" --socket="$HS/phone/sock" ssh root@phone-laptop echo ssh-ok </dev/null 2>/dev/null)" = ssh-ok ] \
             || fail "(ad) the phone could not log in to its user's laptop with Tailscale SSH"
     else
         echo "SKIP: (ad) a Tailscale SSH session (no ssh client); its policy is checked above"
@@ -2134,8 +2136,12 @@ print(" ".join(sorted(out)))'
         || fail "(ad) the phone's 100.100.100.100 does not answer the laptop's MagicDNS name"
     [ -z "$(mdns outsider phone-laptop.ts.mydomain.com)" ] \
         || fail "(ad) another user's device resolves the phone's user's laptop by name"
-    [ -n "$(inns tsc dig +short +time=2 +tries=1 @10.8.0.1 immich.mydomain.com || true)" ] \
-        || fail "(ad) the phone no longer resolves the home name through Parallax's DNS server"
+    HOME_ANS=$(inns tsc dig +short +time=2 +tries=1 @10.8.0.1 immich.mydomain.com || true)
+    [ -n "$HOME_ANS" ] || fail "(ad) the phone no longer resolves the home name through Parallax's DNS server"
+    # And through Tailscale's own resolver, which has MagicDNS and the split
+    # DNS Parallax gives Headscale side by side.
+    ad_wait 20 eval '[ "$(mdns phone immich.mydomain.com)" = "$HOME_ANS" ]' \
+        || fail "(ad) the phone's Tailscale resolver does not send the home name to Parallax's DNS server ('$(mdns phone immich.mydomain.com)')"
     inns gw $P doctor > "$WORK/doctor-features" 2>&1 || true
     grep -q "^ok    headscale features: .*MagicDNS names under ts.mydomain.com, certificates off.*, Taildrop on" "$WORK/doctor-features" \
         || { cat "$WORK/doctor-features"; fail "(ad) doctor does not report Headscale's Tailscale features"; }
@@ -2228,6 +2234,10 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a), next(a for a in n[
         || fail "(ad) the phone did not reach the gateway host's own Tailscale address over IPv6"
     [ "$(curl_as $GUEST "http://$GWH_IP:9097/")" = BLOCKED ] \
         || fail "(ad) a WireGuard peer reached the gateway host's Tailscale address"
+    # Only the tailnet address: the same listener on the host's other
+    # addresses stays the firewall's.
+    [ "$(phone http://10.8.0.1:9097/)" = BLOCKED ] \
+        || fail "(ad) the phone reached the gateway host's DNS address on a port no grant opens"
     printf 'GET / HTTP/1.0\r\n\r\n' | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/outsider/sock" nc "$GWH_IP" 9097 2>/dev/null \
         | grep >/dev/null gw-tailnet && fail "(ad) another user's device reached the gateway host's Tailscale address"
     kill "$GWTS" 2>/dev/null || true
@@ -2269,8 +2279,13 @@ PY
         wait "$HS_BG" || true
         start_headscale
         cert_domain() {
-            { inns tsc "$TAILSCALE" --socket="$HS/phone-laptop/sock" debug netmap 2>/dev/null || true; } \
-                | grep >/dev/null '"phone-laptop.ts.mydomain.com"'
+            { inns tsc "$TAILSCALE" --socket="$HS/phone-laptop/sock" debug netmap 2>/dev/null || true; } | python3 -c '
+import json, sys
+try:
+    domains = (json.load(sys.stdin).get("DNS") or {}).get("CertDomains") or []
+except ValueError:
+    sys.exit(2)
+sys.exit(0 if "phone-laptop.ts.mydomain.com" in domains else 1)'
         }
         ad_wait 120 cert_domain || fail "(ad) the laptop was not given its certificate name after certificates were turned on"
         inns tsc timeout 120 "$TAILSCALE" --socket="$HS/phone-laptop/sock" cert --cert-file "$ACME/laptop.crt" \
