@@ -83,17 +83,17 @@ home's DNS stays the only place a machine's address is written down.
   held if it already gave a limited peer nothing, or its grant was for
   everyone, held by a peer, and still is. So renaming, a new public IP,
   taking access away (a grant from a peer that reached everything) or
-  adding a peer to an `everyone` grant is never refused for what it reveals, while adding the rule to a
-  grant, giving a peer a grant whose rule gives it nothing, setting the
-  public IP to a working host's address, or a resolver change that moves a
-  working rule's name onto the public IP, is. For a name nothing knows an
-  answer for, the old resolvers are asked what it was. A name that
-  doesn't resolve through new resolvers is refused when the old ones
-  still answer for it. When a change moves where the public IP comes from
-  (or the IP known wasn't found from the new settings) and the lookup
-  fails, its names are judged with the IP unknown, not the last address.
-  Without a daemon, the CLI saves without asking DNS; the daemon warns
-  when it starts.
+  adding a peer to an `everyone` grant is never refused for what it
+  reveals, while adding the rule to a grant, giving a peer a grant whose
+  rule gives it nothing, setting the public IP to a working host's
+  address, or a resolver change that moves a working rule's name onto the
+  public IP, is. For a name nothing knows an answer for, the old resolvers
+  are asked what it was. A name that doesn't resolve through new resolvers
+  is refused when the old ones still answer for it. When a change moves
+  where the public IP comes from (or the IP known wasn't found from the
+  new settings) and the lookup fails, its names are judged with the IP
+  unknown, not the last address. Without a daemon, the CLI saves without
+  asking DNS; the daemon warns when it starts.
 - **DNS for the tier.** A host granted by name, or a granted service whose
   host is a name, lets the tier look that name up (one name, not its zone),
   like a service's `hostnames`.
