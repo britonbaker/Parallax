@@ -7,6 +7,13 @@
 # NETNS_DAEMON=unit runs the daemon (and a doctor) as an unprivileged user under
 # packaging/systemd/parallax.service's sandbox and capabilities, as a native
 # install does; needs systemd. The default, root, is how the Docker image runs it.
+# NETNS_SUITE picks the sections, each suite on the same fresh setup, so CI runs
+# them side by side: all (the default: every section, in order), wg (doctor, the
+# unit's first start, and (a) to (v) and (ab): WireGuard, DNS, the proxy, grants,
+# logging), and, each after a Headscale with a subnet router and a phone on it,
+# hs-core ((u), (w), (x)), hs-lifecycle ((aa), (ac), (z), (y)), hs-features ((ad))
+# and hs-parity ((ae)). The hs- suites need HEADSCALE, TAILSCALED and TAILSCALE;
+# all without them skips the Headscale sections.
 #
 # Topology (every namespace is fresh; names below are without the prefix):
 #   home    192.168.1.5   "nginx" (TLS, picks the site by Host: immich and a sibling
@@ -76,6 +83,21 @@ set -euo pipefail
 # written everything (SIGPIPE), so a check can flake or a `&& fail` pass
 # (issue #89). Let grep read it all: `cmd | grep >/dev/null pattern`.
 
+# First, so a misspelt suite fails before anything is set up, never runs less.
+SUITE="${NETNS_SUITE:-all}"
+case $SUITE in
+    all | wg | hs-core | hs-lifecycle | hs-features | hs-parity) ;;
+    *) echo "NETNS_SUITE is all, wg, hs-core, hs-lifecycle, hs-features or hs-parity, not '$SUITE'"; exit 2 ;;
+esac
+HS_ON=
+if [ -n "${HEADSCALE:-}" ] && [ -n "${TAILSCALED:-}" ] && [ -n "${TAILSCALE:-}" ]; then
+    [ "$SUITE" = wg ] || HS_ON=1
+elif [ "$SUITE" != all ] && [ "$SUITE" != wg ]; then
+    echo "NETNS_SUITE=$SUITE needs HEADSCALE, TAILSCALED and TAILSCALE (tests/integration/headscale-binaries.sh)"; exit 2
+fi
+runs() { [ "$SUITE" = all ] || [ "$SUITE" = "$1" ]; } # suite: whether its sections run
+hs_runs() { [ -n "$HS_ON" ] && runs "$1"; }           # the same, for a Headscale suite
+
 PARALLAX="${PARALLAX:-$(cd "$(dirname "$0")/../.." && pwd)/target/debug/parallax}"
 [ -x "$PARALLAX" ] || { echo "parallax binary not found at $PARALLAX (cargo build first)"; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
@@ -109,7 +131,7 @@ WORK_IN=$([ "$MODE" = unit ] && echo /run || echo /tmp)
 # tmpfs: a full one fails a case halfway with "No space left on device". Say so
 # first: the copies, and 256 MiB for databases, logs and Headscale.
 need=$(stat -L -c %s "$PARALLAX")
-for t in "${TAILSCALE:-}" "${TAILSCALED:-}"; do [ -z "$t" ] || need=$((need + $(stat -L -c %s "$t"))); done
+[ -z "$HS_ON" ] || need=$((need + $(stat -L -c %s "$TAILSCALE") + $(stat -L -c %s "$TAILSCALED")))
 need=$((need / 1024 + 256 * 1024))
 free=$(df --output=avail -k "$WORK_IN" | tail -n1)
 [ "$free" -ge "$need" ] || { echo "only $((free / 1024)) MiB free in $WORK_IN; a run needs about $((need / 1024)) MiB"; exit 2; }
@@ -366,7 +388,7 @@ cp "$PARALLAX" "$WORK/parallax"
 # The subnet router's socket, (w); the daemon runs `tailscale` from PATH.
 TS_SOCK="$WORK/tsr/sock"
 mkdir -p "$WORK/bin" "$WORK/tsr" "$WORK/hs-dns"
-if [ -n "${TAILSCALE:-}" ] && [ -n "${TAILSCALED:-}" ]; then
+if [ -n "$HS_ON" ]; then
     cp "$TAILSCALE" "$WORK/bin/tailscale"
     cp "$TAILSCALED" "$WORK/bin/tailscaled"
 fi
@@ -385,14 +407,16 @@ $P peer add guest --grant family --dns tunnel_wide --allowed-ips grants_only --k
 $P peer add friend --grant friend --allowed-ips full_tunnel --keep-private-key --platform linux \
     > "$WORK/friend.conf" 2>/dev/null
 $P validate >/dev/null
-inns gw $P doctor > "$WORK/doctor" || { cat "$WORK/doctor"; fail "doctor rejects the gateway namespace"; }
-# Root in a user namespace (as under rootless Docker) must be refused. That root
-# maps only uid 0, so run a copy it can reach (not one under someone's home).
-if inns gw unshare -U -r "$WORK/parallax" --db "$WORK/parallax.db" --socket "$SOCK" doctor > "$WORK/doctor-userns" 2>&1; then
-    fail "doctor accepted a user namespace"
+if runs wg; then
+    inns gw $P doctor > "$WORK/doctor" || { cat "$WORK/doctor"; fail "doctor rejects the gateway namespace"; }
+    # Root in a user namespace (as under rootless Docker) must be refused. That root
+    # maps only uid 0, so run a copy it can reach (not one under someone's home).
+    if inns gw unshare -U -r "$WORK/parallax" --db "$WORK/parallax.db" --socket "$SOCK" doctor > "$WORK/doctor-userns" 2>&1; then
+        fail "doctor accepted a user namespace"
+    fi
+    grep -q "^FAIL  user namespace" "$WORK/doctor-userns" || fail "doctor did not name the user namespace"
+    pass "doctor passes on the gateway and refuses a user namespace"
 fi
-grep -q "^FAIL  user namespace" "$WORK/doctor-userns" || fail "doctor did not name the user namespace"
-pass "doctor passes on the gateway and refuses a user namespace"
 
 # As a native install runs it: `nobody` (the test's stand-in for the `parallax`
 # user) in the gateway namespace, with the unit's sandbox and capabilities. Only
@@ -411,13 +435,16 @@ if [ "$MODE" = unit ]; then
     AS_UNIT=(systemd-run --quiet --collect -p User=nobody -p "NetworkNamespacePath=/run/netns/${PREFIX}gw"
         -p "ReadWritePaths=$WORK" -p "Environment=PATH=$WORK/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
         "${SANDBOX[@]}")
+    chown -R nobody "$WORK"
+fi
+if [ "$MODE" = unit ] && runs wg; then
     # A first start from nothing: the unit's own ExecStartPre lines, in order,
     # pointed at a fresh directory.
     for d in first bad none; do mkdir "$WORK/$d"; done
     sed "s|^private_key_file = .*|private_key_file = \"$WORK/first/wg-server.key\"|" "$WORK/parallax.toml" \
         > "$WORK/first/parallax.toml"
     printf '[server\n' > "$WORK/bad/parallax.toml"
-    chown -R nobody "$WORK"
+    chown -R nobody "$WORK/first" "$WORK/bad" "$WORK/none"
     starts=0
     first_start() { # directory
         local line
@@ -588,7 +615,9 @@ sleep 1
 
 curl_as() { # src, [curl args...], url  -> body or "BLOCKED"
     local src=$1; shift
-    inns client curl -s -m 3 --interface "$src" "$@" || echo BLOCKED
+    # A local veth and WireGuard: an open port connects in milliseconds, so a
+    # dropped one is known in a second, not three (most checks expect drops).
+    inns client curl -s --connect-timeout 1 -m 3 --interface "$src" "$@" || echo BLOCKED
 }
 https_as() { # src, name, address, [curl args...]  -> body or "BLOCKED"
     local src=$1 name=$2 addr=$3; shift 3
@@ -597,132 +626,142 @@ https_as() { # src, name, address, [curl args...]  -> body or "BLOCKED"
 
 LAPTOP=10.8.0.2 GUEST=10.8.0.3 FRIEND=10.8.0.4
 
-# (a) mapped virtual IP lands on the real host
-[ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(a) personal -> 198.18.1.5:8080"
-[ "$(https_as $LAPTOP immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(a) personal -> immich directly"
-[ "$(https_as $LAPTOP other.mydomain.com 198.18.1.5)" = home-other-vhost ] || fail "(a) personal -> the sibling vhost directly"
-[ "$(curl_as $LAPTOP http://198.18.1.1:9090/)" = gw-self ] || fail "(a) personal -> service on the gateway host"
-pass "(a) personal peer reaches the mapped virtual address on the real host and on the gateway host"
+# A change from the command line, live when it returns ((s), (w), (ae)).
+g() { $P "$@" >/dev/null 2>"$WORK/grant.err" || { cat "$WORK/grant.err"; fail "parallax $*"; }; sleep 0.3; }
+# Activity logging's host settings ((t), (w)): byte counts, and a short
+# TIME_WAIT, which ends closed TCP flows at once.
+log_settings() {
+    inns gw sysctl -qw net.netfilter.nf_conntrack_acct=1
+    inns gw sysctl -qw net.netfilter.nf_conntrack_tcp_timeout_time_wait=1
+}
 
-# (b) DNS answers in virtual space
-ANS=$(inns client dig +short -b $LAPTOP @10.8.0.1 immich.mydomain.com)
-[ "$ANS" = 198.18.1.5 ] || fail "(b) DNS answered '$ANS'"
-pass "(b) DNS rewrites immich.mydomain.com to 198.18.1.5"
+if runs wg; then
+    # (a) mapped virtual IP lands on the real host
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(a) personal -> 198.18.1.5:8080"
+    [ "$(https_as $LAPTOP immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(a) personal -> immich directly"
+    [ "$(https_as $LAPTOP other.mydomain.com 198.18.1.5)" = home-other-vhost ] || fail "(a) personal -> the sibling vhost directly"
+    [ "$(curl_as $LAPTOP http://198.18.1.1:9090/)" = gw-self ] || fail "(a) personal -> service on the gateway host"
+    pass "(a) personal peer reaches the mapped virtual address on the real host and on the gateway host"
 
-# (c) guest: granted host:port works, everything else is dropped despite 0.0.0.0/0
-[ "$(curl_as $GUEST http://198.18.1.5:8080/)" = BLOCKED ] || fail "(c) guest reached a non-granted port"
-[ "$(curl_as $GUEST http://198.18.1.1:9090/)" = gw-self ] || fail "(c) guest -> granted service on the gateway host"
-[ "$(curl_as $GUEST http://198.18.1.1:9091/)" = BLOCKED ] || fail "(c) guest reached a non-granted port on the gateway host"
-[ "$(curl_as $GUEST http://198.18.1.1:8080/)" = BLOCKED ] || fail "(c) guest reached the gateway LAN address"
-ANS=$(inns client dig +short +time=1 +tries=1 -b $GUEST @10.8.0.1 immich.mydomain.com || true)
-[ "$ANS" = 198.18.1.5 ] || fail "(c) guest could not look up its granted name (tunnel-wide DNS): '$ANS'"
-pass "(c) guest reaches only its granted host:port; wider AllowedIPs change nothing"
+    # (b) DNS answers in virtual space
+    ANS=$(inns client dig +short -b $LAPTOP @10.8.0.1 immich.mydomain.com)
+    [ "$ANS" = 198.18.1.5 ] || fail "(b) DNS answered '$ANS'"
+    pass "(b) DNS rewrites immich.mydomain.com to 198.18.1.5"
 
-# (d) reapply is idempotent
-inns gw nft list table inet parallax > "$WORK/nft1"; inns gw wg showconf wg0 > "$WORK/wg1"
-apply
-inns gw nft list table inet parallax > "$WORK/nft2"; inns gw wg showconf wg0 > "$WORK/wg2"
-diff -q "$WORK/nft1" "$WORK/nft2" >/dev/null || fail "(d) nft ruleset changed on reapply"
-diff -q "$WORK/wg1" "$WORK/wg2" >/dev/null || fail "(d) wg config changed on reapply"
-[ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(d) traffic broken after reapply"
-pass "(d) reapply is idempotent"
+    # (c) guest: granted host:port works, everything else is dropped despite 0.0.0.0/0
+    [ "$(curl_as $GUEST http://198.18.1.5:8080/)" = BLOCKED ] || fail "(c) guest reached a non-granted port"
+    [ "$(curl_as $GUEST http://198.18.1.1:9090/)" = gw-self ] || fail "(c) guest -> granted service on the gateway host"
+    [ "$(curl_as $GUEST http://198.18.1.1:9091/)" = BLOCKED ] || fail "(c) guest reached a non-granted port on the gateway host"
+    [ "$(curl_as $GUEST http://198.18.1.1:8080/)" = BLOCKED ] || fail "(c) guest reached the gateway LAN address"
+    ANS=$(inns client dig +short +time=1 +tries=1 -b $GUEST @10.8.0.1 immich.mydomain.com || true)
+    [ "$ANS" = 198.18.1.5 ] || fail "(c) guest could not look up its granted name (tunnel-wide DNS): '$ANS'"
+    pass "(c) guest reaches only its granted host:port; wider AllowedIPs change nothing"
 
-# (e) changes through the daemon: eight `peer add`s at once all land, with distinct
-# addresses, and are live on wg0 when each command returns (one writer, no SIGHUP)
-ADDS=()
-for i in $(seq 8); do
-    $P peer add "dev$i" --grant family >/dev/null 2>"$WORK/add$i.err" &
-    ADDS+=($!)
-done
-for i in $(seq 8); do
-    wait "${ADDS[$((i - 1))]}" || { cat "$WORK/add$i.err"; fail "(e) concurrent peer add dev$i failed"; }
-done
-ADDRS=$($P peer show | sed -n 's/^dev[0-9]* .*address=\([^ ]*\).*/\1/p' | sort -u)
-[ "$(grep -c . <<<"$ADDRS")" = 8 ] || fail "(e) eight peers, eight addresses: '$ADDRS'"
-[ "$(inns gw wg show wg0 peers | grep -c .)" = 11 ] || fail "(e) the new peers are not on wg0"
-for i in $(seq 8); do $P peer remove "dev$i" >/dev/null 2>&1 || fail "(e) peer remove dev$i"; done
-[ "$(inns gw wg show wg0 peers | grep -c .)" = 3 ] || fail "(e) removed peers are still on wg0"
-grep -q 'applying (SIGHUP)' "$WORK/daemon.log" && fail "(e) something sent SIGHUP"
-pass "(e) concurrent peer adds through the daemon land with distinct addresses and apply on save"
+    # (d) reapply is idempotent
+    inns gw nft list table inet parallax > "$WORK/nft1"; inns gw wg showconf wg0 > "$WORK/wg1"
+    apply
+    inns gw nft list table inet parallax > "$WORK/nft2"; inns gw wg showconf wg0 > "$WORK/wg2"
+    diff -q "$WORK/nft1" "$WORK/nft2" >/dev/null || fail "(d) nft ruleset changed on reapply"
+    diff -q "$WORK/wg1" "$WORK/wg2" >/dev/null || fail "(d) wg config changed on reapply"
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(d) traffic broken after reapply"
+    pass "(d) reapply is idempotent"
 
-# (f) colliding guest network: same name pattern, both boxes at 192.168.1.5
-FOREIGN=$(inns client dig +short @192.168.1.5 immich.hisdomain.com)   # via lan0, local resolver
-[ "$FOREIGN" = 192.168.1.5 ] || fail "(f) foreign resolver answered '$FOREIGN'"
-HOME_ANS=$(inns client dig +short -b $LAPTOP @10.8.0.1 immich.mydomain.com)
-[ "$HOME_ANS" = 198.18.1.5 ] || fail "(f) home name via the gateway answered '$HOME_ANS'"
-[ "$(inns client curl -s -m 3 --resolve immich.hisdomain.com:443:$FOREIGN http://immich.hisdomain.com:443/)" = foreign-immich ] \
-    || fail "(f) immich.hisdomain.com did not reach the foreign box"
-[ "$(https_as $LAPTOP immich.mydomain.com "$HOME_ANS")" = home-immich ] \
-    || fail "(f) immich.mydomain.com did not reach the home box"
-pass "(f) foreign 192.168.1.5 and home 198.18.1.5 are both reachable, names resolve to the right one"
+    # (e) changes through the daemon: eight `peer add`s at once all land, with distinct
+    # addresses, and are live on wg0 when each command returns (one writer, no SIGHUP)
+    ADDS=()
+    for i in $(seq 8); do
+        $P peer add "dev$i" --grant family >/dev/null 2>"$WORK/add$i.err" &
+        ADDS+=($!)
+    done
+    for i in $(seq 8); do
+        wait "${ADDS[$((i - 1))]}" || { cat "$WORK/add$i.err"; fail "(e) concurrent peer add dev$i failed"; }
+    done
+    ADDRS=$($P peer show | sed -n 's/^dev[0-9]* .*address=\([^ ]*\).*/\1/p' | sort -u)
+    [ "$(grep -c . <<<"$ADDRS")" = 8 ] || fail "(e) eight peers, eight addresses: '$ADDRS'"
+    [ "$(inns gw wg show wg0 peers | grep -c .)" = 11 ] || fail "(e) the new peers are not on wg0"
+    for i in $(seq 8); do $P peer remove "dev$i" >/dev/null 2>&1 || fail "(e) peer remove dev$i"; done
+    [ "$(inns gw wg show wg0 peers | grep -c .)" = 3 ] || fail "(e) removed peers are still on wg0"
+    grep -q 'applying (SIGHUP)' "$WORK/daemon.log" && fail "(e) something sent SIGHUP"
+    pass "(e) concurrent peer adds through the daemon land with distinct addresses and apply on save"
 
-# (g) the proxy: the guest reaches Immich by name, and nothing else on that box
-ANS=$(inns client dig +short +time=1 +tries=1 -b $GUEST @10.8.0.1 immich.mydomain.com || true)
-[ "$(https_as $GUEST immich.mydomain.com "$ANS" -w ' %{http_version}')" = "home-immich 2" ] \
-    || fail "(g) guest -> immich by name through the proxy (HTTP/2)"
-[ "$(https_as $GUEST immich.mydomain.com "$ANS" --http1.1)" = home-immich ] \
-    || fail "(g) guest -> immich by name through the proxy (HTTP/1.1)"
-[ "$(curl_as $GUEST -k https://198.18.1.5/)" = BLOCKED ] || fail "(g) guest reached the raw IP (no SNI)"
-[ "$(https_as $GUEST other.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(g) guest reached the sibling vhost"
-[ "$(https_as $GUEST other.mydomain.com 198.18.1.5 -k)" = BLOCKED ] || fail "(g) guest reached the sibling vhost (no verify)"
-CODE=$(https_as $GUEST immich.mydomain.com 198.18.1.5 --http1.1 -H 'Host: other.mydomain.com' -o /dev/null -w '%{http_code}')
-[ "$CODE" = 421 ] || fail "(g) Host != SNI answered '$CODE'"
-CODE=$(https_as $GUEST immich.mydomain.com 198.18.1.5 --http2 -H 'Host: other.mydomain.com' -o /dev/null -w '%{http_code} %{http_version}')
-[ "$CODE" = "421 2" ] || fail "(g) HTTP/2 :authority != SNI answered '$CODE'"
-[ "$(curl_as $GUEST http://198.18.1.5:443/)" = BLOCKED ] || fail "(g) guest spoke plain HTTP to 443"
-pass "(g) guest reaches immich by name through the proxy; raw IP, sibling vhost, Host and :authority mismatches fail"
+    # (f) colliding guest network: same name pattern, both boxes at 192.168.1.5
+    FOREIGN=$(inns client dig +short @192.168.1.5 immich.hisdomain.com)   # via lan0, local resolver
+    [ "$FOREIGN" = 192.168.1.5 ] || fail "(f) foreign resolver answered '$FOREIGN'"
+    HOME_ANS=$(inns client dig +short -b $LAPTOP @10.8.0.1 immich.mydomain.com)
+    [ "$HOME_ANS" = 198.18.1.5 ] || fail "(f) home name via the gateway answered '$HOME_ANS'"
+    [ "$(inns client curl -s -m 3 --resolve immich.hisdomain.com:443:$FOREIGN http://immich.hisdomain.com:443/)" = foreign-immich ] \
+        || fail "(f) immich.hisdomain.com did not reach the foreign box"
+    [ "$(https_as $LAPTOP immich.mydomain.com "$HOME_ANS")" = home-immich ] \
+        || fail "(f) immich.mydomain.com did not reach the home box"
+    pass "(f) foreign 192.168.1.5 and home 198.18.1.5 are both reachable, names resolve to the right one"
 
-# (h) internet: public addresses only, except for an all_networks tier
-[ "$(curl_as $FRIEND http://9.9.9.9/)" = internet ] || fail "(h) friend -> a public address"
-[ "$(curl_as $FRIEND http://10.99.0.5/)" = BLOCKED ] || fail "(h) friend reached a private subnet through the router"
-[ "$(curl_as $FRIEND http://198.18.1.5:8080/)" = BLOCKED ] || fail "(h) friend reached a configured network"
-[ "$(curl_as $LAPTOP http://10.99.0.5/)" = vlan ] || fail "(h) personal (all_networks) -> a private subnet through the router"
-[ "$(curl_as $GUEST http://9.9.9.9/)" = BLOCKED ] || fail "(h) guest without internet reached a public address"
-pass "(h) internet reaches public addresses only; all_networks keeps private space"
+    # (g) the proxy: the guest reaches Immich by name, and nothing else on that box
+    ANS=$(inns client dig +short +time=1 +tries=1 -b $GUEST @10.8.0.1 immich.mydomain.com || true)
+    [ "$(https_as $GUEST immich.mydomain.com "$ANS" -w ' %{http_version}')" = "home-immich 2" ] \
+        || fail "(g) guest -> immich by name through the proxy (HTTP/2)"
+    [ "$(https_as $GUEST immich.mydomain.com "$ANS" --http1.1)" = home-immich ] \
+        || fail "(g) guest -> immich by name through the proxy (HTTP/1.1)"
+    [ "$(curl_as $GUEST -k https://198.18.1.5/)" = BLOCKED ] || fail "(g) guest reached the raw IP (no SNI)"
+    [ "$(https_as $GUEST other.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(g) guest reached the sibling vhost"
+    [ "$(https_as $GUEST other.mydomain.com 198.18.1.5 -k)" = BLOCKED ] || fail "(g) guest reached the sibling vhost (no verify)"
+    CODE=$(https_as $GUEST immich.mydomain.com 198.18.1.5 --http1.1 -H 'Host: other.mydomain.com' -o /dev/null -w '%{http_code}')
+    [ "$CODE" = 421 ] || fail "(g) Host != SNI answered '$CODE'"
+    CODE=$(https_as $GUEST immich.mydomain.com 198.18.1.5 --http2 -H 'Host: other.mydomain.com' -o /dev/null -w '%{http_code} %{http_version}')
+    [ "$CODE" = "421 2" ] || fail "(g) HTTP/2 :authority != SNI answered '$CODE'"
+    [ "$(curl_as $GUEST http://198.18.1.5:443/)" = BLOCKED ] || fail "(g) guest spoke plain HTTP to 443"
+    pass "(g) guest reaches immich by name through the proxy; raw IP, sibling vhost, Host and :authority mismatches fail"
 
-# (i) nothing else on the gateway: other ports, the proxy, the Docker bridge, the public address
-[ "$(inns gw curl -s -m 3 http://172.17.0.2/)" = container ] || fail "(i) the container is not up"
-for src in $GUEST $FRIEND; do
-    [ "$(curl_as $src http://172.17.0.1:9090/)" = BLOCKED ] || fail "(i) $src reached the Docker bridge address"
-    [ "$(curl_as $src http://172.17.0.2/)" = BLOCKED ] || fail "(i) $src reached a container"
-    [ "$(curl_as $src http://203.0.113.1:9090/)" = BLOCKED ] || fail "(i) $src reached the gateway's public address"
-    [ "$(curl_as $src http://10.8.0.1:9091/)" = BLOCKED ] || fail "(i) $src reached another port on the gateway"
-done
-for src in $LAPTOP $FRIEND; do
-    [ "$(curl_as $src -k --resolve immich.mydomain.com:8443:10.8.0.1 https://immich.mydomain.com:8443/)" = BLOCKED ] \
-        || fail "(i) $src reached the proxy port without a proxied grant"
-done
-pass "(i) other gateway ports, the proxy port, the Docker bridge and the public address are dropped"
+    # (h) internet: public addresses only, except for an all_networks tier
+    [ "$(curl_as $FRIEND http://9.9.9.9/)" = internet ] || fail "(h) friend -> a public address"
+    [ "$(curl_as $FRIEND http://10.99.0.5/)" = BLOCKED ] || fail "(h) friend reached a private subnet through the router"
+    [ "$(curl_as $FRIEND http://198.18.1.5:8080/)" = BLOCKED ] || fail "(h) friend reached a configured network"
+    [ "$(curl_as $LAPTOP http://10.99.0.5/)" = vlan ] || fail "(h) personal (all_networks) -> a private subnet through the router"
+    [ "$(curl_as $GUEST http://9.9.9.9/)" = BLOCKED ] || fail "(h) guest without internet reached a public address"
+    pass "(h) internet reaches public addresses only; all_networks keeps private space"
 
-# (j) IPv6: the gateway forwards it, a peer sends it, and the firewall drops it.
-# WireGuard alone would drop it (AllowedIPs is IPv4), so widen the guest's on the gateway.
-inns gw sysctl -qw net.ipv6.conf.all.forwarding=1
-inns gw ip -6 addr add fd00:1::1/64 dev eth0 nodad
-inns home ip -6 addr add fd00:1::5/64 dev lan0 nodad
-inns home ip -6 route add fd00:8::/64 via fd00:1::1
-inns gw ip -6 route add fd00:8::/64 dev wg0
-inns client ip -6 addr add fd00:8::2/128 dev wgf nodad
-inns client ip -6 route add fd00:1::/64 dev wgf
-inns client wg set wgf peer "$GW_PUB" allowed-ips 0.0.0.0/0,::/0
-GUEST_PUB=$(inns client wg show wgf public-key)
-widen() { inns gw wg set wg0 peer "$GUEST_PUB" allowed-ips 10.8.0.3/32,fd00:8::2/128; }
-ping6_as() { inns client ping -6 -c 1 -W 2 -I fd00:8::2 "$1" >/dev/null 2>&1 && echo reached || echo BLOCKED; }
-widen
-inns gw nft flush chain inet parallax input
-inns gw nft flush chain inet parallax forward
-[ "$(ping6_as fd00:1::5)" = reached ] || fail "(j) IPv6 setup: without Parallax's rules the guest can't reach home"
-[ "$(ping6_as fd00:1::1)" = reached ] || fail "(j) IPv6 setup: without Parallax's rules the guest can't reach the gateway"
-apply
-widen
-[ "$(ping6_as fd00:1::5)" = BLOCKED ] || fail "(j) IPv6 from a peer was forwarded"
-[ "$(ping6_as fd00:1::1)" = BLOCKED ] || fail "(j) IPv6 from a peer reached the gateway"
-apply   # back to IPv4-only AllowedIPs
-pass "(j) IPv6 from a peer is dropped, forwarded or to the gateway"
+    # (i) nothing else on the gateway: other ports, the proxy, the Docker bridge, the public address
+    [ "$(inns gw curl -s -m 3 http://172.17.0.2/)" = container ] || fail "(i) the container is not up"
+    for src in $GUEST $FRIEND; do
+        [ "$(curl_as $src http://172.17.0.1:9090/)" = BLOCKED ] || fail "(i) $src reached the Docker bridge address"
+        [ "$(curl_as $src http://172.17.0.2/)" = BLOCKED ] || fail "(i) $src reached a container"
+        [ "$(curl_as $src http://203.0.113.1:9090/)" = BLOCKED ] || fail "(i) $src reached the gateway's public address"
+        [ "$(curl_as $src http://10.8.0.1:9091/)" = BLOCKED ] || fail "(i) $src reached another port on the gateway"
+    done
+    for src in $LAPTOP $FRIEND; do
+        [ "$(curl_as $src -k --resolve immich.mydomain.com:8443:10.8.0.1 https://immich.mydomain.com:8443/)" = BLOCKED ] \
+            || fail "(i) $src reached the proxy port without a proxied grant"
+    done
+    pass "(i) other gateway ports, the proxy port, the Docker bridge and the public address are dropped"
 
-# (k) revoking a grant cuts connections that are already open: forwarded to the LAN,
-# to a service on the gateway host, and through the proxy. The laptop's connection
-# is the control: its grants don't change, so it must survive the same apply.
-inns client python3 - "$WORK/hold" "$CA" <<'PY' > "$WORK/hold.out" 2>&1 &
+    # (j) IPv6: the gateway forwards it, a peer sends it, and the firewall drops it.
+    # WireGuard alone would drop it (AllowedIPs is IPv4), so widen the guest's on the gateway.
+    inns gw sysctl -qw net.ipv6.conf.all.forwarding=1
+    inns gw ip -6 addr add fd00:1::1/64 dev eth0 nodad
+    inns home ip -6 addr add fd00:1::5/64 dev lan0 nodad
+    inns home ip -6 route add fd00:8::/64 via fd00:1::1
+    inns gw ip -6 route add fd00:8::/64 dev wg0
+    inns client ip -6 addr add fd00:8::2/128 dev wgf nodad
+    inns client ip -6 route add fd00:1::/64 dev wgf
+    inns client wg set wgf peer "$GW_PUB" allowed-ips 0.0.0.0/0,::/0
+    GUEST_PUB=$(inns client wg show wgf public-key)
+    widen() { inns gw wg set wg0 peer "$GUEST_PUB" allowed-ips 10.8.0.3/32,fd00:8::2/128; }
+    ping6_as() { inns client ping -6 -c 1 -W 2 -I fd00:8::2 "$1" >/dev/null 2>&1 && echo reached || echo BLOCKED; }
+    widen
+    inns gw nft flush chain inet parallax input
+    inns gw nft flush chain inet parallax forward
+    [ "$(ping6_as fd00:1::5)" = reached ] || fail "(j) IPv6 setup: without Parallax's rules the guest can't reach home"
+    [ "$(ping6_as fd00:1::1)" = reached ] || fail "(j) IPv6 setup: without Parallax's rules the guest can't reach the gateway"
+    apply
+    widen
+    [ "$(ping6_as fd00:1::5)" = BLOCKED ] || fail "(j) IPv6 from a peer was forwarded"
+    [ "$(ping6_as fd00:1::1)" = BLOCKED ] || fail "(j) IPv6 from a peer reached the gateway"
+    apply   # back to IPv4-only AllowedIPs
+    pass "(j) IPv6 from a peer is dropped, forwarded or to the gateway"
+
+    # (k) revoking a grant cuts connections that are already open: forwarded to the LAN,
+    # to a service on the gateway host, and through the proxy. The laptop's connection
+    # is the control: its grants don't change, so it must survive the same apply.
+    inns client python3 - "$WORK/hold" "$CA" <<'PY' > "$WORK/hold.out" 2>&1 &
 import os, socket, ssl, sys, threading, time
 gate, ca = sys.argv[1], sys.argv[2]
 def tcp(src, addr):
@@ -774,13 +813,13 @@ for t in threads:
 for name, *_ in cases:
     print(f"{name} {results.get(name, 'BROKEN')}", flush=True)
 PY
-PIDS+=($!)
-for _ in $(seq 50); do [ "$(grep -c '^open' "$WORK/hold.out")" = 4 ] && break; sleep 0.1; done
-[ "$(grep -c '^open' "$WORK/hold.out")" = 4 ] || { cat "$WORK/hold.out"; fail "(k) could not open the held connections"; }
-# The whole configuration (peers included), and a copy whose family grant
-# keeps only its gwapp rule.
-$P config export > "$WORK/full.toml"
-python3 - "$WORK/full.toml" > "$WORK/revoked.toml" <<'PY'
+    PIDS+=($!)
+    for _ in $(seq 50); do [ "$(grep -c '^open' "$WORK/hold.out")" = 4 ] && break; sleep 0.1; done
+    [ "$(grep -c '^open' "$WORK/hold.out")" = 4 ] || { cat "$WORK/hold.out"; fail "(k) could not open the held connections"; }
+    # The whole configuration (peers included), and a copy whose family grant
+    # keeps only its gwapp rule.
+    $P config export > "$WORK/full.toml"
+    python3 - "$WORK/full.toml" > "$WORK/revoked.toml" <<'PY'
 # `config export` writes several rules one per line inside `rules = [`.
 import sys
 grant, in_rules = None, False
@@ -797,7 +836,7 @@ for line in open(sys.argv[1]):
         continue
     sys.stdout.write(line)
 PY
-python3 - "$WORK/full.toml" "$WORK/revoked.toml" <<'PY' || fail "(k) could not write the revoked config"
+    python3 - "$WORK/full.toml" "$WORK/revoked.toml" <<'PY' || fail "(k) could not write the revoked config"
 import sys, tomllib
 def rules(path):
     g = next(g for g in tomllib.load(open(path, "rb"))["grant"] if g["name"] == "family")
@@ -805,510 +844,512 @@ def rules(path):
 full, revoked = rules(sys.argv[1]), rules(sys.argv[2])
 assert len(full) == 4 and revoked == [{"kind": "service", "name": "gwapp"}], (full, revoked)
 PY
-apply "$WORK/revoked.toml"
-touch "$WORK/hold"
-for _ in $(seq 100); do [ "$(grep -cE ' (ALIVE|CLOSED|BROKEN)$' "$WORK/hold.out")" = 4 ] && break; sleep 0.1; done
-for c in guest-lan guest-gateway guest-proxy; do
-    grep -q "^$c CLOSED$" "$WORK/hold.out" || { cat "$WORK/hold.out"; fail "(k) $c survived the revoked grant"; }
-done
-grep -q "^laptop-lan ALIVE$" "$WORK/hold.out" || { cat "$WORK/hold.out"; fail "(k) the laptop's connection did not survive an unrelated change"; }
-[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(k) guest opened a new connection after the revoke"
-# The DNS server re-read its routes after the same apply: the name went with the grant.
-ST=$(inns client dig +time=2 +tries=1 -b $GUEST @10.8.0.1 immich.mydomain.com | sed -n 's/.*status: \([A-Z]*\).*/\1/p')
-[ "$ST" = REFUSED ] || fail "(k) guest still looked up immich after the revoke: '$ST'"
-apply "$WORK/full.toml"   # restore the grants
-[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(k) guest grant not restored"
-ANS=$(inns client dig +short +time=2 +tries=1 -b $GUEST @10.8.0.1 immich.mydomain.com || true)
-[ "$ANS" = 198.18.1.5 ] || fail "(k) guest name not restored: '$ANS'"
-pass "(k) a revoked grant cuts open connections (LAN, gateway host, proxy) and the name; others survive"
+    apply "$WORK/revoked.toml"
+    touch "$WORK/hold"
+    for _ in $(seq 100); do [ "$(grep -cE ' (ALIVE|CLOSED|BROKEN)$' "$WORK/hold.out")" = 4 ] && break; sleep 0.1; done
+    for c in guest-lan guest-gateway guest-proxy; do
+        grep -q "^$c CLOSED$" "$WORK/hold.out" || { cat "$WORK/hold.out"; fail "(k) $c survived the revoked grant"; }
+    done
+    grep -q "^laptop-lan ALIVE$" "$WORK/hold.out" || { cat "$WORK/hold.out"; fail "(k) the laptop's connection did not survive an unrelated change"; }
+    [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(k) guest opened a new connection after the revoke"
+    # The DNS server re-read its routes after the same apply: the name went with the grant.
+    ST=$(inns client dig +time=2 +tries=1 -b $GUEST @10.8.0.1 immich.mydomain.com | sed -n 's/.*status: \([A-Z]*\).*/\1/p')
+    [ "$ST" = REFUSED ] || fail "(k) guest still looked up immich after the revoke: '$ST'"
+    apply "$WORK/full.toml"   # restore the grants
+    [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(k) guest grant not restored"
+    ANS=$(inns client dig +short +time=2 +tries=1 -b $GUEST @10.8.0.1 immich.mydomain.com || true)
+    [ "$ANS" = 198.18.1.5 ] || fail "(k) guest name not restored: '$ANS'"
+    pass "(k) a revoked grant cuts open connections (LAN, gateway host, proxy) and the name; others survive"
 
-# (l) DNS answers each tier only the names it may reach
-status_as() { # src, name, [dig args...]  -> the response status, e.g. NOERROR
-    local src=$1 name=$2; shift 2
-    inns client dig +time=2 +tries=1 -b "$src" @10.8.0.1 "$name" "$@" | sed -n 's/.*status: \([A-Z]*\).*/\1/p'
-}
-short_as() { # src, name, [dig args...]
-    local src=$1 name=$2; shift 2
-    inns client dig +short +time=2 +tries=1 -b "$src" @10.8.0.1 "$name" "$@" || true
-}
-[ "$(short_as $LAPTOP example.org)" = 9.9.9.9 ] || fail "(l) personal (public_dns) could not look up a public name"
-[ -z "$(short_as $LAPTOP rebind.example.org)" ] || fail "(l) a public name answered with a private address"
-[ "$(status_as $LAPTOP rebind.example.org)" = NOERROR ] || fail "(l) rebind.example.org: wanted an empty NOERROR"
-[ "$(status_as $LAPTOP immich.mydomain.com AAAA)" = NOERROR ] && [ -z "$(short_as $LAPTOP immich.mydomain.com AAAA)" ] \
-    || fail "(l) a home name answered AAAA"
-[ "$(short_as $LAPTOP vlan.mydomain.com)" = 198.18.1.6 ] \
-    || fail "(l) vlan.mydomain.com: wanted only 198.18.1.6, not the address on no configured network"
-[ "$(status_as $GUEST other.mydomain.com)" = REFUSED ] || fail "(l) guest looked up a sibling vhost's name"
-[ "$(status_as $GUEST example.org)" = REFUSED ] || fail "(l) guest (no public_dns) looked up a public name"
-[ "$(status_as $GUEST example.org +tcp)" = REFUSED ] || fail "(l) guest looked up a public name over TCP"
-[ "$(status_as $FRIEND example.org)" = REFUSED ] || fail "(l) friend (internet, no public_dns) looked up a public name"
-[ "$(status_as $FRIEND immich.mydomain.com)" = REFUSED ] || fail "(l) friend looked up a home name"
-ST=$(inns gw dig +time=2 +tries=1 @10.8.0.1 immich.mydomain.com | sed -n 's/.*status: \([A-Z]*\).*/\1/p')
-[ "$ST" = REFUSED ] || fail "(l) a source outside every tier got '$ST'"
-pass "(l) DNS: personal gets home and public names; guest only its hostname; friend nothing; rebinding answers and unknown private addresses dropped"
+    # (l) DNS answers each tier only the names it may reach
+    status_as() { # src, name, [dig args...]  -> the response status, e.g. NOERROR
+        local src=$1 name=$2; shift 2
+        inns client dig +time=2 +tries=1 -b "$src" @10.8.0.1 "$name" "$@" | sed -n 's/.*status: \([A-Z]*\).*/\1/p'
+    }
+    short_as() { # src, name, [dig args...]
+        local src=$1 name=$2; shift 2
+        inns client dig +short +time=2 +tries=1 -b "$src" @10.8.0.1 "$name" "$@" || true
+    }
+    [ "$(short_as $LAPTOP example.org)" = 9.9.9.9 ] || fail "(l) personal (public_dns) could not look up a public name"
+    [ -z "$(short_as $LAPTOP rebind.example.org)" ] || fail "(l) a public name answered with a private address"
+    [ "$(status_as $LAPTOP rebind.example.org)" = NOERROR ] || fail "(l) rebind.example.org: wanted an empty NOERROR"
+    [ "$(status_as $LAPTOP immich.mydomain.com AAAA)" = NOERROR ] && [ -z "$(short_as $LAPTOP immich.mydomain.com AAAA)" ] \
+        || fail "(l) a home name answered AAAA"
+    [ "$(short_as $LAPTOP vlan.mydomain.com)" = 198.18.1.6 ] \
+        || fail "(l) vlan.mydomain.com: wanted only 198.18.1.6, not the address on no configured network"
+    [ "$(status_as $GUEST other.mydomain.com)" = REFUSED ] || fail "(l) guest looked up a sibling vhost's name"
+    [ "$(status_as $GUEST example.org)" = REFUSED ] || fail "(l) guest (no public_dns) looked up a public name"
+    [ "$(status_as $GUEST example.org +tcp)" = REFUSED ] || fail "(l) guest looked up a public name over TCP"
+    [ "$(status_as $FRIEND example.org)" = REFUSED ] || fail "(l) friend (internet, no public_dns) looked up a public name"
+    [ "$(status_as $FRIEND immich.mydomain.com)" = REFUSED ] || fail "(l) friend looked up a home name"
+    ST=$(inns gw dig +time=2 +tries=1 @10.8.0.1 immich.mydomain.com | sed -n 's/.*status: \([A-Z]*\).*/\1/p')
+    [ "$ST" = REFUSED ] || fail "(l) a source outside every tier got '$ST'"
+    pass "(l) DNS: personal gets home and public names; guest only its hostname; friend nothing; rebinding answers and unknown private addresses dropped"
 
-# (m) large answers: truncated over plain UDP, then complete over TCP (dig retries itself)
-BIG_ANS=$(short_as $LAPTOP big.mydomain.com +noedns)
-[ "$(grep -c '^198\.18\.1\.' <<<"$BIG_ANS")" = 40 ] || fail "(m) big.mydomain.com over UDP then TCP: '$BIG_ANS'"
-inns client dig +noedns +ignore +time=2 +tries=1 -b $LAPTOP @10.8.0.1 big.mydomain.com | grep >/dev/null 'flags: qr tc' \
-    || fail "(m) the 512-byte UDP answer was not truncated"
-[ "$(short_as $LAPTOP big.mydomain.com +tcp | grep -c '^198\.18\.1\.')" = 40 ] || fail "(m) big.mydomain.com over TCP"
-pass "(m) a 40-address answer truncates over UDP and arrives whole over TCP, rewritten"
+    # (m) large answers: truncated over plain UDP, then complete over TCP (dig retries itself)
+    BIG_ANS=$(short_as $LAPTOP big.mydomain.com +noedns)
+    [ "$(grep -c '^198\.18\.1\.' <<<"$BIG_ANS")" = 40 ] || fail "(m) big.mydomain.com over UDP then TCP: '$BIG_ANS'"
+    inns client dig +noedns +ignore +time=2 +tries=1 -b $LAPTOP @10.8.0.1 big.mydomain.com | grep >/dev/null 'flags: qr tc' \
+        || fail "(m) the 512-byte UDP answer was not truncated"
+    [ "$(short_as $LAPTOP big.mydomain.com +tcp | grep -c '^198\.18\.1\.')" = 40 ] || fail "(m) big.mydomain.com over TCP"
+    pass "(m) a 40-address answer truncates over UDP and arrives whole over TCP, rewritten"
 
-# (p) a host granted by name: looked up through its network's resolver when the change
-# is saved; the tier reaches that port and may look the name up. A name that doesn't
-# resolve is refused, and so is one that resolves outside every configured network.
-$P config export > "$WORK/named-before.toml"
-grep -q 'host = "192.168.1.5", ports = \["7000/tcp"\]' "$WORK/named-before.toml" \
-    || fail "(p) host_port grants written with ip = ... don't export as host grants with ports"
-named() { # host -> a config granting family a few ports on it, 8080/tcp among them
-    sed "/host = \"192.168.1.5\", ports = \[\"7000\/tcp\"\] }/a\\
+    # (p) a host granted by name: looked up through its network's resolver when the change
+    # is saved; the tier reaches that port and may look the name up. A name that doesn't
+    # resolve is refused, and so is one that resolves outside every configured network.
+    $P config export > "$WORK/named-before.toml"
+    grep -q 'host = "192.168.1.5", ports = \["7000/tcp"\]' "$WORK/named-before.toml" \
+        || fail "(p) host_port grants written with ip = ... don't export as host grants with ports"
+    named() { # host -> a config granting family a few ports on it, 8080/tcp among them
+        sed "/host = \"192.168.1.5\", ports = \[\"7000\/tcp\"\] }/a\\
     { kind = \"host\", host = \"$1\", ports = [\"8080\/tcp\", \"5353\/udp\", \"9000-9010\/tcp\"] }," \
-        "$WORK/named-before.toml" > "$WORK/named-$1.toml"
-    echo "$WORK/named-$1.toml"
-}
-[ "$(status_as $GUEST web.mydomain.com)" = REFUSED ] || fail "(p) guest looked up a name it isn't granted"
-apply "$(named web.mydomain.com)"
-grep -qx "name web.mydomain.com: 192.168.1.5" <<<"$($P status)" || { $P status; fail "(p) the name was not looked up on save"; }
-[ "$(curl_as $GUEST http://198.18.1.5:8080/)" = home-other ] || fail "(p) guest -> the host granted by name"
-[ "$(short_as $GUEST web.mydomain.com)" = 198.18.1.5 ] || fail "(p) guest could not look up the name it's granted"
-refused() { # host, what the refusal must say
-    if $P config import "$(named "$1")" > "$WORK/named.err" 2>&1; then
-        fail "(p) a save granting $1 was accepted"
-    fi
-    grep -qF "$2" "$WORK/named.err" || { cat "$WORK/named.err"; fail "(p) the refusal of $1 doesn't say why"; }
-}
-refused nosuch.mydomain.com "nosuch.mydomain.com"
-refused away.mydomain.com "away.mydomain.com resolved to 10.99.0.5, outside every configured network"
-[ "$(curl_as $GUEST http://198.18.1.5:8080/)" = home-other ] || fail "(p) a refused save changed the gateway"
-apply "$WORK/named-before.toml"
-[ "$(curl_as $GUEST http://198.18.1.5:8080/)" = BLOCKED ] || fail "(p) the grant by name outlived its removal"
-grep -q "^name " <<<"$($P status)" && fail "(p) a name no longer used is still listed"
-pass "(p) a host granted by name: looked up on save, reached on its port, its name answers; bad names are refused"
+            "$WORK/named-before.toml" > "$WORK/named-$1.toml"
+        echo "$WORK/named-$1.toml"
+    }
+    [ "$(status_as $GUEST web.mydomain.com)" = REFUSED ] || fail "(p) guest looked up a name it isn't granted"
+    apply "$(named web.mydomain.com)"
+    grep -qx "name web.mydomain.com: 192.168.1.5" <<<"$($P status)" || { $P status; fail "(p) the name was not looked up on save"; }
+    [ "$(curl_as $GUEST http://198.18.1.5:8080/)" = home-other ] || fail "(p) guest -> the host granted by name"
+    [ "$(short_as $GUEST web.mydomain.com)" = 198.18.1.5 ] || fail "(p) guest could not look up the name it's granted"
+    refused() { # host, what the refusal must say
+        if $P config import "$(named "$1")" > "$WORK/named.err" 2>&1; then
+            fail "(p) a save granting $1 was accepted"
+        fi
+        grep -qF "$2" "$WORK/named.err" || { cat "$WORK/named.err"; fail "(p) the refusal of $1 doesn't say why"; }
+    }
+    refused nosuch.mydomain.com "nosuch.mydomain.com"
+    refused away.mydomain.com "away.mydomain.com resolved to 10.99.0.5, outside every configured network"
+    [ "$(curl_as $GUEST http://198.18.1.5:8080/)" = home-other ] || fail "(p) a refused save changed the gateway"
+    apply "$WORK/named-before.toml"
+    [ "$(curl_as $GUEST http://198.18.1.5:8080/)" = BLOCKED ] || fail "(p) the grant by name outlived its removal"
+    grep -q "^name " <<<"$($P status)" && fail "(p) a name no longer used is still listed"
+    pass "(p) a host granted by name: looked up on save, reached on its port, its name answers; bad names are refused"
 
-# (o) the home's public IP: guests with internet drop it (the router would hairpin it
-# back into the home); the owner's all_networks tier doesn't. The endpoint here
-# is a documentation address, so not the public IP; a fixed address counts the moment
-# it's saved. A hostname is looked up and re-applied when it changes; an answer with
-# a private address is refused, and the last address found stays.
-public_ip_is() { # address
-    for _ in $(seq 50); do grep -qx "home public IP: $1" <<<"$($P status)" && return 0; sleep 0.1; done
-    $P status; return 1
-}
-grep -q "home public IP" <<<"$($P status)" && fail "(o) the private endpoint was taken as the public IP"
-grep -q "the endpoint 203.0.113.1:51820 is not a public address" "$WORK/daemon.log" \
-    || fail "(o) the daemon did not say why the public IP is unknown"
-# A refused save changes nothing, not even the public IP its own endpoint gives (#45):
-# it adds a name, so its endpoint's hostname is looked up, but the name doesn't resolve.
-sed 's/^endpoint = .*/endpoint = "home.example.org:51820"/' "$(named nosuch.mydomain.com)" \
-    > "$WORK/refused-ip.toml"
-grep -q '^endpoint = "home.example.org:51820"$' "$WORK/refused-ip.toml" || fail "(o) no endpoint to change"
-$P config import "$WORK/refused-ip.toml" > "$WORK/refused-ip.err" 2>&1 \
-    && fail "(o) a save granting nosuch.mydomain.com was accepted"
-grep -q "nosuch.mydomain.com" "$WORK/refused-ip.err" \
-    || { cat "$WORK/refused-ip.err"; fail "(o) the save was refused for another reason"; }
-STATUS=$($P status) || fail "(o) status failed"
-grep -q "home public IP" <<<"$STATUS" && fail "(o) a refused save recorded the public IP its endpoint gives"
-$P config export > "$WORK/public-ip.toml"
-sed -i 's/^\[server.public_ip\]$/&\naddress = "1.2.3.4"/' "$WORK/public-ip.toml"
-apply "$WORK/public-ip.toml"
-public_ip_is 1.2.3.4 || fail "(o) a saved public_ip.address is not in effect"
-[ "$(curl_as $FRIEND http://1.2.3.4/)" = BLOCKED ] || fail "(o) friend reached the home's public IP"
-[ "$(curl_as $FRIEND http://9.9.9.9/)" = internet ] || fail "(o) friend lost the internet"
-[ "$(curl_as $LAPTOP http://1.2.3.4/)" = home-public ] || fail "(o) personal (all_networks) can't reach the home's public IP"
-# A hostname the public resolver answers with 9.9.9.9 (dnsmasq answers all of example.org).
-sed -e '/^address = "1.2.3.4"$/d' -e 's/^endpoint = .*/endpoint = "home.example.org:51820"/' \
-    "$WORK/public-ip.toml" > "$WORK/public-ip-name.toml"
-apply "$WORK/public-ip-name.toml"
-public_ip_is 9.9.9.9 || fail "(o) the endpoint's hostname was not looked up"
-for _ in $(seq 50); do grep -q "applying (the home's public IP changed)" "$WORK/daemon.log" && break; sleep 0.1; done
-grep -q "applying (the home's public IP changed)" "$WORK/daemon.log" || fail "(o) no re-apply for the looked-up address"
-sleep 0.3
-[ "$(curl_as $FRIEND http://9.9.9.9/)" = BLOCKED ] || fail "(o) friend reached the looked-up public IP"
-[ "$(curl_as $FRIEND http://1.2.3.4/)" = home-public ] || fail "(o) the old address is still dropped"
-sed -e 's/^endpoint = .*/endpoint = "rebind.example.org:51820"/' \
-    "$WORK/public-ip-name.toml" > "$WORK/public-ip-rebind.toml"
-apply "$WORK/public-ip-rebind.toml"
-for _ in $(seq 50); do grep -q "isn't a public address" "$WORK/daemon.log" && break; sleep 0.1; done
-grep -q "rebind.example.org through 9.9.9.9: answered 192.168.1.5, which isn't a public address" "$WORK/daemon.log" \
-    || fail "(o) a private answer was not refused"
-grep -q "keeping the last known 9.9.9.9" "$WORK/daemon.log" || fail "(o) the last known address was not kept"
-public_ip_is 9.9.9.9 || fail "(o) the address changed after a refused answer"
-[ "$(curl_as $FRIEND http://9.9.9.9/)" = BLOCKED ] || fail "(o) friend reached the home's public IP after a refused lookup"
-# Without a daemon, `generate` looks the public IP up as `apply` does (#44): on a
-# database that never stored one, the guests' drop still has the address.
-FRESH="${P%% --db *} --db $WORK/fresh.db --socket $WORK/fresh.sock"
-# As the service's user: root refuses a database under its directory.
-[ "$MODE" = unit ] && FRESH="runuser -u nobody -- $FRESH"
-$FRESH config import "$WORK/public-ip-name.toml" >/dev/null || fail "(o) import into a fresh database failed"
-inns gw $FRESH generate -o "$WORK/fresh-out" >/dev/null 2>"$WORK/fresh.err" \
-    || { cat "$WORK/fresh.err"; fail "(o) generate without a daemon failed"; }
-grep -Eq 'elements = \{.* 9\.9\.9\.9, .*198\.18\.0\.0/15' "$WORK/fresh-out/nftables/parallax.nft" \
-    || fail "(o) generate without a daemon did not look the public IP up"
-pass "(o) guests drop the home's public IP: configured, looked up and re-applied on change; a private answer is refused"
+    # (o) the home's public IP: guests with internet drop it (the router would hairpin it
+    # back into the home); the owner's all_networks tier doesn't. The endpoint here
+    # is a documentation address, so not the public IP; a fixed address counts the moment
+    # it's saved. A hostname is looked up and re-applied when it changes; an answer with
+    # a private address is refused, and the last address found stays.
+    public_ip_is() { # address
+        for _ in $(seq 50); do grep -qx "home public IP: $1" <<<"$($P status)" && return 0; sleep 0.1; done
+        $P status; return 1
+    }
+    grep -q "home public IP" <<<"$($P status)" && fail "(o) the private endpoint was taken as the public IP"
+    grep -q "the endpoint 203.0.113.1:51820 is not a public address" "$WORK/daemon.log" \
+        || fail "(o) the daemon did not say why the public IP is unknown"
+    # A refused save changes nothing, not even the public IP its own endpoint gives (#45):
+    # it adds a name, so its endpoint's hostname is looked up, but the name doesn't resolve.
+    sed 's/^endpoint = .*/endpoint = "home.example.org:51820"/' "$(named nosuch.mydomain.com)" \
+        > "$WORK/refused-ip.toml"
+    grep -q '^endpoint = "home.example.org:51820"$' "$WORK/refused-ip.toml" || fail "(o) no endpoint to change"
+    $P config import "$WORK/refused-ip.toml" > "$WORK/refused-ip.err" 2>&1 \
+        && fail "(o) a save granting nosuch.mydomain.com was accepted"
+    grep -q "nosuch.mydomain.com" "$WORK/refused-ip.err" \
+        || { cat "$WORK/refused-ip.err"; fail "(o) the save was refused for another reason"; }
+    STATUS=$($P status) || fail "(o) status failed"
+    grep -q "home public IP" <<<"$STATUS" && fail "(o) a refused save recorded the public IP its endpoint gives"
+    $P config export > "$WORK/public-ip.toml"
+    sed -i 's/^\[server.public_ip\]$/&\naddress = "1.2.3.4"/' "$WORK/public-ip.toml"
+    apply "$WORK/public-ip.toml"
+    public_ip_is 1.2.3.4 || fail "(o) a saved public_ip.address is not in effect"
+    [ "$(curl_as $FRIEND http://1.2.3.4/)" = BLOCKED ] || fail "(o) friend reached the home's public IP"
+    [ "$(curl_as $FRIEND http://9.9.9.9/)" = internet ] || fail "(o) friend lost the internet"
+    [ "$(curl_as $LAPTOP http://1.2.3.4/)" = home-public ] || fail "(o) personal (all_networks) can't reach the home's public IP"
+    # A hostname the public resolver answers with 9.9.9.9 (dnsmasq answers all of example.org).
+    sed -e '/^address = "1.2.3.4"$/d' -e 's/^endpoint = .*/endpoint = "home.example.org:51820"/' \
+        "$WORK/public-ip.toml" > "$WORK/public-ip-name.toml"
+    apply "$WORK/public-ip-name.toml"
+    public_ip_is 9.9.9.9 || fail "(o) the endpoint's hostname was not looked up"
+    for _ in $(seq 50); do grep -q "applying (the home's public IP changed)" "$WORK/daemon.log" && break; sleep 0.1; done
+    grep -q "applying (the home's public IP changed)" "$WORK/daemon.log" || fail "(o) no re-apply for the looked-up address"
+    sleep 0.3
+    [ "$(curl_as $FRIEND http://9.9.9.9/)" = BLOCKED ] || fail "(o) friend reached the looked-up public IP"
+    [ "$(curl_as $FRIEND http://1.2.3.4/)" = home-public ] || fail "(o) the old address is still dropped"
+    sed -e 's/^endpoint = .*/endpoint = "rebind.example.org:51820"/' \
+        "$WORK/public-ip-name.toml" > "$WORK/public-ip-rebind.toml"
+    apply "$WORK/public-ip-rebind.toml"
+    for _ in $(seq 50); do grep -q "isn't a public address" "$WORK/daemon.log" && break; sleep 0.1; done
+    grep -q "rebind.example.org through 9.9.9.9: answered 192.168.1.5, which isn't a public address" "$WORK/daemon.log" \
+        || fail "(o) a private answer was not refused"
+    grep -q "keeping the last known 9.9.9.9" "$WORK/daemon.log" || fail "(o) the last known address was not kept"
+    public_ip_is 9.9.9.9 || fail "(o) the address changed after a refused answer"
+    [ "$(curl_as $FRIEND http://9.9.9.9/)" = BLOCKED ] || fail "(o) friend reached the home's public IP after a refused lookup"
+    # Without a daemon, `generate` looks the public IP up as `apply` does (#44): on a
+    # database that never stored one, the guests' drop still has the address.
+    FRESH="${P%% --db *} --db $WORK/fresh.db --socket $WORK/fresh.sock"
+    # As the service's user: root refuses a database under its directory.
+    [ "$MODE" = unit ] && FRESH="runuser -u nobody -- $FRESH"
+    $FRESH config import "$WORK/public-ip-name.toml" >/dev/null || fail "(o) import into a fresh database failed"
+    inns gw $FRESH generate -o "$WORK/fresh-out" >/dev/null 2>"$WORK/fresh.err" \
+        || { cat "$WORK/fresh.err"; fail "(o) generate without a daemon failed"; }
+    grep -Eq 'elements = \{.* 9\.9\.9\.9, .*198\.18\.0\.0/15' "$WORK/fresh-out/nftables/parallax.nft" \
+        || fail "(o) generate without a daemon did not look the public IP up"
+    pass "(o) guests drop the home's public IP: configured, looked up and re-applied on change; a private answer is refused"
 
-# (n) the daemon's lifecycle: SIGTERM takes the gateway down and removes the socket;
-# a new daemon re-applies on SIGHUP and puts back a table someone deleted.
-# Docker coexistence is on: the accepts are in Docker's chain until the end.
-[ "$(inns gw nft list chain ip filter DOCKER-USER | grep -c 'comment "parallax"')" -ge 2 ] \
-    || fail "(n) Parallax's DOCKER-USER accepts aren't there while it runs"
-DAEMON=$(cat "$WORK/daemon.pid")
-kill -TERM "$DAEMON"
-for _ in $(seq 50); do kill -0 "$DAEMON" 2>/dev/null || break; sleep 0.1; done
-kill -0 "$DAEMON" 2>/dev/null && fail "(n) the daemon did not stop on SIGTERM"
-inns gw nft list table inet parallax >/dev/null 2>&1 && fail "(n) the table outlived the daemon"
-inns gw ip link show wg0 >/dev/null 2>&1 && fail "(n) wg0 outlived the daemon"
-docker_user_is_dockers || fail "(n) DOCKER-USER isn't Docker's own after the daemon stopped"
-[ -e "$SOCK" ] && fail "(n) the socket outlived the daemon"
-if [ "$MODE" = unit ]; then
-    # Root opening the service's database would leave files the service can't open.
-    if $P validate > "$WORK/root.err" 2>&1; then fail "(n) root opened the service's database directly"; fi
-    grep -q "belongs to user 'nobody', and no daemon answers" "$WORK/root.err" \
-        || { cat "$WORK/root.err"; fail "(n) root's refusal doesn't say whose database it is"; }
-    if inns gw timeout 20 $P daemon -o "$WORK/out" > "$WORK/root-daemon.err" 2>&1; then
-        fail "(n) root ran a daemon on the service's database"
+    # (n) the daemon's lifecycle: SIGTERM takes the gateway down and removes the socket;
+    # a new daemon re-applies on SIGHUP and puts back a table someone deleted.
+    # Docker coexistence is on: the accepts are in Docker's chain until the end.
+    [ "$(inns gw nft list chain ip filter DOCKER-USER | grep -c 'comment "parallax"')" -ge 2 ] \
+        || fail "(n) Parallax's DOCKER-USER accepts aren't there while it runs"
+    DAEMON=$(cat "$WORK/daemon.pid")
+    kill -TERM "$DAEMON"
+    for _ in $(seq 50); do kill -0 "$DAEMON" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$DAEMON" 2>/dev/null && fail "(n) the daemon did not stop on SIGTERM"
+    inns gw nft list table inet parallax >/dev/null 2>&1 && fail "(n) the table outlived the daemon"
+    inns gw ip link show wg0 >/dev/null 2>&1 && fail "(n) wg0 outlived the daemon"
+    docker_user_is_dockers || fail "(n) DOCKER-USER isn't Docker's own after the daemon stopped"
+    [ -e "$SOCK" ] && fail "(n) the socket outlived the daemon"
+    if [ "$MODE" = unit ]; then
+        # Root opening the service's database would leave files the service can't open.
+        if $P validate > "$WORK/root.err" 2>&1; then fail "(n) root opened the service's database directly"; fi
+        grep -q "belongs to user 'nobody', and no daemon answers" "$WORK/root.err" \
+            || { cat "$WORK/root.err"; fail "(n) root's refusal doesn't say whose database it is"; }
+        if inns gw timeout 20 $P daemon -o "$WORK/out" > "$WORK/root-daemon.err" 2>&1; then
+            fail "(n) root ran a daemon on the service's database"
+        fi
+        grep -q "a daemon run as root would leave files that user can't open" "$WORK/root-daemon.err" \
+            || { cat "$WORK/root-daemon.err"; fail "(n) root's daemon didn't say why it refused"; }
+        inns gw nft list table inet parallax >/dev/null 2>&1 && fail "(n) root's refused daemon applied anyway"
+        runuser -u nobody -- "$WORK/parallax" --db "$WORK/parallax.db" --socket "$SOCK" validate >/dev/null \
+            || fail "(n) without a daemon the service's user opens the database itself"
+    else
+        $P validate >/dev/null || fail "(n) without a daemon the CLI opens the database itself"
     fi
-    grep -q "a daemon run as root would leave files that user can't open" "$WORK/root-daemon.err" \
-        || { cat "$WORK/root-daemon.err"; fail "(n) root's daemon didn't say why it refused"; }
-    inns gw nft list table inet parallax >/dev/null 2>&1 && fail "(n) root's refused daemon applied anyway"
-    runuser -u nobody -- "$WORK/parallax" --db "$WORK/parallax.db" --socket "$SOCK" validate >/dev/null \
-        || fail "(n) without a daemon the service's user opens the database itself"
-else
-    $P validate >/dev/null || fail "(n) without a daemon the CLI opens the database itself"
-fi
-# A first apply that fails partway takes down what it set up (#53): another
-# socket holds WireGuard's port, so wg0 can't come up once the table and wg0 are in.
-# Not through `inns`: $! must be python itself, or killing it leaves the port held.
-ip netns exec "${PREFIX}gw" python3 -c 'import socket, time
+    # A first apply that fails partway takes down what it set up (#53): another
+    # socket holds WireGuard's port, so wg0 can't come up once the table and wg0 are in.
+    # Not through `inns`: $! must be python itself, or killing it leaves the port held.
+    ip netns exec "${PREFIX}gw" python3 -c 'import socket, time
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 51820)); time.sleep(60)' &
-HOLDER=$!
-PIDS+=($HOLDER)
-for _ in $(seq 50); do inns gw ss -Hlun 'sport = :51820' | grep >/dev/null . && break; sleep 0.1; done
-inns gw ss -Hlun 'sport = :51820' | grep >/dev/null . || fail "(n) could not hold WireGuard's port"
-if [ "$MODE" = unit ]; then
-    UNITS+=("${PREFIX}held")
-    held=(timeout 30 "${AS_UNIT[@]}" --unit="${PREFIX}held" --wait --pipe "$WORK/parallax"
-        --db "$WORK/parallax.db" --socket "$SOCK" daemon -o "$WORK/out")
-else
-    held=(inns gw timeout 30 $P daemon -o "$WORK/out")
-fi
-status=0
-"${held[@]}" > "$WORK/held.log" 2>&1 || status=$?
-# 124: still running when `timeout` stopped it, so it started.
-case $status in 0|124) cat "$WORK/held.log"; fail "(n) the daemon started with WireGuard's port taken" ;; esac
-kill "$HOLDER" 2>/dev/null || true
-wait "$HOLDER" 2>/dev/null || true
-inns gw ss -Hlun 'sport = :51820' | grep >/dev/null . && fail "(n) WireGuard's port is still held"
-grep -q "the first apply failed" "$WORK/held.log" || { cat "$WORK/held.log"; fail "(n) the held port didn't fail the first apply"; }
-inns gw nft list table inet parallax >/dev/null 2>&1 && { cat "$WORK/held.log"; fail "(n) a failed first apply left the table"; }
-inns gw ip link show wg0 >/dev/null 2>&1 && { cat "$WORK/held.log"; fail "(n) a failed first apply left wg0"; }
-docker_user_is_dockers || { cat "$WORK/held.log"; fail "(n) DOCKER-USER isn't Docker's own after a failed first apply"; }
-grep -q "removed table inet parallax" "$WORK/held.log" && grep -q "removed interface wg0" "$WORK/held.log" \
-    && grep -q "removed Parallax's DOCKER-USER rules" "$WORK/held.log" \
-    || { cat "$WORK/held.log"; fail "(n) a failed first apply didn't log what it took down"; }
-start_daemon 1
-# wg0 is new: the clients' sessions are gone until they handshake again (up to ~15 s).
-for _ in $(seq 10); do [ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] && break; done
-[ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(n) traffic after a restart"
-# The lookup still fails (see (o)); the address from before the restart stays.
-public_ip_is 9.9.9.9 || fail "(n) the home's public IP was lost in the restart"
-[ "$(curl_as $FRIEND http://9.9.9.9/)" = BLOCKED ] || fail "(n) friend reached the home's public IP after a restart"
-before=$(grep -c 'applying (SIGHUP)' "$WORK/daemon.log" || true)
-kill -HUP "$(cat "$WORK/daemon.pid")"
-for _ in $(seq 50); do [ "$(grep -c 'applying (SIGHUP)' "$WORK/daemon.log")" -gt "$before" ] && break; sleep 0.1; done
-[ "$(grep -c 'applying (SIGHUP)' "$WORK/daemon.log")" -gt "$before" ] || fail "(n) SIGHUP did not re-apply"
-sleep 3   # a few idle reconcile ticks: an unchanged gateway must not count as drift
-grep -q 'applying (the live' "$WORK/daemon.log" && fail "(n) an unchanged gateway was taken for drift"
-inns gw nft delete table inet parallax
-for _ in $(seq 50); do inns gw nft list table inet parallax >/dev/null 2>&1 && break; sleep 0.1; done
-inns gw nft list table inet parallax >/dev/null 2>&1 || fail "(n) the deleted table did not come back"
-grep -q 'applying (the live' "$WORK/daemon.log" || fail "(n) the repair was not logged as drift"
-[ "$(curl_as $GUEST http://198.18.1.5:8080/)" = BLOCKED ] || fail "(n) guest grants after the repair"
-[ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(n) traffic after the repair"
-pass "(n) SIGTERM tears down, DOCKER-USER accepts too; a failed first apply takes down what it set up; SIGHUP re-applies; a deleted table comes back on its own"
-
-# (q) names on the home's public IP are port forwards: friend (full tunnel, internet,
-# which drops the public IP) reaches the one port it's granted there, and HTTPS by name
-# through the proxy, which connects to the public IP itself. A host grant there (every
-# port) and a raw web port are refused.
-$P config export > "$WORK/current.toml"
-sed -e 's/^\[server.public_ip\]$/&\naddress = "1.2.3.4"/' \
-    -e '0,/^\[\[grant\]\]$/s//[[service]]\nname = "forwarded"\nhost = "public.mydomain.com"\nports = ["443\/tcp"]\nhostnames = ["public.mydomain.com"]\n\n&/' \
-    "$WORK/current.toml" > "$WORK/forward-base.toml"
-grep -q '^address = "1.2.3.4"$' "$WORK/forward-base.toml" && grep -q '^name = "forwarded"$' "$WORK/forward-base.toml" \
-    || fail "(q) could not write the test configuration"
-forward() { # extra friend grants -> a config file
-    sed "s|^rules = \[{ kind = \"internet\" }\]\$|rules = [{ kind = \"internet\" }, $1]|" \
-        "$WORK/forward-base.toml" > "$WORK/forward.toml"
-    grep -qF "$1" "$WORK/forward.toml" || fail "(q) could not grant friend $1"
-    echo "$WORK/forward.toml"
-}
-apply "$(forward '{ kind = "host", host = "game.mydomain.com", ports = ["8080/tcp"] }, { kind = "service", name = "forwarded" }')"
-# Friend's session may still be handshaking with the daemon (n) restarted.
-for _ in $(seq 10); do [ "$(curl_as $FRIEND http://9.9.9.9/)" = internet ] && break; done
-grep -qx "name game.mydomain.com: 1.2.3.4" <<<"$($P status)" || { $P status; fail "(q) game.mydomain.com was not looked up"; }
-[ "$(curl_as $FRIEND http://1.2.3.4:8080/)" = home-public-other ] || fail "(q) friend -> the granted port forward"
-[ "$(curl_as $FRIEND http://1.2.3.4/)" = BLOCKED ] || fail "(q) friend reached another port on the public IP"
-[ "$(short_as $FRIEND game.mydomain.com)" = 1.2.3.4 ] || fail "(q) friend could not look up the forwarded name"
-[ "$(https_as $FRIEND public.mydomain.com 1.2.3.4)" = forwarded-public.mydomain.com ] \
-    || fail "(q) friend -> HTTPS by name through the proxy to the public IP"
-[ "$(https_as $FRIEND other.mydomain.com 1.2.3.4)" = BLOCKED ] || fail "(q) friend reached another site behind the forward"
-[ "$(https_as $FRIEND other.mydomain.com 1.2.3.4 -k)" = BLOCKED ] || fail "(q) friend reached another site (no verify)"
-[ "$(curl_as $FRIEND http://9.9.9.9/)" = internet ] || fail "(q) friend lost the internet"
-refused_forward() { # grant, what the refusal must say
-    if $P config import "$(forward "$1")" > "$WORK/forward.err" 2>&1; then
-        fail "(q) a save granting friend $1 was accepted"
+    HOLDER=$!
+    PIDS+=($HOLDER)
+    for _ in $(seq 50); do inns gw ss -Hlun 'sport = :51820' | grep >/dev/null . && break; sleep 0.1; done
+    inns gw ss -Hlun 'sport = :51820' | grep >/dev/null . || fail "(n) could not hold WireGuard's port"
+    if [ "$MODE" = unit ]; then
+        UNITS+=("${PREFIX}held")
+        held=(timeout 30 "${AS_UNIT[@]}" --unit="${PREFIX}held" --wait --pipe "$WORK/parallax"
+            --db "$WORK/parallax.db" --socket "$SOCK" daemon -o "$WORK/out")
+    else
+        held=(inns gw timeout 30 $P daemon -o "$WORK/out")
     fi
-    grep -qF "$2" "$WORK/forward.err" || { cat "$WORK/forward.err"; fail "(q) the refusal of $1 doesn't say why"; }
-}
-refused_forward '{ kind = "host", host = "game.mydomain.com" }' "every port there is a port forward"
-refused_forward '{ kind = "host", host = "game.mydomain.com", ports = ["80/tcp"] }' "grant it as a service with hostnames"
-apply "$WORK/forward-base.toml"
-[ "$(curl_as $FRIEND http://1.2.3.4:8080/)" = BLOCKED ] || fail "(q) the port forward outlived its grant"
-pass "(q) names on the home's public IP: one granted port, HTTPS by name through the proxy; all ports and raw web refused"
+    status=0
+    "${held[@]}" > "$WORK/held.log" 2>&1 || status=$?
+    # 124: still running when `timeout` stopped it, so it started.
+    case $status in 0|124) cat "$WORK/held.log"; fail "(n) the daemon started with WireGuard's port taken" ;; esac
+    kill "$HOLDER" 2>/dev/null || true
+    wait "$HOLDER" 2>/dev/null || true
+    inns gw ss -Hlun 'sport = :51820' | grep >/dev/null . && fail "(n) WireGuard's port is still held"
+    grep -q "the first apply failed" "$WORK/held.log" || { cat "$WORK/held.log"; fail "(n) the held port didn't fail the first apply"; }
+    inns gw nft list table inet parallax >/dev/null 2>&1 && { cat "$WORK/held.log"; fail "(n) a failed first apply left the table"; }
+    inns gw ip link show wg0 >/dev/null 2>&1 && { cat "$WORK/held.log"; fail "(n) a failed first apply left wg0"; }
+    docker_user_is_dockers || { cat "$WORK/held.log"; fail "(n) DOCKER-USER isn't Docker's own after a failed first apply"; }
+    grep -q "removed table inet parallax" "$WORK/held.log" && grep -q "removed interface wg0" "$WORK/held.log" \
+        && grep -q "removed Parallax's DOCKER-USER rules" "$WORK/held.log" \
+        || { cat "$WORK/held.log"; fail "(n) a failed first apply didn't log what it took down"; }
+    start_daemon 1
+    # wg0 is new: the clients' sessions are gone until they handshake again (up to ~15 s).
+    # Traffic from each starts it; wait for all three, so a BLOCKED below means the firewall.
+    reconnect() { # what for
+        for _ in $(seq 30); do
+            for src in $LAPTOP $GUEST $FRIEND; do curl_as $src -m 1 http://198.18.1.1:9090/ >/dev/null; done
+            inns gw wg show wg0 latest-handshakes | awk '$2 == 0 { n++ } END { exit n > 0 || NR < 3 }' && return 0
+        done
+        inns gw wg show wg0 latest-handshakes; fail "$1: the clients did not reconnect after the restart"
+    }
+    reconnect "(n)"
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(n) traffic after a restart"
+    # The lookup still fails (see (o)); the address from before the restart stays.
+    public_ip_is 9.9.9.9 || fail "(n) the home's public IP was lost in the restart"
+    [ "$(curl_as $FRIEND http://9.9.9.9/)" = BLOCKED ] || fail "(n) friend reached the home's public IP after a restart"
+    before=$(grep -c 'applying (SIGHUP)' "$WORK/daemon.log" || true)
+    kill -HUP "$(cat "$WORK/daemon.pid")"
+    for _ in $(seq 50); do [ "$(grep -c 'applying (SIGHUP)' "$WORK/daemon.log")" -gt "$before" ] && break; sleep 0.1; done
+    [ "$(grep -c 'applying (SIGHUP)' "$WORK/daemon.log")" -gt "$before" ] || fail "(n) SIGHUP did not re-apply"
+    sleep 3   # a few idle reconcile ticks: an unchanged gateway must not count as drift
+    grep -q 'applying (the live' "$WORK/daemon.log" && fail "(n) an unchanged gateway was taken for drift"
+    inns gw nft delete table inet parallax
+    for _ in $(seq 50); do inns gw nft list table inet parallax >/dev/null 2>&1 && break; sleep 0.1; done
+    inns gw nft list table inet parallax >/dev/null 2>&1 || fail "(n) the deleted table did not come back"
+    grep -q 'applying (the live' "$WORK/daemon.log" || fail "(n) the repair was not logged as drift"
+    [ "$(curl_as $GUEST http://198.18.1.5:8080/)" = BLOCKED ] || fail "(n) guest grants after the repair"
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(n) traffic after the repair"
+    pass "(n) SIGTERM tears down, DOCKER-USER accepts too; a failed first apply takes down what it set up; SIGHUP re-applies; a deleted table comes back on its own"
 
-# (r) grants combine: friend also gets family and reaches both, nothing more; a grant
-# for everyone reaches every peer without being attached; and none of it changes an
-# address or what a client config holds (only comments may differ).
-FRIEND_CONF=$($P export friend --platform linux 2>/dev/null | grep -v '^#')
-sed '/^name = "friend"$/{n;s/^grants = \["friend"\]$/grants = ["friend", "family"]/}' \
-    "$WORK/forward-base.toml" > "$WORK/union.toml"
-grep -q '^grants = \["friend", "family"\]$' "$WORK/union.toml" || fail "(r) could not give friend two grants"
-apply "$WORK/union.toml"
-grep -q '^friend  grants=family,friend  .*address=10.8.0.4 ' <<<"$($P peer show friend)" \
-    || { $P peer show friend; fail "(r) friend's grants or address"; }
-[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(r) friend -> family's Immich"
-[ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] || fail "(r) friend -> family's service on the gateway"
-[ "$(curl_as $FRIEND http://9.9.9.9/)" = internet ] || fail "(r) friend lost its own internet"
-[ "$(curl_as $FRIEND http://198.18.1.5:8080/)" = BLOCKED ] || fail "(r) friend reached what neither grant gives"
-[ "$(short_as $FRIEND immich.mydomain.com)" = 198.18.1.5 ] || fail "(r) friend could not look up family's name"
-[ "$(curl_as $GUEST http://9.9.9.9/)" = BLOCKED ] || fail "(r) guest got friend's internet"
-sed '/^# Peers$/i\
+    # (q) names on the home's public IP are port forwards: friend (full tunnel, internet,
+    # which drops the public IP) reaches the one port it's granted there, and HTTPS by name
+    # through the proxy, which connects to the public IP itself. A host grant there (every
+    # port) and a raw web port are refused.
+    $P config export > "$WORK/current.toml"
+    sed -e 's/^\[server.public_ip\]$/&\naddress = "1.2.3.4"/' \
+        -e '0,/^\[\[grant\]\]$/s//[[service]]\nname = "forwarded"\nhost = "public.mydomain.com"\nports = ["443\/tcp"]\nhostnames = ["public.mydomain.com"]\n\n&/' \
+        "$WORK/current.toml" > "$WORK/forward-base.toml"
+    grep -q '^address = "1.2.3.4"$' "$WORK/forward-base.toml" && grep -q '^name = "forwarded"$' "$WORK/forward-base.toml" \
+        || fail "(q) could not write the test configuration"
+    forward() { # extra friend grants -> a config file
+        sed "s|^rules = \[{ kind = \"internet\" }\]\$|rules = [{ kind = \"internet\" }, $1]|" \
+            "$WORK/forward-base.toml" > "$WORK/forward.toml"
+        grep -qF "$1" "$WORK/forward.toml" || fail "(q) could not grant friend $1"
+        echo "$WORK/forward.toml"
+    }
+    apply "$(forward '{ kind = "host", host = "game.mydomain.com", ports = ["8080/tcp"] }, { kind = "service", name = "forwarded" }')"
+    # Friend's session may still be handshaking with the daemon (n) restarted.
+    for _ in $(seq 10); do [ "$(curl_as $FRIEND http://9.9.9.9/)" = internet ] && break; done
+    grep -qx "name game.mydomain.com: 1.2.3.4" <<<"$($P status)" || { $P status; fail "(q) game.mydomain.com was not looked up"; }
+    [ "$(curl_as $FRIEND http://1.2.3.4:8080/)" = home-public-other ] || fail "(q) friend -> the granted port forward"
+    [ "$(curl_as $FRIEND http://1.2.3.4/)" = BLOCKED ] || fail "(q) friend reached another port on the public IP"
+    [ "$(short_as $FRIEND game.mydomain.com)" = 1.2.3.4 ] || fail "(q) friend could not look up the forwarded name"
+    [ "$(https_as $FRIEND public.mydomain.com 1.2.3.4)" = forwarded-public.mydomain.com ] \
+        || fail "(q) friend -> HTTPS by name through the proxy to the public IP"
+    [ "$(https_as $FRIEND other.mydomain.com 1.2.3.4)" = BLOCKED ] || fail "(q) friend reached another site behind the forward"
+    [ "$(https_as $FRIEND other.mydomain.com 1.2.3.4 -k)" = BLOCKED ] || fail "(q) friend reached another site (no verify)"
+    [ "$(curl_as $FRIEND http://9.9.9.9/)" = internet ] || fail "(q) friend lost the internet"
+    refused_forward() { # grant, what the refusal must say
+        if $P config import "$(forward "$1")" > "$WORK/forward.err" 2>&1; then
+            fail "(q) a save granting friend $1 was accepted"
+        fi
+        grep -qF "$2" "$WORK/forward.err" || { cat "$WORK/forward.err"; fail "(q) the refusal of $1 doesn't say why"; }
+    }
+    refused_forward '{ kind = "host", host = "game.mydomain.com" }' "every port there is a port forward"
+    refused_forward '{ kind = "host", host = "game.mydomain.com", ports = ["80/tcp"] }' "grant it as a service with hostnames"
+    apply "$WORK/forward-base.toml"
+    [ "$(curl_as $FRIEND http://1.2.3.4:8080/)" = BLOCKED ] || fail "(q) the port forward outlived its grant"
+    pass "(q) names on the home's public IP: one granted port, HTTPS by name through the proxy; all ports and raw web refused"
+
+    # (r) grants combine: friend also gets family and reaches both, nothing more; a grant
+    # for everyone reaches every peer without being attached; and none of it changes an
+    # address or what a client config holds (only comments may differ).
+    FRIEND_CONF=$($P export friend --platform linux 2>/dev/null | grep -v '^#')
+    sed '/^name = "friend"$/{n;s/^grants = \["friend"\]$/grants = ["friend", "family"]/}' \
+        "$WORK/forward-base.toml" > "$WORK/union.toml"
+    grep -q '^grants = \["friend", "family"\]$' "$WORK/union.toml" || fail "(r) could not give friend two grants"
+    apply "$WORK/union.toml"
+    grep -q '^friend  grants=family,friend  .*address=10.8.0.4 ' <<<"$($P peer show friend)" \
+        || { $P peer show friend; fail "(r) friend's grants or address"; }
+    [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(r) friend -> family's Immich"
+    [ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] || fail "(r) friend -> family's service on the gateway"
+    [ "$(curl_as $FRIEND http://9.9.9.9/)" = internet ] || fail "(r) friend lost its own internet"
+    [ "$(curl_as $FRIEND http://198.18.1.5:8080/)" = BLOCKED ] || fail "(r) friend reached what neither grant gives"
+    [ "$(short_as $FRIEND immich.mydomain.com)" = 198.18.1.5 ] || fail "(r) friend could not look up family's name"
+    [ "$(curl_as $GUEST http://9.9.9.9/)" = BLOCKED ] || fail "(r) guest got friend's internet"
+    sed '/^# Peers$/i\
 [[grant]]\
 name = "everyone-web"\
 everyone = true\
 rules = [{ kind = "host", host = "192.168.1.5", ports = ["8080/tcp"] }]\
 ' "$WORK/union.toml" > "$WORK/everyone.toml"
-apply "$WORK/everyone.toml"
-for src in $LAPTOP $GUEST $FRIEND; do
-    [ "$(curl_as $src http://198.18.1.5:8080/)" = home-other ] || fail "(r) $src missed the grant for everyone"
-done
-[ "$($P export friend --platform linux 2>/dev/null | grep -v '^#')" = "$FRIEND_CONF" ] \
-    || fail "(r) friend's client config changed with its grants"
-apply "$WORK/forward-base.toml"
-[ "$(curl_as $GUEST http://198.18.1.5:8080/)" = BLOCKED ] || fail "(r) the grant for everyone outlived its removal"
-[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(r) friend kept family after it was detached"
-pass "(r) two grants reach their union and nothing more; a grant for everyone reaches every peer; addresses and client configs stay"
+    apply "$WORK/everyone.toml"
+    for src in $LAPTOP $GUEST $FRIEND; do
+        [ "$(curl_as $src http://198.18.1.5:8080/)" = home-other ] || fail "(r) $src missed the grant for everyone"
+    done
+    [ "$($P export friend --platform linux 2>/dev/null | grep -v '^#')" = "$FRIEND_CONF" ] \
+        || fail "(r) friend's client config changed with its grants"
+    apply "$WORK/forward-base.toml"
+    [ "$(curl_as $GUEST http://198.18.1.5:8080/)" = BLOCKED ] || fail "(r) the grant for everyone outlived its removal"
+    [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(r) friend kept family after it was detached"
+    pass "(r) two grants reach their union and nothing more; a grant for everyone reaches every peer; addresses and client configs stay"
 
-# (ab) the proxy follows a port change without a restart (#116): the redirect and the
-# proxy move to the new port, and the old one closes. Without its CA bundle, a change
-# that only takes proxied access away still applies to the firewall, and the proxy
-# refuses everything until the bundle is back. One that also adds some is saved and
-# applied too, all but the proxied access it adds, which follows by itself once the
-# bundle is back (#131).
-[ "$(grep -c '^port = 8443$' "$WORK/forward-base.toml")" = 1 ] || fail "(ab) no proxy port to change"
-sed 's/^port = 8443$/port = 9443/' "$WORK/forward-base.toml" > "$WORK/port.toml"
-apply "$WORK/port.toml"
-inns gw ss -Hltn 'sport = :9443' | grep >/dev/null . || fail "(ab) the proxy does not listen on its new port"
-if inns gw ss -Hltn 'sport = :8443' | grep >/dev/null .; then fail "(ab) the proxy still listens on its old port"; fi
-[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) guest -> immich on the new port"
-apply "$WORK/union.toml"
-inns gw ss -Hltn 'sport = :8443' | grep >/dev/null . || fail "(ab) the proxy did not move back to 8443"
-if inns gw ss -Hltn 'sport = :9443' | grep >/dev/null .; then fail "(ab) the proxy still listens on 9443"; fi
-[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) friend -> family's Immich"
-mv "$CA" "$CA.away"
-# Friend loses family; guest keeps Immich, so the proxy still needs the bundle.
-if $P config import "$WORK/forward-base.toml" > "$WORK/no-ca.out" 2>&1; then
-    fail "(ab) the apply without a CA bundle did not report the proxy"
-fi
-grep >/dev/null 'saved, but applying it failed' "$WORK/no-ca.out" \
-    || { cat "$WORK/no-ca.out"; fail "(ab) a revocation without the CA bundle was refused"; }
-sleep 0.3
-[ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) the revocation did not reach the firewall"
-[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the proxy served without its CA bundle"
-mv "$CA.away" "$CA"
-apply
-[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) guest -> immich once the CA bundle is back"
-[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) friend kept family"
-# #131: in one change guest loses family and friend gains it, without the bundle.
-sed '/^name = "guest"$/{n;s/^grants = \["family"\]$/grants = []/}' "$WORK/union.toml" > "$WORK/swap.toml"
-grep -q '^grants = \[\]$' "$WORK/swap.toml" || fail "(ab) could not take family from guest"
-mv "$CA" "$CA.away"
-if $P config import "$WORK/swap.toml" > "$WORK/no-ca.out" 2>&1; then
-    fail "(ab) the change adding proxied access without a CA bundle did not report the proxy"
-fi
-grep >/dev/null 'saved, but applying it failed' "$WORK/no-ca.out" \
-    || { cat "$WORK/no-ca.out"; fail "(ab) a change that also adds proxied access was refused without the CA bundle"; }
-grep >/dev/null "$CA" "$WORK/no-ca.out" || { cat "$WORK/no-ca.out"; fail "(ab) the failure does not name the CA bundle"; }
-grep >/dev/null 'waits until' "$WORK/no-ca.out" \
-    || { cat "$WORK/no-ca.out"; fail "(ab) the failure does not say the proxied access waits"; }
-sleep 0.3
-[ "$(curl_as $GUEST http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) guest kept family past the missing CA bundle"
-[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) guest kept Immich past the missing CA bundle"
-[ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] || fail "(ab) friend's direct access waited on the CA bundle"
-[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the proxy served friend without its CA bundle"
-# A restart still without the bundle: the saved change comes up the same way.
-pid=$(cat "$WORK/daemon.pid")
-kill -TERM "$pid"
-for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-kill -0 "$pid" 2>/dev/null && fail "(ab) the daemon did not stop on SIGTERM"
-start_daemon 1
-# wg0 is new: the clients' sessions are gone until they handshake again (up to ~15 s).
-# Traffic from each starts it; wait for all three, so a BLOCKED below means the firewall.
-for _ in $(seq 30); do
-    for src in $LAPTOP $GUEST $FRIEND; do curl_as $src -m 1 http://198.18.1.1:9090/ >/dev/null; done
-    inns gw wg show wg0 latest-handshakes | awk '$2 == 0 { n++ } END { exit n > 0 || NR < 3 }' && break
-done
-inns gw wg show wg0 latest-handshakes | awk '$2 == 0 { n++ } END { exit n > 0 || NR < 3 }' \
-    || { inns gw wg show wg0 latest-handshakes; fail "(ab) the clients did not reconnect after the restart"; }
-[ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] || fail "(ab) friend's direct access after a restart without the CA bundle"
-[ "$(curl_as $GUEST http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) guest got family back with the restart"
-[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the restarted proxy served friend without its CA bundle"
-if $P status > "$WORK/status.out" 2>&1; then fail "(ab) status after the restart hides the held-back access"; fi
-grep >/dev/null 'waits until' "$WORK/status.out" || { cat "$WORK/status.out"; fail "(ab) status does not say what waits"; }
-mv "$CA.away" "$CA"
-# No apply asked for: the retry on the next tick brings friend's Immich.
-for _ in $(seq 50); do
-    [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] && break
-    sleep 0.2
-done
-[ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) friend's Immich did not follow the CA bundle back"
-[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) guest got Immich back with the CA bundle"
-$P status > "$WORK/status.out" 2>&1 || { cat "$WORK/status.out"; fail "(ab) status still shows the failed apply"; }
-apply "$WORK/forward-base.toml"
-pass "(ab) a proxy port change needs no restart; without the CA bundle a change applies, the proxied access it adds follows the bundle back"
-
-# (s) the same from the command line: each `grant` and `peer grants` command is live
-# when it returns, and one that's refused (a rule that isn't there, a grant someone
-# still has) leaves access as it was. Laptop's own grants never change: the control.
-GUEST_CONF=$($P export guest --platform mobile 2>/dev/null | grep -v '^#')
-g() { $P "$@" >/dev/null 2>"$WORK/grant.err" || { cat "$WORK/grant.err"; fail "(s) parallax $*"; }; sleep 0.3; }
-refused() { if $P "$@" >/dev/null 2>&1; then fail "(s) parallax $* should be refused"; fi; }
-web() { curl_as "$1" http://198.18.1.5:8080/; }
-[ "$(web $GUEST)" = BLOCKED ] || fail "(s) guest reached 8080 before any grant gave it"
-g grant create web host:192.168.1.5:8080/tcp
-[ "$(web $GUEST)" = BLOCKED ] || fail "(s) a grant attached to no one gave access"
-g grant attach web --to guest
-[ "$(web $GUEST)" = home-other ] || fail "(s) guest -> its attached grant"
-[ "$(web $FRIEND)" = BLOCKED ] || fail "(s) friend got guest's grant"
-g peer grants guest remove web
-[ "$(web $GUEST)" = BLOCKED ] || fail "(s) guest kept a grant detached from its side"
-g grant everyone web on
-for src in $GUEST $FRIEND; do [ "$(web $src)" = home-other ] || fail "(s) $src missed the grant for everyone"; done
-refused grant rule remove web host:192.168.1.5:8080/udp
-refused grant detach web --from friend
-refused grant remove web
-[ "$(web $FRIEND)" = home-other ] || fail "(s) a refused change took access away"
-g grant rename web lan-web
-[ "$(web $GUEST)" = home-other ] || fail "(s) a rename changed access"
-g grant remove lan-web --force
-for src in $GUEST $FRIEND; do [ "$(web $src)" = BLOCKED ] || fail "(s) $src kept a removed grant"; done
-[ "$(web $LAPTOP)" = home-other ] || fail "(s) laptop's access changed with others' grants"
-[ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(s) guest lost family"
-grep -q '^guest  grants=family  .*address=10.8.0.3 ' <<<"$($P peer show guest)" \
-    || { $P peer show guest; fail "(s) guest's grants or address"; }
-[ "$($P export guest --platform mobile 2>/dev/null | grep -v '^#')" = "$GUEST_CONF" ] \
-    || fail "(s) guest's client config changed with its grants"
-pass "(s) grant and peer grants commands change access on return; refused ones change nothing"
-
-# (t) activity logging: off, the firewall has no logging rules; levels set by grant
-# and by peer record what each level covers (guest at `blocked`: its blocked
-# attempts, not its connections; laptop at `detailed`: connections and their bytes),
-# with both destinations, and nothing of anyone else; off again, the rules go.
-inns gw nft list table inet parallax | grep 'log_flows\|log prefix' >/dev/null \
-    && fail "(t) logging rules with nobody logged"
-# Byte counts are a host setting; a short TIME_WAIT ends closed TCP flows at once.
-inns gw sysctl -qw net.netfilter.nf_conntrack_acct=1
-inns gw sysctl -qw net.netfilter.nf_conntrack_tcp_timeout_time_wait=1
-feed_up() { # which feed's start to wait for in the daemon's log
-    for _ in $(seq 50); do grep -q "activity logging: reading $1" "$WORK/daemon.log" && return 0; sleep 0.1; done
-    fail "(t) the collector didn't start reading $1"
-}
-# `blocked` alone first: only the blocked attempts feed runs, so the guest's
-# allowed connection is never even marked.
-g log level blocked --grant family
-feed_up "blocked attempts"
-grep -q 'activity logging: reading connections' "$WORK/daemon.log" \
-    && fail "(t) connections are read with only blocked attempts logged"
-[ "$(curl_as $GUEST http://198.18.1.1:9090/)" = gw-self ] || fail "(t) guest -> its gateway service"
-[ "$(curl_as $GUEST http://198.18.1.5:8080/)" = BLOCKED ] || fail "(t) guest reached 8080"
-g log level detailed --peer laptop
-feed_up connections
-[ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(t) laptop -> 8080"
-[ "$(curl_as $FRIEND http://198.18.1.5:8080/)" = BLOCKED ] || fail "(t) friend reached 8080"
-# A flow's end is reported when connection tracking's periodic sweep removes it,
-# some seconds after TIME_WAIT (about 11 s on a 7.2 kernel); wait for it.
-for _ in $(seq 60); do
-    $P log show --peer laptop --kind closed | grep >/dev/null . && break
-    sleep 1
-done
-LOGS=$($P log show --limit 1000)
-echo "$LOGS" | grep >/dev/null '  guest  blocked  tcp 198.18.1.5:8080 (192.168.1.5, home)  grants family$' \
-    || { echo "$LOGS"; fail "(t) guest's blocked attempt, with both destinations"; }
-echo "$LOGS" | grep >/dev/null '  guest  \(opened\|closed\)  ' \
-    && { echo "$LOGS"; fail "(t) guest's connections recorded at blocked"; }
-echo "$LOGS" | grep >/dev/null '  laptop  opened  tcp 198.18.1.5:8080 (192.168.1.5, home)' \
-    || { echo "$LOGS"; fail "(t) laptop's connection"; }
-echo "$LOGS" | grep >/dev/null '  laptop  closed  tcp 198.18.1.5:8080 (192.168.1.5, home)  [0-9.]* [KMG]*i*B out, [0-9.]* [KMG]*i*B in' \
-    || { echo "$LOGS"; fail "(t) laptop's bytes when the flow ended"; }
-echo "$LOGS" | grep >/dev/null '  friend  ' && { echo "$LOGS"; fail "(t) friend is logged at off"; }
-[ "$($P log show --peer guest --kind blocked | wc -l)" -ge 1 ] || fail "(t) log show --peer --kind"
-# The proxy and DNS: at `connections` one record per proxied request (never its
-# path) and each refusal; DNS queries only once `log dns` turns them on.
-g log level connections --grant family
-ANS=$(inns client dig +short +time=1 +tries=1 -b $GUEST @10.8.0.1 immich.mydomain.com || true)
-[ "$(curl_as $GUEST --cacert "$CA" --resolve "immich.mydomain.com:443:$ANS" https://immich.mydomain.com/secret-album-42)" = home-immich ] \
-    || fail "(t) guest -> immich through the proxy"
-https_as $GUEST immich.mydomain.com "$ANS" --http1.1 -H 'Host: other.mydomain.com' -o /dev/null >/dev/null || true
-g log dns on --peer guest
-inns client dig +short +time=1 +tries=1 -b $GUEST @10.8.0.1 immich.mydomain.com >/dev/null || true
-inns client dig +short +time=1 +tries=1 -b $GUEST @10.8.0.1 other.mydomain.com >/dev/null || true
-for _ in $(seq 20); do
-    [ "$($P log show --peer guest --kind query | wc -l)" -ge 2 ] \
-        && [ "$($P log show --peer guest --kind request,refused | wc -l)" -ge 2 ] && break
-    sleep 0.5
-done
-LOGS=$($P log show --peer guest --kind request,refused,query --limit 1000)
-echo "$LOGS" | grep >/dev/null '  guest  request  tcp 198.18.1.5:443 (192.168.1.5, home)  GET immich.mydomain.com 200  grants family$' \
-    || { echo "$LOGS"; fail "(t) guest's proxied request"; }
-echo "$LOGS" | grep >/dev/null '  guest  refused  tcp 198.18.1.5:443 (192.168.1.5, home)  GET immich.mydomain.com 421: this connection serves a different hostname' \
-    || { echo "$LOGS"; fail "(t) guest's misdirected request"; }
-echo "$LOGS" | grep >/dev/null 'secret-album-42' && { echo "$LOGS"; fail "(t) a URL path was recorded"; }
-[ "$(echo "$LOGS" | grep -c '  guest  query  ')" -eq 2 ] \
-    || { echo "$LOGS"; fail "(t) only the queries after log dns on"; }
-echo "$LOGS" | grep >/dev/null '  guest  query  udp 10.8.0.1:53  immich.mydomain.com. A answered  grants family$' \
-    || { echo "$LOGS"; fail "(t) guest's DNS query"; }
-echo "$LOGS" | grep >/dev/null '  guest  query  udp 10.8.0.1:53  other.mydomain.com. A refused' \
-    || { echo "$LOGS"; fail "(t) guest's refused DNS query"; }
-g log dns inherit --peer guest
-g log level inherit --grant family
-g log level inherit --peer laptop
-inns gw nft list table inet parallax | grep 'log_flows\|log prefix' >/dev/null \
-    && fail "(t) logging rules left after everyone went back to off"
-# The records stay readable with logging off.
-[ "$($P log show --peer laptop | wc -l)" -ge 2 ] || fail "(t) records after logging went off"
-pass "(t) each level records what it covers (blocked attempts; connections and bytes; proxied requests and refusals, no paths) with both destinations; DNS queries only when asked; nobody else's; off removes the rules"
-
-# (v) Root writes what the service's configuration names as the service: a
-# configuration naming a file in root's own directory gets no write from root.
-if [ "$MODE" = unit ]; then
-    mkdir -m 0700 "$WORK/rootonly"
-    echo untouched > "$WORK/rootonly/victim"
-    $P config export > "$WORK/before.toml" || fail "(v) config export"
-    sed "s#^passphrase_file = .*#passphrase_file = \"$WORK/rootonly/victim\"#" "$WORK/before.toml" > "$WORK/rogue.toml"
-    grep -q "rootonly/victim" "$WORK/rogue.toml" || fail "(v) the exported configuration has no passphrase_file"
-    $P config import "$WORK/rogue.toml" >/dev/null || fail "(v) importing through the daemon"
-    if $P backup passphrase --generate --replace > "$WORK/rogue.out" 2>&1; then
-        fail "(v) root wrote the file the service's configuration named in root's directory"
+    # (ab) the proxy follows a port change without a restart (#116): the redirect and the
+    # proxy move to the new port, and the old one closes. Without its CA bundle, a change
+    # that only takes proxied access away still applies to the firewall, and the proxy
+    # refuses everything until the bundle is back. One that also adds some is saved and
+    # applied too, all but the proxied access it adds, which follows by itself once the
+    # bundle is back (#131).
+    [ "$(grep -c '^port = 8443$' "$WORK/forward-base.toml")" = 1 ] || fail "(ab) no proxy port to change"
+    sed 's/^port = 8443$/port = 9443/' "$WORK/forward-base.toml" > "$WORK/port.toml"
+    apply "$WORK/port.toml"
+    inns gw ss -Hltn 'sport = :9443' | grep >/dev/null . || fail "(ab) the proxy does not listen on its new port"
+    if inns gw ss -Hltn 'sport = :8443' | grep >/dev/null .; then fail "(ab) the proxy still listens on its old port"; fi
+    [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) guest -> immich on the new port"
+    apply "$WORK/union.toml"
+    inns gw ss -Hltn 'sport = :8443' | grep >/dev/null . || fail "(ab) the proxy did not move back to 8443"
+    if inns gw ss -Hltn 'sport = :9443' | grep >/dev/null .; then fail "(ab) the proxy still listens on 9443"; fi
+    [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) friend -> family's Immich"
+    mv "$CA" "$CA.away"
+    # Friend loses family; guest keeps Immich, so the proxy still needs the bundle.
+    if $P config import "$WORK/forward-base.toml" > "$WORK/no-ca.out" 2>&1; then
+        fail "(ab) the apply without a CA bundle did not report the proxy"
     fi
-    [ "$(cat "$WORK/rootonly/victim")" = untouched ] || fail "(v) root's file changed"
-    grep -q "(as uid $(id -u nobody)).*$WORK/rootonly/victim: Permission denied" "$WORK/rogue.out" \
-        || { cat "$WORK/rogue.out"; fail "(v) the refusal isn't the service's user being denied root's file"; }
-    $P config import "$WORK/before.toml" >/dev/null || fail "(v) putting the configuration back"
-    $P backup passphrase --generate --replace > "$WORK/own.out" 2>&1 \
-        || { cat "$WORK/own.out"; fail "(v) the service's own passphrase file"; }
-    [ "$(stat -c %U "$WORK/backup.passphrase")" = nobody ] || fail "(v) the passphrase isn't the service's"
-    pass "(v) root writes the files the service's configuration names as the service, and nowhere else"
+    grep >/dev/null 'saved, but applying it failed' "$WORK/no-ca.out" \
+        || { cat "$WORK/no-ca.out"; fail "(ab) a revocation without the CA bundle was refused"; }
+    sleep 0.3
+    [ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) the revocation did not reach the firewall"
+    [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the proxy served without its CA bundle"
+    mv "$CA.away" "$CA"
+    apply
+    [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) guest -> immich once the CA bundle is back"
+    [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) friend kept family"
+    # #131: in one change guest loses family and friend gains it, without the bundle.
+    sed '/^name = "guest"$/{n;s/^grants = \["family"\]$/grants = []/}' "$WORK/union.toml" > "$WORK/swap.toml"
+    grep -q '^grants = \[\]$' "$WORK/swap.toml" || fail "(ab) could not take family from guest"
+    mv "$CA" "$CA.away"
+    if $P config import "$WORK/swap.toml" > "$WORK/no-ca.out" 2>&1; then
+        fail "(ab) the change adding proxied access without a CA bundle did not report the proxy"
+    fi
+    grep >/dev/null 'saved, but applying it failed' "$WORK/no-ca.out" \
+        || { cat "$WORK/no-ca.out"; fail "(ab) a change that also adds proxied access was refused without the CA bundle"; }
+    grep >/dev/null "$CA" "$WORK/no-ca.out" || { cat "$WORK/no-ca.out"; fail "(ab) the failure does not name the CA bundle"; }
+    grep >/dev/null 'waits until' "$WORK/no-ca.out" \
+        || { cat "$WORK/no-ca.out"; fail "(ab) the failure does not say the proxied access waits"; }
+    sleep 0.3
+    [ "$(curl_as $GUEST http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) guest kept family past the missing CA bundle"
+    [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) guest kept Immich past the missing CA bundle"
+    [ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] || fail "(ab) friend's direct access waited on the CA bundle"
+    [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the proxy served friend without its CA bundle"
+    # A restart still without the bundle: the saved change comes up the same way.
+    pid=$(cat "$WORK/daemon.pid")
+    kill -TERM "$pid"
+    for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$pid" 2>/dev/null && fail "(ab) the daemon did not stop on SIGTERM"
+    start_daemon 1
+    reconnect "(ab)"
+    [ "$(curl_as $FRIEND http://198.18.1.1:9090/)" = gw-self ] || fail "(ab) friend's direct access after a restart without the CA bundle"
+    [ "$(curl_as $GUEST http://198.18.1.1:9090/)" = BLOCKED ] || fail "(ab) guest got family back with the restart"
+    [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) the restarted proxy served friend without its CA bundle"
+    if $P status > "$WORK/status.out" 2>&1; then fail "(ab) status after the restart hides the held-back access"; fi
+    grep >/dev/null 'waits until' "$WORK/status.out" || { cat "$WORK/status.out"; fail "(ab) status does not say what waits"; }
+    mv "$CA.away" "$CA"
+    # No apply asked for: the retry on the next tick brings friend's Immich.
+    for _ in $(seq 50); do
+        [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] && break
+        sleep 0.2
+    done
+    [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(ab) friend's Immich did not follow the CA bundle back"
+    [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = BLOCKED ] || fail "(ab) guest got Immich back with the CA bundle"
+    $P status > "$WORK/status.out" 2>&1 || { cat "$WORK/status.out"; fail "(ab) status still shows the failed apply"; }
+    apply "$WORK/forward-base.toml"
+    pass "(ab) a proxy port change needs no restart; without the CA bundle a change applies, the proxied access it adds follows the bundle back"
+
+    # (s) the same from the command line: each `grant` and `peer grants` command is live
+    # when it returns, and one that's refused (a rule that isn't there, a grant someone
+    # still has) leaves access as it was. Laptop's own grants never change: the control.
+    GUEST_CONF=$($P export guest --platform mobile 2>/dev/null | grep -v '^#')
+    refused() { if $P "$@" >/dev/null 2>&1; then fail "(s) parallax $* should be refused"; fi; }
+    web() { curl_as "$1" http://198.18.1.5:8080/; }
+    [ "$(web $GUEST)" = BLOCKED ] || fail "(s) guest reached 8080 before any grant gave it"
+    g grant create web host:192.168.1.5:8080/tcp
+    [ "$(web $GUEST)" = BLOCKED ] || fail "(s) a grant attached to no one gave access"
+    g grant attach web --to guest
+    [ "$(web $GUEST)" = home-other ] || fail "(s) guest -> its attached grant"
+    [ "$(web $FRIEND)" = BLOCKED ] || fail "(s) friend got guest's grant"
+    g peer grants guest remove web
+    [ "$(web $GUEST)" = BLOCKED ] || fail "(s) guest kept a grant detached from its side"
+    g grant everyone web on
+    for src in $GUEST $FRIEND; do [ "$(web $src)" = home-other ] || fail "(s) $src missed the grant for everyone"; done
+    refused grant rule remove web host:192.168.1.5:8080/udp
+    refused grant detach web --from friend
+    refused grant remove web
+    [ "$(web $FRIEND)" = home-other ] || fail "(s) a refused change took access away"
+    g grant rename web lan-web
+    [ "$(web $GUEST)" = home-other ] || fail "(s) a rename changed access"
+    g grant remove lan-web --force
+    for src in $GUEST $FRIEND; do [ "$(web $src)" = BLOCKED ] || fail "(s) $src kept a removed grant"; done
+    [ "$(web $LAPTOP)" = home-other ] || fail "(s) laptop's access changed with others' grants"
+    [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(s) guest lost family"
+    grep -q '^guest  grants=family  .*address=10.8.0.3 ' <<<"$($P peer show guest)" \
+        || { $P peer show guest; fail "(s) guest's grants or address"; }
+    [ "$($P export guest --platform mobile 2>/dev/null | grep -v '^#')" = "$GUEST_CONF" ] \
+        || fail "(s) guest's client config changed with its grants"
+    pass "(s) grant and peer grants commands change access on return; refused ones change nothing"
+
+    # (t) activity logging: off, the firewall has no logging rules; levels set by grant
+    # and by peer record what each level covers (guest at `blocked`: its blocked
+    # attempts, not its connections; laptop at `detailed`: connections and their bytes),
+    # with both destinations, and nothing of anyone else; off again, the rules go.
+    inns gw nft list table inet parallax | grep 'log_flows\|log prefix' >/dev/null \
+        && fail "(t) logging rules with nobody logged"
+    log_settings
+    feed_up() { # which feed's start to wait for in the daemon's log
+        for _ in $(seq 50); do grep -q "activity logging: reading $1" "$WORK/daemon.log" && return 0; sleep 0.1; done
+        fail "(t) the collector didn't start reading $1"
+    }
+    # `blocked` alone first: only the blocked attempts feed runs, so the guest's
+    # allowed connection is never even marked.
+    g log level blocked --grant family
+    feed_up "blocked attempts"
+    grep -q 'activity logging: reading connections' "$WORK/daemon.log" \
+        && fail "(t) connections are read with only blocked attempts logged"
+    [ "$(curl_as $GUEST http://198.18.1.1:9090/)" = gw-self ] || fail "(t) guest -> its gateway service"
+    [ "$(curl_as $GUEST http://198.18.1.5:8080/)" = BLOCKED ] || fail "(t) guest reached 8080"
+    g log level detailed --peer laptop
+    feed_up connections
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(t) laptop -> 8080"
+    [ "$(curl_as $FRIEND http://198.18.1.5:8080/)" = BLOCKED ] || fail "(t) friend reached 8080"
+    # A flow's end is reported when connection tracking removes it, after TIME_WAIT.
+    # Its periodic sweep is shared by every namespace and may take a minute when
+    # others hold long-lived flows; reading the table removes an expired entry at
+    # once, as the sweep would (where the kernel has /proc/net/nf_conntrack).
+    for _ in $(seq 60); do
+        inns gw cat /proc/net/nf_conntrack >/dev/null 2>&1 || true
+        $P log show --peer laptop --kind closed | grep >/dev/null . && break
+        sleep 1
+    done
+    LOGS=$($P log show --limit 1000)
+    echo "$LOGS" | grep >/dev/null '  guest  blocked  tcp 198.18.1.5:8080 (192.168.1.5, home)  grants family$' \
+        || { echo "$LOGS"; fail "(t) guest's blocked attempt, with both destinations"; }
+    echo "$LOGS" | grep >/dev/null '  guest  \(opened\|closed\)  ' \
+        && { echo "$LOGS"; fail "(t) guest's connections recorded at blocked"; }
+    echo "$LOGS" | grep >/dev/null '  laptop  opened  tcp 198.18.1.5:8080 (192.168.1.5, home)' \
+        || { echo "$LOGS"; fail "(t) laptop's connection"; }
+    echo "$LOGS" | grep >/dev/null '  laptop  closed  tcp 198.18.1.5:8080 (192.168.1.5, home)  [0-9.]* [KMG]*i*B out, [0-9.]* [KMG]*i*B in' \
+        || { echo "$LOGS"; fail "(t) laptop's bytes when the flow ended"; }
+    echo "$LOGS" | grep >/dev/null '  friend  ' && { echo "$LOGS"; fail "(t) friend is logged at off"; }
+    [ "$($P log show --peer guest --kind blocked | wc -l)" -ge 1 ] || fail "(t) log show --peer --kind"
+    # The proxy and DNS: at `connections` one record per proxied request (never its
+    # path) and each refusal; DNS queries only once `log dns` turns them on.
+    g log level connections --grant family
+    ANS=$(inns client dig +short +time=1 +tries=1 -b $GUEST @10.8.0.1 immich.mydomain.com || true)
+    [ "$(curl_as $GUEST --cacert "$CA" --resolve "immich.mydomain.com:443:$ANS" https://immich.mydomain.com/secret-album-42)" = home-immich ] \
+        || fail "(t) guest -> immich through the proxy"
+    https_as $GUEST immich.mydomain.com "$ANS" --http1.1 -H 'Host: other.mydomain.com' -o /dev/null >/dev/null || true
+    g log dns on --peer guest
+    inns client dig +short +time=1 +tries=1 -b $GUEST @10.8.0.1 immich.mydomain.com >/dev/null || true
+    inns client dig +short +time=1 +tries=1 -b $GUEST @10.8.0.1 other.mydomain.com >/dev/null || true
+    for _ in $(seq 20); do
+        [ "$($P log show --peer guest --kind query | wc -l)" -ge 2 ] \
+            && [ "$($P log show --peer guest --kind request,refused | wc -l)" -ge 2 ] && break
+        sleep 0.5
+    done
+    LOGS=$($P log show --peer guest --kind request,refused,query --limit 1000)
+    echo "$LOGS" | grep >/dev/null '  guest  request  tcp 198.18.1.5:443 (192.168.1.5, home)  GET immich.mydomain.com 200  grants family$' \
+        || { echo "$LOGS"; fail "(t) guest's proxied request"; }
+    echo "$LOGS" | grep >/dev/null '  guest  refused  tcp 198.18.1.5:443 (192.168.1.5, home)  GET immich.mydomain.com 421: this connection serves a different hostname' \
+        || { echo "$LOGS"; fail "(t) guest's misdirected request"; }
+    echo "$LOGS" | grep >/dev/null 'secret-album-42' && { echo "$LOGS"; fail "(t) a URL path was recorded"; }
+    [ "$(echo "$LOGS" | grep -c '  guest  query  ')" -eq 2 ] \
+        || { echo "$LOGS"; fail "(t) only the queries after log dns on"; }
+    echo "$LOGS" | grep >/dev/null '  guest  query  udp 10.8.0.1:53  immich.mydomain.com. A answered  grants family$' \
+        || { echo "$LOGS"; fail "(t) guest's DNS query"; }
+    echo "$LOGS" | grep >/dev/null '  guest  query  udp 10.8.0.1:53  other.mydomain.com. A refused' \
+        || { echo "$LOGS"; fail "(t) guest's refused DNS query"; }
+    g log dns inherit --peer guest
+    g log level inherit --grant family
+    g log level inherit --peer laptop
+    inns gw nft list table inet parallax | grep 'log_flows\|log prefix' >/dev/null \
+        && fail "(t) logging rules left after everyone went back to off"
+    # The records stay readable with logging off.
+    [ "$($P log show --peer laptop | wc -l)" -ge 2 ] || fail "(t) records after logging went off"
+    pass "(t) each level records what it covers (blocked attempts; connections and bytes; proxied requests and refusals, no paths) with both destinations; DNS queries only when asked; nobody else's; off removes the rules"
+
+    # (v) Root writes what the service's configuration names as the service: a
+    # configuration naming a file in root's own directory gets no write from root.
+    if [ "$MODE" = unit ]; then
+        mkdir -m 0700 "$WORK/rootonly"
+        echo untouched > "$WORK/rootonly/victim"
+        $P config export > "$WORK/before.toml" || fail "(v) config export"
+        sed "s#^passphrase_file = .*#passphrase_file = \"$WORK/rootonly/victim\"#" "$WORK/before.toml" > "$WORK/rogue.toml"
+        grep -q "rootonly/victim" "$WORK/rogue.toml" || fail "(v) the exported configuration has no passphrase_file"
+        $P config import "$WORK/rogue.toml" >/dev/null || fail "(v) importing through the daemon"
+        if $P backup passphrase --generate --replace > "$WORK/rogue.out" 2>&1; then
+            fail "(v) root wrote the file the service's configuration named in root's directory"
+        fi
+        [ "$(cat "$WORK/rootonly/victim")" = untouched ] || fail "(v) root's file changed"
+        grep -q "(as uid $(id -u nobody)).*$WORK/rootonly/victim: Permission denied" "$WORK/rogue.out" \
+            || { cat "$WORK/rogue.out"; fail "(v) the refusal isn't the service's user being denied root's file"; }
+        $P config import "$WORK/before.toml" >/dev/null || fail "(v) putting the configuration back"
+        $P backup passphrase --generate --replace > "$WORK/own.out" 2>&1 \
+            || { cat "$WORK/own.out"; fail "(v) the service's own passphrase file"; }
+        [ "$(stat -c %U "$WORK/backup.passphrase")" = nobody ] || fail "(v) the passphrase isn't the service's"
+        pass "(v) root writes the files the service's configuration names as the service, and nowhere else"
+    fi
 fi
 
 # (u) Tailscale peers are Headscale users: a real Headscale and nodes logged in to
@@ -1317,7 +1358,11 @@ fi
 # daemon puts every node of the user in its peer's tier set within a poll, never
 # another user's, keeps them while Headscale is down, and drops a deleted one. Needs HEADSCALE, TAILSCALED and TAILSCALE
 # (tests/integration/headscale-binaries.sh builds them); skipped without.
-if [ -n "${HEADSCALE:-}" ] && [ -n "${TAILSCALED:-}" ] && [ -n "${TAILSCALE:-}" ]; then
+#
+# Every hs- suite starts the same way: Headscale, the family user's peer and
+# the policy and split DNS the daemon gives it, then (after (u)) the subnet
+# router and the phone of (w).
+if [ -n "$HS_ON" ]; then
     HS="$WORK/hs"
     mkdir -p "$HS/ts"
     # A tailscaled in a namespace still reaches the host's systemd-resolved over
@@ -1450,6 +1495,48 @@ except (ValueError, KeyError):
     HS_USER=$(hs_api GET /api/v1/user | python3 -c '
 import json, sys
 print(next(u["id"] for u in json.load(sys.stdin)["users"] if u["name"] == "family"))')
+    node_ip() { # given name -> "id ipv4"
+        hs_api GET /api/v1/node | python3 -c '
+import json, sys
+n = next(n for n in json.load(sys.stdin)["nodes"] if n["givenName"] == sys.argv[1])
+print(n["id"], next(a for a in n["ipAddresses"] if "." in a))' "$1"
+    }
+    # Not grep -q: it stops reading at the match, and with pipefail nft's SIGPIPE
+    # would fail the pipeline exactly when the address is there. On one line:
+    # nft wraps a long element list.
+    in_set() { inns gw nft list table inet parallax | tr '\n' ' ' | grep "elements = {[^}]*\b$1\b" >/dev/null; }
+    wait_set() { # address, want: in | out
+        for _ in $(seq 30); do
+            if in_set "$1"; then [ "$2" = in ] && return 0; else [ "$2" = out ] && return 0; fi
+            sleep 0.5
+        done
+        return 1
+    }
+    ts_peers() { # socket dir -> host names of the peers it has; "unreadable" if its status isn't
+        { inns gw "$TAILSCALE" --socket="$HS/$1/sock" status --json || true; } | python3 -c '
+import json, sys
+try:
+    peers = json.load(sys.stdin).get("Peer") or {}
+except ValueError:
+    print("unreadable")
+else:
+    print(" ".join(sorted(p["HostName"] for p in peers.values())))'
+    }
+    hs_dns() { hs_api GET '/api/v1/config?docs=false' | sed -n '/^dns:/,/^[a-z]/p'; }
+    wait_hs_dns() { # fixed string in Headscale's dns section, squeezed
+        local d
+        for _ in $(seq 60); do
+            d=$(hs_dns 2>/dev/null | tr -d ' \n') && grep -F -- "$1" <<<"$d" >/dev/null && return 0
+            sleep 0.5
+        done
+        return 1
+    }
+    # Loaded before any device logs in: the entrypoint restarts Headscale for it.
+    wait_hs_dns 'split:mydomain.com:-10.8.0.1' \
+        || { hs_dns; cat "$WORK/hs-dns/dns.env"; fail "(u) Headscale did not load the split DNS settings the daemon wrote"; }
+fi
+
+if hs_runs hs-core; then
     # Someone else's user in the same Headscale, which no peer has: never taken
     # without --existing.
     STRANGER=$(hs_api POST /api/v1/user '{"name":"stranger"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["user"]["id"])')
@@ -1464,27 +1551,10 @@ print(next(u["id"] for u in json.load(sys.stdin)["users"] if u["name"] == "famil
         PIDS+=($!)
         for _ in $(seq 50); do [ -S "$HS/$1/sock" ] && break; sleep 0.1; done
     }
-    node_ip() { # given name -> "id ipv4"
-        hs_api GET /api/v1/node | python3 -c '
-import json, sys
-n = next(n for n in json.load(sys.stdin)["nodes"] if n["givenName"] == sys.argv[1])
-print(n["id"], next(a for a in n["ipAddresses"] if "." in a))' "$1"
-    }
     ts_node ts
     printf '%s' "$AUTH" | inns gw timeout 30 "$TAILSCALE" --socket="$HS/ts/sock" up --login-server=http://127.0.0.1:18080 \
         --auth-key=file:/dev/stdin --hostname=tablet >/dev/null 2>&1 || { tail -20 "$HS/ts.log"; fail "(u) the tablet did not log in with the printed key"; }
     read -r NODE NODE_IP < <(node_ip tablet)
-    # Not grep -q: it stops reading at the match, and with pipefail nft's SIGPIPE
-    # would fail the pipeline exactly when the address is there. On one line:
-    # nft wraps a long element list.
-    in_set() { inns gw nft list table inet parallax | tr '\n' ' ' | grep "elements = {[^}]*\b$1\b" >/dev/null; }
-    wait_set() { # address, want: in | out
-        for _ in $(seq 30); do
-            if in_set "$1"; then [ "$2" = in ] && return 0; else [ "$2" = out ] && return 0; fi
-            sleep 0.5
-        done
-        return 1
-    }
     wait_set "$NODE_IP" in || { inns gw nft list table inet parallax | grep -A5 'set ts_'; fail "(u) the tablet's address $NODE_IP never reached the firewall"; }
     # A second device of the same user, logged in from the app's sign-in page:
     # the operator approves it with the id on that page.
@@ -1520,16 +1590,6 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a))' "$1"
     # Devices of one user see each other; another user's devices see neither,
     # and they don't see it: Headscale gives a device only the peers its policy
     # lets it reach, or that may reach it.
-    ts_peers() { # socket dir -> host names of the peers it has; "unreadable" if its status isn't
-        { inns gw "$TAILSCALE" --socket="$HS/$1/sock" status --json || true; } | python3 -c '
-import json, sys
-try:
-    peers = json.load(sys.stdin).get("Peer") or {}
-except ValueError:
-    print("unreadable")
-else:
-    print(" ".join(sorted(p["HostName"] for p in peers.values())))'
-    }
     for _ in $(seq 40); do
         [ "$(ts_peers ts)" = laptop ] && [ "$(ts_peers laptop)" = tablet ] && [ -z "$(ts_peers stranger)" ] && break
         sleep 0.5
@@ -1575,12 +1635,20 @@ else:
     grep -q "^ok    headscale policy: " "$WORK/doctor-policy" && grep -q "^ok    headscale dns: " "$WORK/doctor-policy" \
         || { cat "$WORK/doctor-policy"; fail "(u) doctor does not see Parallax's policy and DNS settings in place"; }
     HS_PID=$(cat "$HS/headscale.pid")
+    # The entrypoint's restarts may have been seen as Headscale down already.
+    kept=$(grep -c "keeping the addresses it gave last" "$WORK/daemon.log" || true)
     kill "$HS_PID"
     # Gone before the restart below, so that one can't be answered by this one.
     wait "$HS_BG" || true
-    sleep 12
+    # A poll that finds it down (one every 10 s), then what that poll left.
+    for _ in $(seq 60); do
+        [ "$(grep -c "keeping the addresses it gave last" "$WORK/daemon.log" || true)" -gt "$kept" ] && break
+        sleep 0.5
+    done
+    [ "$(grep -c "keeping the addresses it gave last" "$WORK/daemon.log" || true)" -gt "$kept" ] \
+        || fail "(u) Headscale being down was not logged"
+    sleep 1
     in_set "$NODE_IP" || fail "(u) the tablet lost its access while Headscale was down"
-    grep -q "keeping the addresses it gave last" "$WORK/daemon.log" || fail "(u) Headscale being down was not logged"
     start_headscale
     hs_api DELETE "/api/v1/node/$NODE" >/dev/null || fail "(u) could not delete the tablet"
     wait_set "$NODE_IP" out || fail "(u) a deleted node kept its peer's access"
@@ -1593,7 +1661,6 @@ else:
     # Split DNS: the daemon's settings, loaded by the entrypoint, send the home
     # zone to Parallax's DNS server. A changed file is put back by the daemon,
     # and Headscale restarts to load it.
-    hs_dns() { hs_api GET '/api/v1/config?docs=false' | sed -n '/^dns:/,/^[a-z]/p'; }
     hs_dns | tr -d ' \n' | grep -q 'override_local_dns:falsenameservers:global:\[\]split:mydomain.com:-10.8.0.1' \
         || { hs_dns; cat "$WORK/hs-dns/dns.env"; fail "(u) Headscale does not send the home zone to Parallax's DNS server"; }
     # tunnel_wide: the daemon writes new settings, and a new Headscale serves
@@ -1611,14 +1678,6 @@ body = re.sub(r'(?m)^dns = .*\n?', '', body)
 open(path, "w").write(head + sep + f'dns = "{mode}"\n' + body + nxt + tail)
 PY
         apply "$WORK/current.toml"
-    }
-    wait_hs_dns() { # fixed string in Headscale's dns section, squeezed
-        local d
-        for _ in $(seq 60); do
-            d=$(hs_dns 2>/dev/null | tr -d ' \n') && grep -F -- "$1" <<<"$d" >/dev/null && return 0
-            sleep 0.5
-        done
-        return 1
     }
     set_hs_dns tunnel_wide
     wait_hs_dns 'override_local_dns:truenameservers:global:-10.8.0.1split:{}' \
@@ -1639,7 +1698,10 @@ PY
     sleep 3
     wait_hs_dns 'split:mydomain.com:-10.8.0.1' || { hs_dns; fail "(u) Headscale did not come back with the split DNS settings"; }
     pass "(u) a Tailscale peer is a Headscale user: peer add creates it and prints a key, peer register approves an app login, every device of it gets the grant and nobody else's does unless taken with --existing, kept while Headscale is down, lost with the node; the policy follows the grants, keeps users' devices apart, is put back after a hand edit, leaves the operator's alone until --take-over; split DNS reaches Headscale through the entrypoint"
+fi
 
+# The subnet router and the phone of (w), for every hs- suite.
+if [ -n "$HS_ON" ]; then
     # (w) The subnet router. Parallax's own tailscaled (kernel tun, as the image
     # and parallax-tailscaled.service run it), logged out; the daemon logs it in,
     # advertises the mapped network and the DNS address, and approves them. A
@@ -1746,12 +1808,6 @@ for n in json.load(sys.stdin)["nodes"]:
     done
     [ "$(router_routes)" = "10.8.0.1/32,198.18.1.0/24 10.8.0.1/32,198.18.1.0/24" ] \
         || { hs_api GET /api/v1/node; tail -20 "$HS/router.log"; fail "(w) the router's routes were not advertised and approved"; }
-    grep -q "logged the router in to Headscale" "$WORK/daemon.log" || fail "(w) the router's login was not logged"
-    inns gw tailscale --socket="$TS_SOCK" debug prefs | python3 -c '
-import json, sys
-p = json.load(sys.stdin)
-assert p["NetfilterMode"] == 0 and p["NoSNAT"] and not p["CorpDNS"] and not p["RouteAll"], p' \
-        || fail "(w) the router does not have its own filtering, SNAT, DNS and routes off"
     for _ in $(seq 60); do
         inns tsc ip route show table 52 | grep >/dev/null '^198.18.1.0/24 dev tailscale0' && break
         sleep 0.5
@@ -1762,6 +1818,90 @@ assert p["NetfilterMode"] == 0 and p["NoSNAT"] and not p["CorpDNS"] and not p["R
     # The first packets may wait for the path between the two to be found.
     for _ in $(seq 20); do [ "$(phone http://198.18.1.1:9090/)" = gw-self ] && break; sleep 0.5; done
     [ "$(phone http://198.18.1.1:9090/)" = gw-self ] || fail "(w) phone -> the granted service on the gateway host"
+
+    # For the sections below.
+    read -r PHONE_NODE PHONE_IP < <(node_ip phone)
+    user_id() { # Headscale user name -> id
+        hs_api GET /api/v1/user | python3 -c '
+import json, sys
+print(next(u["id"] for u in json.load(sys.stdin)["users"] if u["name"] == sys.argv[1]))' "$1"
+    }
+    PHONE_USER=$(user_id phone)
+    stop_daemon() { # what for
+        local pid
+        pid=$(cat "$WORK/daemon.pid")
+        kill -TERM "$pid"
+        for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -0 "$pid" 2>/dev/null && fail "$1: the daemon did not stop on SIGTERM"
+        return 0
+    }
+    wait_router_back() { # what for
+        for _ in $(seq 120); do
+            [ "$(router_routes)" = "10.8.0.1/32,198.18.1.0/24 10.8.0.1/32,198.18.1.0/24" ] \
+                && inns gw tailscale --socket="$TS_SOCK" debug prefs | grep >/dev/null '"198.18.1.0/24"' && return 0
+            sleep 0.5
+        done
+        hs_api GET /api/v1/node; fail "$1: the router's routes did not come back"
+    }
+    phone_back() { # what for
+        for _ in $(seq 60); do
+            inns tsc ip route show table 52 | grep >/dev/null '^198.18.1.0/24 dev tailscale0' && break
+            sleep 0.5
+        done
+        for _ in $(seq 20); do [ "$(phone http://198.18.1.1:9090/)" = gw-self ] && return 0; sleep 0.5; done
+        inns tsc ip route show table 52
+        inns tsc tailscale --socket="$HS/phone/sock" status || true
+        inns gw tailscale --socket="$TS_SOCK" status || true
+        hs_api GET /api/v1/node
+        tail -20 "$WORK/daemon.log"
+        echo "--- phone"; tail -40 "$HS/phone.log"; echo "--- headscale"; tail -30 "$HS/headscale.log"
+        fail "$1: phone -> the granted service with the daemon up"
+    }
+    ad_wait() { # tries (half seconds), command...
+        local n=$1; shift
+        for _ in $(seq "$n"); do "$@" && return 0; sleep 0.5; done
+        return 1
+    }
+    user_key() { # Headscale user id -> a single-use pre-auth key
+        hs_api POST /api/v1/preauthkey "{\"user\":\"$1\",\"reusable\":false,\"expiration\":\"2099-01-01T00:00:00Z\"}" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["preAuthKey"]["key"])'
+    }
+    # (ad) points these at its ACME test CA.
+    ACME_ENV=()
+    # A page for listeners on every address of the gateway ((ad), (ae)).
+    mkdir -p "$WORK/gwts"
+    echo gw-tailnet > "$WORK/gwts/index.html"
+    chmod -R a+rX "$WORK/gwts"
+    ts_device() { # namespace, name, Headscale user id, login server, [tailscale up flags...]: a userspace device
+        local ns=$1 name=$2 user=$3 server=$4; shift 4
+        mkdir -p "$HS/$name"
+        no_host_dns "$ns" "${ACME_ENV[@]}" "$TAILSCALED" --tun=userspace-networking --state=mem: \
+            --socket="$HS/$name/sock" --statedir="$HS/$name" --port=0 >> "$HS/$name.log" 2>&1 &
+        PIDS+=($!)
+        for _ in $(seq 50); do [ -S "$HS/$name/sock" ] && break; sleep 0.1; done
+        user_key "$user" | inns "$ns" timeout 30 "$TAILSCALE" --socket="$HS/$name/sock" up --login-server="$server" \
+            --auth-key=file:/dev/stdin --hostname="$name" "$@" >/dev/null 2>&1 \
+            || { tail -20 "$HS/$name.log"; fail "(ad) $name did not log in"; }
+    }
+    split_route() { # socket dir -> the resolvers its netmap gives mydomain.com
+        { inns tsc "$TAILSCALE" --socket="$HS/$1/sock" debug netmap 2>/dev/null || true; } | python3 -c '
+import json, sys
+try:
+    dns = json.load(sys.stdin).get("DNS") or {}
+except ValueError:
+    sys.exit(2)
+routes = dns.get("Routes") or {}
+print(" ".join(r.get("Addr", "") for r in routes.get("mydomain.com.") or routes.get("mydomain.com") or []))'
+    }
+fi
+
+if hs_runs hs-core; then
+    grep -q "logged the router in to Headscale" "$WORK/daemon.log" || fail "(w) the router's login was not logged"
+    inns gw tailscale --socket="$TS_SOCK" debug prefs | python3 -c '
+import json, sys
+p = json.load(sys.stdin)
+assert p["NetfilterMode"] == 0 and p["NoSNAT"] and not p["CorpDNS"] and not p["RouteAll"], p' \
+        || fail "(w) the router does not have its own filtering, SNAT, DNS and routes off"
     for url in http://198.18.1.1:9090/ http://198.18.1.1:9091/ http://198.18.1.1:8080/ http://198.18.1.5:8080/ http://198.18.1.5:7000/ http://9.9.9.9/; do
         [ "$(phone "$url")" = "$(curl_as $GUEST "$url")" ] || fail "(w) the phone and the guest, same grant, differ on $url"
     done
@@ -1775,6 +1915,7 @@ assert p["NetfilterMode"] == 0 and p["NoSNAT"] and not p["CorpDNS"] and not p["R
         || fail "(w) the phone looked up a name its grant lacks"
     # Activity logging, as (t) for the guest: the phone's connections, blocked
     # attempts, proxied requests and DNS queries, under its peer.
+    log_settings
     g log level connections --peer phone
     g log dns on --peer phone
     # The collector starts reading within a moment of the apply; until then
@@ -1796,7 +1937,6 @@ assert p["NetfilterMode"] == 0 and p["NoSNAT"] and not p["CorpDNS"] and not p["R
         sleep 0.5
     done
     # Under its peer, with the device: Headscale's node id and name for it.
-    read -r PHONE_NODE PHONE_IP < <(node_ip phone)
     echo "$LOGS" | grep >/dev/null "  phone (device $PHONE_NODE \"phone\")  opened  tcp 198.18.1.1:9090 .*  grants family\$" \
         || { echo "$LOGS"; fail "(w) the phone's connection was not logged under its peer and device $PHONE_NODE"; }
     echo "$LOGS" | grep >/dev/null 'blocked  tcp 198.18.1.5:8080 (192.168.1.5, home)  grants family$' \
@@ -1815,14 +1955,6 @@ assert p["NetfilterMode"] == 0 and p["NoSNAT"] and not p["CorpDNS"] and not p["R
     # (x) Stopping Parallax takes its router's routes away before the firewall
     # goes, so a Tailscale peer never reaches a network unfiltered (#75); the
     # next start advertises them again.
-    stop_daemon() { # what for
-        local pid
-        pid=$(cat "$WORK/daemon.pid")
-        kill -TERM "$pid"
-        for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-        kill -0 "$pid" 2>/dev/null && fail "$1: the daemon did not stop on SIGTERM"
-        return 0
-    }
     stop_daemon "(x)"
     grep -q "subnet router: withdrew its routes" "$WORK/daemon.log" \
         || { tail -20 "$WORK/daemon.log"; fail "(x) the stopping daemon did not withdraw the router's routes"; }
@@ -1844,15 +1976,10 @@ assert not json.load(sys.stdin)["AdvertiseRoutes"]' || fail "(x) the router stil
         || { hs_api GET /api/v1/node; fail "(x) the restarted daemon did not advertise the router's routes again"; }
     pass "(x) a stopping daemon withdraws its router's routes (the phone loses them); a restart advertises them again"
 
-    wait_router_back() { # what for
-        for _ in $(seq 120); do
-            [ "$(router_routes)" = "10.8.0.1/32,198.18.1.0/24 10.8.0.1/32,198.18.1.0/24" ] \
-                && inns gw tailscale --socket="$TS_SOCK" debug prefs | grep >/dev/null '"198.18.1.0/24"' && return 0
-            sleep 0.5
-        done
-        hs_api GET /api/v1/node; fail "$1: the router's routes did not come back"
-    }
 
+fi
+
+if hs_runs hs-lifecycle; then
     # (aa) After an unclean stop (SIGKILL, a crash, power loss) nothing took
     # the router's routes away (#120). A daemon whose first apply then fails
     # withdraws them before it removes what it added; a router restarted (as
@@ -1881,20 +2008,6 @@ assert not json.load(sys.stdin)["AdvertiseRoutes"]' || fail "(x) the router stil
         for _ in 1 2 3; do
             [ "$(phone http://198.18.1.77:9077/)" = BLOCKED ] || return 1
         done
-    }
-    phone_back() { # what for
-        for _ in $(seq 60); do
-            inns tsc ip route show table 52 | grep >/dev/null '^198.18.1.0/24 dev tailscale0' && break
-            sleep 0.5
-        done
-        for _ in $(seq 20); do [ "$(phone http://198.18.1.1:9090/)" = gw-self ] && return 0; sleep 0.5; done
-        inns tsc ip route show table 52
-        inns tsc tailscale --socket="$HS/phone/sock" status || true
-        inns gw tailscale --socket="$TS_SOCK" status || true
-        hs_api GET /api/v1/node
-        tail -20 "$WORK/daemon.log"
-        echo "--- phone"; tail -40 "$HS/phone.log"; echo "--- headscale"; tail -30 "$HS/headscale.log"
-        fail "$1: phone -> the granted service with the daemon up"
     }
     advertises() {
         inns gw tailscale --socket="$TS_SOCK" debug prefs | python3 -c '
@@ -2037,6 +2150,9 @@ assert s["BackendState"] == "NeedsLogin", s["BackendState"]' || fail "(ac) Paral
     inns gw ip link del probe0
     pass "(ac) a host's own tailscaled is never logged in, and one Parallax logged in loses its routes, so it routes nothing after an unclean stop"
 
+fi
+
+if hs_runs hs-features; then
     # (ad) Tailscale works as it normally would (ADR 0018): Parallax takes none
     # of its features away. The phone's user gets a second device, which the
     # phone reaches directly, with Taildrop, Tailscale SSH and MagicDNS names
@@ -2046,23 +2162,7 @@ assert s["BackendState"] == "NeedsLogin", s["BackendState"]' || fail "(ac) Paral
     # PEBBLE (an ACME test CA) `tailscale cert` gets a certificate through
     # Headscale's DNS-01 provider. The family user's device, same grant, gets
     # none of it.
-    ad_wait() { # tries (half seconds), command...
-        local n=$1; shift
-        for _ in $(seq "$n"); do "$@" && return 0; sleep 0.5; done
-        return 1
-    }
-    user_id() { # Headscale user name -> id
-        hs_api GET /api/v1/user | python3 -c '
-import json, sys
-print(next(u["id"] for u in json.load(sys.stdin)["users"] if u["name"] == sys.argv[1]))' "$1"
-    }
-    user_key() { # Headscale user id -> a single-use pre-auth key
-        hs_api POST /api/v1/preauthkey "{\"user\":\"$1\",\"reusable\":false,\"expiration\":\"2099-01-01T00:00:00Z\"}" \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["preAuthKey"]["key"])'
-    }
-    PHONE_USER=$(user_id phone)
     ACME="$WORK/acme"
-    ACME_ENV=()
     if [ -n "${PEBBLE:-}" ]; then
         # Pebble behind acme-fakes.py's proxy on the phone's side of the
         # gateway, its test lookups answered by the fake acme-dns that
@@ -2103,17 +2203,6 @@ JSON
             || { tail -5 "$ACME/pebble.log" "$ACME/proxy.log"; fail "(ad) Pebble did not answer behind its proxy"; }
         ACME_ENV=(env TS_DEBUG_ACME_DIRECTORY_URL=https://10.114.0.1:14000/dir SSL_CERT_FILE="$ACME/ca.pem")
     fi
-    ts_device() { # namespace, name, Headscale user id, login server, [tailscale up flags...]: a userspace device
-        local ns=$1 name=$2 user=$3 server=$4; shift 4
-        mkdir -p "$HS/$name"
-        no_host_dns "$ns" "${ACME_ENV[@]}" "$TAILSCALED" --tun=userspace-networking --state=mem: \
-            --socket="$HS/$name/sock" --statedir="$HS/$name" --port=0 >> "$HS/$name.log" 2>&1 &
-        PIDS+=($!)
-        for _ in $(seq 50); do [ -S "$HS/$name/sock" ] && break; sleep 0.1; done
-        user_key "$user" | inns "$ns" timeout 30 "$TAILSCALE" --socket="$HS/$name/sock" up --login-server="$server" \
-            --auth-key=file:/dev/stdin --hostname="$name" "$@" >/dev/null 2>&1 \
-            || { tail -20 "$HS/$name.log"; fail "(ad) $name did not log in"; }
-    }
     # --accept-routes: its resolver reaches Parallax's DNS server through them.
     ts_device tsc phone-laptop "$PHONE_USER" http://10.114.0.1:18080 --ssh --accept-routes
     ts_device tsc outsider "$HS_USER" http://10.114.0.1:18080
@@ -2195,16 +2284,6 @@ print(" ".join(sorted(out)))'
     # And through Tailscale's own resolver, which has MagicDNS and the split
     # DNS Parallax gives Headscale side by side: the device is told both, and
     # the laptop (which takes Headscale's DNS settings) gets the home name.
-    split_route() { # socket dir -> the resolvers its netmap gives mydomain.com
-        { inns tsc "$TAILSCALE" --socket="$HS/$1/sock" debug netmap 2>/dev/null || true; } | python3 -c '
-import json, sys
-try:
-    dns = json.load(sys.stdin).get("DNS") or {}
-except ValueError:
-    sys.exit(2)
-routes = dns.get("Routes") or {}
-print(" ".join(r.get("Addr", "") for r in routes.get("mydomain.com.") or routes.get("mydomain.com") or []))'
-    }
     [ "$(split_route phone)" = 10.8.0.1 ] || fail "(ad) the phone's netmap lacks the split DNS route to Parallax's DNS server ('$(split_route phone)')"
     ad_wait 30 eval '[ "$(mdns phone-laptop immich.mydomain.com)" = "$HOME_ANS" ]' \
         || fail "(ad) the laptop's Tailscale resolver does not send the home name to Parallax's DNS server ('$(mdns phone-laptop immich.mydomain.com)')"
@@ -2287,9 +2366,6 @@ import json, sys
 n = next(n for n in json.load(sys.stdin)["nodes"] if n["givenName"] == "gateway-host")
 print(n["id"], next(a for a in n["ipAddresses"] if "." in a), next(a for a in n["ipAddresses"] if ":" in a))')
     read -r GWH_NODE GWH_IP GWH_IP6 <<<"$GWH"
-    mkdir -p "$WORK/gwts"
-    echo gw-tailnet > "$WORK/gwts/index.html"
-    chmod -R a+rX "$WORK/gwts"
     ip netns exec "${PREFIX}gw" python3 -I -m http.server --bind :: 9097 --directory "$WORK/gwts" >/dev/null 2>&1 &
     GWTS=$!
     PIDS+=($GWTS)
@@ -2373,6 +2449,9 @@ sys.exit(0 if "phone-laptop.ts.mydomain.com" in domains else 1)'
     [ -n "${PEBBLE:-}" ] && CERT_SAID="; tailscale cert works through Headscale's DNS-01 provider"
     pass "(ad) Tailscale works as it normally would: a user's own devices reach each other, with Taildrop, Tailscale SSH and MagicDNS names; the gateway host's own Tailscale is reachable from them over IPv4 and IPv6; a user's own subnet router serves that user, and one into Parallax's routes is left out$CERT_SAID; another user's device, same grant, gets none of it"
 
+fi
+
+if hs_runs hs-parity; then
     # (ae) WireGuard's checks, over Tailscale: the proxy's bypasses (g), tiers
     # next to a colliding foreign LAN (f, h, l), nothing else on the gateway (i),
     # no IPv6 (j), a revoked grant (k). A second Tailscale peer, desk, with the
@@ -2582,6 +2661,8 @@ print(" ".join(sorted({d for g in p.get("grants", []) for d in g["dst"]})))' <<<
 import json, sys
 n = next(n for n in json.load(sys.stdin)["nodes"] if n["givenName"] == "parallax-gateway" and n["user"]["name"] == "parallax")
 print(next(a for a in n["ipAddresses"] if "." in a), next(a for a in n["ipAddresses"] if ":" in a))')
+    # (ad) leaves the control, a device of the phone's own user; on its own, (ae) adds one.
+    node_ip phone-laptop >/dev/null 2>&1 || ts_device tsc phone-laptop "$PHONE_USER" http://10.114.0.1:18080
     ip netns exec "${PREFIX}gw" python3 -I -m http.server --bind :: 9098 --directory "$WORK/gwts" >/dev/null 2>&1 &
     V6=$!
     ad_wait 30 eval '[ "$(inns gw curl -s -m 1 "http://[::1]:9098/" || true)" = gw-tailnet ]' || fail "(ae) the IPv6 listener did not start"
@@ -2728,6 +2809,9 @@ PY
     wait_policy 'desk@' out || { hs_policy; fail "(ae) the removed desktop's user stayed in the policy"; }
     phone_back "(ae)"
 
+fi
+
+if hs_runs hs-lifecycle; then
     # (z) A stopping daemon that can't confirm its router stopped routing
     # keeps the firewall (#119): with the router's socket hidden (a stale bind
     # mount), and with the configuration moved to a Headscale that doesn't
@@ -2828,7 +2912,8 @@ p = json.load(sys.stdin)
 assert p["Hostname"] == "operator-gw" and not p["AdvertiseRoutes"], p' \
         || fail "(y) Parallax changed the operator's expired node"
     pass "(y) an operator's expired node, its tailscaled restarted, stays theirs: no key minted, nothing changed, told to log it in again"
-else
+fi
+if [ -z "$HS_ON" ] && [ "$SUITE" = all ]; then
     echo "SKIP: (u), (w), (x), (z), (aa), (ac), (ad), (ae) and (y), Headscale (set HEADSCALE, TAILSCALED and TAILSCALE; see tests/integration/headscale-binaries.sh)"
 fi
 
