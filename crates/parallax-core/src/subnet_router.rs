@@ -639,14 +639,11 @@ pub fn withdraw(
     let client = client(ts)?;
     let ours = match client.node_key.as_deref() {
         Some(key) if known == Some(key) => true,
-        // No Headscale: Parallax never logged it in.
-        _ if server.server_url.is_empty() => false,
-        Some(_) => client
-            .node(&headscale::nodes(server, api)?)
-            .is_some_and(|n| n.user == USER),
         // No node key yet (starting, stopped, or expired, after a restart):
         // it routes what its prefs keep once it connects, so whose its
-        // profile is decides.
+        // profile is decides. One Headscale doesn't know (it moved, or
+        // forgot its nodes) is still the router a look found as Parallax's,
+        // if one did: restarted, it reports its key only once connected (#119).
         None => {
             let read = prefs(ts)?;
             if read
@@ -657,9 +654,18 @@ pub fn withdraw(
             {
                 return Ok(false);
             }
-            profile_node(&read, server, &headscale::nodes(server, api)?)
-                .is_some_and(|n| n.user == USER)
+            let node = if server.server_url.is_empty() {
+                None
+            } else {
+                profile_node(&read, server, &headscale::nodes(server, api)?).map(|n| n.user == USER)
+            };
+            node.unwrap_or(known.is_some())
         }
+        // No Headscale: Parallax never logged it in.
+        Some(_) if server.server_url.is_empty() => false,
+        Some(_) => client
+            .node(&headscale::nodes(server, api)?)
+            .is_some_and(|n| n.user == USER),
     };
     if !ours {
         return Ok(false);
@@ -1438,6 +1444,43 @@ mod tests {
                 todo: vec!["start it: `tailscale up`".into()]
             }
         );
+    }
+
+    #[test]
+    fn withdraw_reaches_parallaxs_restarting_router_that_headscale_forgot() {
+        // The router a look found as Parallax's restarted and has no node
+        // key yet, and the configured Headscale doesn't know its profile
+        // (moved to another, or its nodes gone): still Parallax's (#119).
+        let config = config();
+        let server = &config.server.headscale;
+        let starting = LOGGED_OUT.replace("NeedsLogin", "Starting");
+        let saved = EXPIRED_PREFS.replace(
+            r#""AdvertiseRoutes":null"#,
+            r#""AdvertiseRoutes":["198.18.1.0/24"]"#,
+        );
+        let withdraws = |known: Option<&str>, server: &HeadscaleServer| {
+            let runner = RecordingRunner::new();
+            runner.respond("tailscale", ok(&starting));
+            runner.respond("tailscale", ok(&saved));
+            runner.respond("tailscale", ok(""));
+            let ts = Tailscaled {
+                socket: SOCKET,
+                operator: None,
+                runner: &runner,
+            };
+            let api = FakeHeadscale::new().reply("/api/v1/node", 200, r#"{"nodes":[]}"#);
+            let withdrew = withdraw(server, &ts, &api, known).unwrap();
+            (withdrew, runner.command_lines())
+        };
+        let (withdrew, lines) = withdraws(Some("nodekey:old"), server);
+        assert!(withdrew);
+        assert!(lines[2].ends_with("set --advertise-routes= --advertise-exit-node=false"));
+        let mut no_headscale = server.clone();
+        no_headscale.server_url = String::new();
+        assert!(withdraws(Some("nodekey:old"), &no_headscale).0);
+        // Never found as Parallax's: whose it is stays unknown, left alone.
+        assert!(!withdraws(None, server).0);
+        assert!(!withdraws(None, &no_headscale).0);
     }
 
     #[test]

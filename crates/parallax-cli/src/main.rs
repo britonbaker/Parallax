@@ -1301,10 +1301,17 @@ pub(crate) fn withdraw_router(
 /// connections gets `wait` for its tailscaled to come back first.
 fn tailscaled_reachable(socket: &str, interfaces: &[&str], wait: Duration) -> Result<bool, String> {
     let until = std::time::Instant::now() + wait;
+    let mut restarting = false;
     let refused = loop {
         match std::os::unix::net::UnixStream::connect(socket) {
             Ok(_) => return Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            // A tailscaled starting again unlinks the old socket before it
+            // binds its own: once refused, a missing socket is still waited on.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ConnectionRefused
+                    || (restarting && e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                restarting = true;
                 if std::time::Instant::now() >= until {
                     break e;
                 }
@@ -2498,11 +2505,11 @@ mod router_tests {
             let path = path.clone();
             move || {
                 std::thread::sleep(Duration::from_millis(300));
-                // Renamed into place, so the path is never missing meanwhile.
-                let fresh = path.with_extension("new");
-                let listener = std::os::unix::net::UnixListener::bind(&fresh).unwrap();
-                std::fs::rename(&fresh, &path).unwrap();
-                listener
+                // As tailscaled does: the old socket goes, a while later
+                // the new one is bound.
+                std::fs::remove_file(&path).unwrap();
+                std::thread::sleep(Duration::from_millis(600));
+                std::os::unix::net::UnixListener::bind(&path).unwrap()
             }
         });
         assert_eq!(
