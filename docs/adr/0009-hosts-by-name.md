@@ -62,27 +62,37 @@ home's DNS stays the only place a machine's address is written down.
   aren't stored either; after a restart the first lookups run right after
   the first apply.
 - **A save can't add a problem.** The daemon looks up the names a change
-  adds, and the names whose resolvers it changes (`upstream_dns`, or a zone
-  moved to another network), before saving it. It refuses the change if one
-  doesn't resolve or resolves outside every network, naming the host and
-  why; a typo fails loudly. It also refuses a change that leaves a known
-  address outside every network (a subnet edited under it) or off the
-  home's public IP (`server.public_ip.address` edited). Problems that were
-  already there don't block unrelated changes: a resolver being down must
-  never stop the operator removing a peer, and a grant's problem never
-  stops changing a peer's other grants. Problems are compared by what
-  they're about, not their message: a name, or what a rule opens on the
-  home's public IP (host, ports as merged ranges, proxied or not). A rule
-  that gives nothing there is old if its grant (or the grant a rename
-  replaced) had it before, and it gave nothing then too or the change
-  didn't move the name's answer. So renaming, a new public IP, or taking
-  access away (a grant from a peer that reached everything) is never
-  refused for what it reveals, while adding the rule to a grant, or a
-  resolver change that moves a working rule's name onto the public IP, is. A name
-  that doesn't resolve through new resolvers, with no answer known (just
-  started, a restore), is refused when the old resolvers still answer for
-  it. Without a daemon, the CLI saves without asking DNS; the daemon warns
-  when it starts.
+  adds, the names whose resolvers it changes (`upstream_dns`, or a zone
+  moved to another network, even one with the same resolver addresses),
+  the names nothing is known of yet (just started, a restore), and the
+  names whose known answer the change refuses, before saving it. It
+  refuses the change if a new or moved name doesn't resolve or resolves
+  outside every network, naming the host and why; a typo fails loudly. It
+  also refuses a change that leaves a known address outside every network
+  (a subnet edited under it) or off the home's public IP
+  (`server.public_ip.address` edited). Problems that were already there
+  don't block unrelated changes: a resolver being down must never stop the
+  operator removing a peer, and a grant's problem never stops changing a
+  peer's other grants. Problems are compared by what they're about, not
+  their message: a name, or what a rule opens on the home's public IP
+  (host, ports as merged ranges, proxied or not). A rule that gives
+  nothing there is old only if its name gave nothing there before too (it
+  didn't resolve, or it was on the public IP already) and every peer it
+  now gives nothing held the rule before, through the same grant or one a
+  rename replaced. A peer new by name has no before: the rule counts as
+  held if it already gave a limited peer nothing, or its grant was and is
+  for everyone. So renaming, a new public IP, taking access away (a grant
+  from a peer that reached everything) or adding a peer to an `everyone`
+  grant is never refused for what it reveals, while adding the rule to a
+  grant, giving a peer a grant whose rule gives it nothing, setting the
+  public IP to a working host's address, or a resolver change that moves a
+  working rule's name onto the public IP, is. For a name nothing knows an
+  answer for, the old resolvers are asked what it was. A name that
+  doesn't resolve through new resolvers is refused when the old ones
+  still answer for it. When a change moves where the public IP comes from
+  and the lookup fails, its names are judged with the IP unknown, not the
+  old settings' address. Without a daemon, the CLI saves without asking
+  DNS; the daemon warns when it starts.
 - **DNS for the tier.** A host granted by name, or a granted service whose
   host is a name, lets the tier look that name up (one name, not its zone),
   like a service's `hostnames`.
