@@ -380,7 +380,7 @@ impl Login {
         format!(
             "# Tailscale login for peer '{peer}' (Headscale user {user}).\n\
              # On a computer: run this once. The key logs in one device, until {} 00:00 UTC.\n\
-             tailscale up --login-server {url} --auth-key {}\n\
+             tailscale up --login-server {url} --accept-routes --auth-key {}\n\
              # On a phone or TV: in the Tailscale app, use the custom server {url} and\n\
              # sign in. Then approve the login with the id on the page it opens:\n\
              #   parallax peer register {peer} <id>\n",
@@ -1837,7 +1837,7 @@ mod tests {
         assert_eq!(body["reusable"], false);
         let text = login.instructions(&server(), "sister-tablet", "sister");
         assert!(
-            text.contains("tailscale up --login-server https://headscale.mydomain.com --auth-key hskey-auth-test-0123456789"),
+            text.contains("tailscale up --login-server https://headscale.mydomain.com --accept-routes --auth-key hskey-auth-test-0123456789"),
             "{text}"
         );
         assert!(
