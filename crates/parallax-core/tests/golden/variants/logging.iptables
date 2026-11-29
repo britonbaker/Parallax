@@ -12,6 +12,7 @@
 :PARALLAX_FORWARD - [0:0]
 :PARALLAX_T0 - [0:0]
 :PARALLAX_T1 - [0:0]
+-A PARALLAX_INPUT -i tailscale0 -d 100.64.0.0/10 -m comment --comment "this node's own tailnet address: Tailscale's policy decides" -j ACCEPT
 -A PARALLAX_INPUT -i wg0 -m conntrack --ctstate INVALID -m comment --comment "invalid state" -j DROP
 -A PARALLAX_INPUT -i tailscale0 -m conntrack --ctstate INVALID -m comment --comment "invalid state" -j DROP
 -A PARALLAX_INPUT -m conntrack --ctdir REPLY -m comment --comment "replies" -j ACCEPT

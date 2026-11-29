@@ -356,8 +356,20 @@ fn tunnel_peers_are_checked_on_every_packet() {
             .skip_while(|l| !l.contains(chain))
             .take_while(|l| !l.trim().starts_with('}'))
             .collect();
+        let v6_drop = body
+            .iter()
+            .position(|l| l.contains("meta nfproto ipv6 iifname { \"wg0\", \"tailscale0\" } drop"))
+            .unwrap_or_else(|| panic!("{body:#?}"));
+        // Only the node's own tailnet address comes first (ADR 0018).
         assert!(
-            body[2].contains("meta nfproto ipv6 iifname { \"wg0\", \"tailscale0\" } drop"),
+            body[2..v6_drop]
+                .iter()
+                .all(|l| l.contains("iifname \"tailscale0\"") && l.contains("own tailnet address")),
+            "{body:#?}"
+        );
+        assert_eq!(
+            v6_drop,
+            if chain == "chain input" { 4 } else { 2 },
             "{body:#?}"
         );
         assert!(body.iter().any(|l| l.contains("ct direction reply accept")));

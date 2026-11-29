@@ -52,9 +52,9 @@ use ipnet::Ipv4Net;
 use super::{Artifact, ArtifactKind};
 use crate::model::{FirewallBackend, LogLevel, PortRange, Proto};
 use crate::tier::Tier;
-use crate::transport;
+use crate::transport::{self, Transport as _};
 use crate::validate::{Model, ReachKind};
-use crate::Result;
+use crate::{Result, TAILSCALE_CGNAT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chain {
@@ -512,6 +512,33 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
 
     // Input: the WireGuard port from anywhere; from tunnels only the shim,
     // ping, granted services on the gateway host and the proxy.
+    //
+    // Before all that, the node's own tailnet address. tailscaled hands the
+    // interface only packets for its own addresses and the routes it serves
+    // (IPv4, where only the shim and proxy are local), each already checked
+    // against Headscale's policy. So IPv6 here, or IPv4 to 100.64.0.0/10, is
+    // Tailscale's own traffic to this node (SSH, `tailscale serve`, Taildrop,
+    // apps on the host's tailnet address when Parallax uses the host's
+    // Tailscale), which Parallax must not take away (ADR 0018).
+    let tailnet_iif = transport::TailscaleTransport.ingress_interface(server);
+    rs.rules.push(
+        Rule::new(
+            Chain::Input,
+            Action::Accept,
+            "this node's own tailnet address: Tailscale's policy decides",
+        )
+        .iif(tailnet_iif.clone())
+        .ipv6(),
+    );
+    rs.rules.push(
+        Rule::new(
+            Chain::Input,
+            Action::Accept,
+            "this node's own tailnet address: Tailscale's policy decides",
+        )
+        .iif(tailnet_iif)
+        .dst(Match::Cidr(TAILSCALE_CGNAT)),
+    );
     rs.rules.push(
         Rule::new(Chain::Input, Action::Drop, "tunnel peers are IPv4-only")
             .iifs(&ingress)

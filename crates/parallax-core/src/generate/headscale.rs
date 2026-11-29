@@ -7,7 +7,8 @@
 //! reach into, so a guest's devices send only those to the gateway. Within
 //! them the firewall stays the gate, hosts and ports, as for WireGuard, and
 //! logs what it drops; between devices, which never pass the gateway, the
-//! policy is the only one.
+//! policy is the only one. Tailscale SSH works between a user's own devices
+//! (ADR 0018).
 
 use ipnet::Ipv4Net;
 
@@ -139,7 +140,8 @@ pub fn policy(model: &Model<'_>) -> String {
         "{MARKER}\n\
          // Each Tailscale peer is a Headscale user. Its devices may send into the routes\n\
          // its grants reach (Parallax's firewall checks hosts and ports there), to\n\
-         // Parallax's DNS server and proxy, and to each other. Nothing else is allowed.\n\
+         // Parallax's DNS server and proxy, and to each other (Tailscale SSH too).\n\
+         // Nothing else is allowed.\n\
          {{\n  \"grants\": ["
     );
     let entries = entries(model);
@@ -156,7 +158,20 @@ pub fn policy(model: &Model<'_>) -> String {
     if !entries.is_empty() {
         s.push_str("\n  ");
     }
-    s.push_str("]\n}\n");
+    s.push(']');
+    // Tailscale SSH as Tailscale's default policy has it between a user's
+    // own devices, but `accept`: `check` would hold every session until the
+    // user logs in again, and Headscale here has no OIDC to do it (ADR 0018).
+    let everyone = users(model.active_peers());
+    if !everyone.is_empty() {
+        s.push_str(&format!(
+            ",\n  // Tailscale SSH between a user's own devices, as any user or root\n  \
+             \"ssh\": [\n    {{\"action\": \"accept\", \"src\": {}, \"dst\": [\"autogroup:self\"], \
+             \"users\": [\"autogroup:nonroot\", \"root\"]}}\n  ]",
+            list(&everyone)
+        ));
+    }
+    s.push_str("\n}\n");
     s
 }
 
@@ -269,6 +284,25 @@ mod tests {
                 "{dst} in {routes:?}"
             );
         }
+    }
+
+    #[test]
+    fn tailscale_ssh_only_between_a_users_own_devices() {
+        let text = policy_for(&canonical_config());
+        assert!(!text.contains("\"ssh\""), "{text}");
+
+        let mut config = canonical_config();
+        config.peers.push(tailscale("grandma", &["family"]));
+        config.peers.push(tailscale("sister", &["personal"]));
+        let text = policy_for(&config);
+        let ssh: Vec<&str> = text.lines().filter(|l| l.contains("\"action\"")).collect();
+        assert_eq!(
+            ssh,
+            [
+                r#"    {"action": "accept", "src": ["grandma@", "sister@"], "dst": ["autogroup:self"], "users": ["autogroup:nonroot", "root"]}"#
+            ],
+            "{text}"
+        );
     }
 
     #[test]
