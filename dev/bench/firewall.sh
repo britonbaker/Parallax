@@ -111,6 +111,7 @@ subnet = "192.168.1.0/24"
 mapped_to = "198.18.1.0/24"
 upstream_dns = ["192.168.1.5"]
 domains = ["bench.test"]
+masquerade = false
 TOML
     for i in $(seq 1 "$1"); do
         cat <<TOML

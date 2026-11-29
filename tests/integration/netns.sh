@@ -312,8 +312,8 @@ docker_user_is_dockers() {
     ! grep -q 'comment "parallax"' <<< "$listing"
 }
 inns home ip addr add 192.168.1.5/24 dev lan0; inns home ip link set lan0 up
-inns home ip route add 10.8.0.0/16 via 192.168.1.1      # the static route the docs demand
-inns home ip route add 100.64.0.0/10 via 192.168.1.1
+# No static routes back to 10.8.0.0/16 or 100.64.0.0/10: default masquerade = true
+# carries replies back through 192.168.1.1 without router routes.
 inns client ip addr add 203.0.113.2/24 dev wan0; inns client ip link set wan0 up
 inns client ip addr add 192.168.1.10/24 dev lan0; inns client ip link set lan0 up
 inns foreign ip addr add 192.168.1.5/24 dev lan0; inns foreign ip link set lan0 up
@@ -395,10 +395,25 @@ srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 srv.serve_forever()
 PY
 PIDS+=($!)
+serve_peer_ip() { # ns, address, port: echoes the client IP seen by the server
+    inns "$1" python3 - "$2" "$3" <<'PY' &
+import sys, http.server
+addr, port = sys.argv[1], int(sys.argv[2])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = self.client_address[0].encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer((addr, port), H).serve_forever()
+PY
+    PIDS+=($!)
+}
 serve home 0.0.0.0 8080 home-other
+serve_peer_ip home 0.0.0.0 8081
 echo_server home 7000
 serve gw 0.0.0.0 9090 gw-self
 serve gw 0.0.0.0 9091 gw-hidden
+serve_peer_ip gw 0.0.0.0 9092
 echo_server gw 7000
 serve foreign 0.0.0.0 443 foreign-immich
 serve net 9.9.9.9 80 internet
@@ -772,12 +787,24 @@ short_as() { # src, name, [dig args...]
 }
 
 if runs wg-core; then
-    # (a) mapped virtual IP lands on the real host
+    # (a) mapped virtual IP lands on the real host; default masquerade needs no
+    # static routes on home, while routed mode preserves the peer's tunnel IP.
     [ "$(curl_as $LAPTOP http://198.18.1.5:8080/)" = home-other ] || fail "(a) personal -> 198.18.1.5:8080"
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8081/)" = 192.168.1.1 ] || fail "(a) default masquerade did not SNAT LAN traffic to 192.168.1.1"
     [ "$(https_as $LAPTOP immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(a) personal -> immich directly"
     [ "$(https_as $LAPTOP other.mydomain.com 198.18.1.5)" = home-other-vhost ] || fail "(a) personal -> the sibling vhost directly"
     [ "$(curl_as $LAPTOP http://198.18.1.1:9090/)" = gw-self ] || fail "(a) personal -> service on the gateway host"
-    pass "(a) personal peer reaches the mapped virtual address on the real host and on the gateway host"
+    [ "$(curl_as $LAPTOP http://198.18.1.1:9092/)" = "$LAPTOP" ] || fail "(a) local delivery to gateway_address was masqueraded"
+    $P config export > "$WORK/masq-before.toml" || fail "(a) config export"
+    sed 's/^masquerade = true$/masquerade = false/' "$WORK/masq-before.toml" > "$WORK/routed.toml"
+    $P config import "$WORK/routed.toml" >/dev/null || fail "(a) switching to masquerade = false"
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8081/)" = BLOCKED ] || fail "(a) routed mode reached home without a return route"
+    inns home ip route add 10.8.0.0/16 via 192.168.1.1
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8081/)" = "$LAPTOP" ] || fail "(a) routed mode did not preserve peer source IP"
+    inns home ip route del 10.8.0.0/16 via 192.168.1.1
+    $P config import "$WORK/masq-before.toml" >/dev/null || fail "(a) restoring default masquerade = true"
+    [ "$(curl_as $LAPTOP http://198.18.1.5:8081/)" = 192.168.1.1 ] || fail "(a) restoring default masquerade broke LAN reachability"
+    pass "(a) personal peer reaches the mapped virtual address on the real host and on the gateway host (default masquerade + routed opt-out)"
 
     # (b) DNS answers in virtual space
     ANS=$(inns client dig +short -b $LAPTOP @10.8.0.1 immich.mydomain.com)

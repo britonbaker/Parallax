@@ -37,11 +37,18 @@ pub struct Network {
     /// split DNS.
     #[serde(default)]
     pub domains: Vec<String>,
-    /// SNAT tunnel traffic toward this LAN behind the gateway's address.
-    /// Destroys L7 identity (nginx sees the gateway, not the peer). Only for
-    /// routers that cannot hold a static route back to the tunnel ranges.
-    #[serde(default)]
+    /// SNAT tunnel traffic toward this LAN behind the gateway's address
+    /// (default: `true`). Replies return with no static routes on the router;
+    /// LAN hosts on other machines see the gateway's address instead of the
+    /// peer's. Set to `false` (routed mode) only when the router holds static
+    /// routes back to the tunnel ranges and LAN services need real peer
+    /// addresses directly.
+    #[serde(default = "default_true")]
     pub masquerade: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Network {

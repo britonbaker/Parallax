@@ -754,6 +754,10 @@ async fn templates_become_grants_with_the_same_access() {
     let loaded = store.load().await.unwrap();
 
     let mut expected = canonical_config();
+    // schema_5_database inserts masquerade = 0 and nginx_vhost = 1; migrating
+    // keeps those stored values unchanged.
+    expected.networks[0].masquerade = false;
+    expected.services[0].nginx_vhost = true;
     // `personal` showed only `home` and `family` no network: their
     // WireGuard peers keep that; the Tailscale one has no such setting.
     for p in &mut expected.peers[..2] {
