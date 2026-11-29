@@ -1676,9 +1676,15 @@ impl Engine {
                     self.holders.add(holders);
                     // Either configuration's firewall may be live: a change
                     // gets past a missing CA bundle only if it grants no
-                    // more than both (#116).
+                    // more than both (#116). One that only took access away
+                    // is the narrower, placeholder sites and all, so its
+                    // retry gets past too.
                     if let Some(applied) = &mut self.applied_proxy {
-                        *applied = generate::proxy::overlap(applied, &checked, &[]);
+                        *applied = if checked.grants_no_more_than(applied) {
+                            checked
+                        } else {
+                            generate::proxy::overlap(applied, &checked, &[])
+                        };
                     }
                 }
                 let e = format!("{e:#}");
