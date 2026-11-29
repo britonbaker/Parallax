@@ -81,9 +81,9 @@ home's DNS stays the only place a machine's address is written down.
   now gives nothing held the rule before, through the same grant or one a
   rename replaced. A peer new by name has no before: the rule counts as
   held if it already gave a limited peer nothing, or its grant was for
-  everyone, held by a peer, and still is. So renaming, a new public IP, taking access away (a grant
-  from a peer that reached everything) or adding a peer to an `everyone`
-  grant is never refused for what it reveals, while adding the rule to a
+  everyone, held by a peer, and still is. So renaming, a new public IP,
+  taking access away (a grant from a peer that reached everything) or
+  adding a peer to an `everyone` grant is never refused for what it reveals, while adding the rule to a
   grant, giving a peer a grant whose rule gives it nothing, setting the
   public IP to a working host's address, or a resolver change that moves a
   working rule's name onto the public IP, is. For a name nothing knows an
