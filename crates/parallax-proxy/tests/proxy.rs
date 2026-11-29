@@ -1009,6 +1009,7 @@ fn tap_for(level: parallax_core::model::LogLevel) -> (Tap, std::sync::mpsc::Rece
             std::net::Ipv4Addr::LOCALHOST,
             parallax_core::logging::Logged {
                 peer: "guest".into(),
+                device_id: None,
                 level,
             },
         )]

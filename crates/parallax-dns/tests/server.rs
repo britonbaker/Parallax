@@ -526,6 +526,7 @@ async fn a_logged_peer_s_queries_are_handed_over_without_answers() {
             FAMILY.parse().unwrap(),
             parallax_core::logging::Logged {
                 peer: "guest".into(),
+                device_id: None,
                 level: parallax_core::model::LogLevel::Detailed,
             },
         )]

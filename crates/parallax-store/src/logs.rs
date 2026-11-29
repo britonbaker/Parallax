@@ -17,6 +17,7 @@ use crate::{create_file, Error, Result, Store, BUSY_TIMEOUT};
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/logs/0001_records.sql"),
     include_str!("../migrations/logs/0002_requests_and_queries.sql"),
+    include_str!("../migrations/logs/0003_devices.sql"),
 ];
 
 /// How often a batch is retried when another writer's commit conflicts.
@@ -126,7 +127,7 @@ impl Logs {
         let sql = format!(
             "SELECT id, time, kind, peer, grants, source, destination, real_destination,
                     network, protocol, port, flow, bytes_out, bytes_in,
-                    hostname, method, status, query_type, outcome
+                    hostname, method, status, query_type, outcome, device_id, device
              FROM records {filter} ORDER BY id DESC LIMIT ?{}",
             params.len()
         );
@@ -303,9 +304,9 @@ impl Writer {
                 .prepare(
                     "INSERT INTO records (time, kind, peer, grants, source, destination,
                         real_destination, network, protocol, port, flow, bytes_out, bytes_in,
-                        hostname, method, status, query_type, outcome)
+                        hostname, method, status, query_type, outcome, device_id, device)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                        ?14, ?15, ?16, ?17, ?18)",
+                        ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 )
                 .await?;
             for r in records {
@@ -357,6 +358,8 @@ fn row_values(r: &Record) -> Vec<Value> {
         r.status.map_or(Value::Null, |s| Value::from(i64::from(s))),
         text_opt(r.query_type.clone()),
         text_opt(r.outcome.clone()),
+        int_opt(r.device_id),
+        text_opt(r.device.clone()),
     ]
 }
 
@@ -399,6 +402,8 @@ fn record(path: &Path, r: &Row) -> Result<(i64, Record)> {
                 .and_then(|s| u16::try_from(s).ok()),
             query_type: r.get(17)?,
             outcome: r.get(18)?,
+            device_id: unsigned(r.get(19)?),
+            device: r.get(20)?,
         },
     ))
 }

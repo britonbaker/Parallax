@@ -6,44 +6,45 @@ table inet parallax {}
 delete table inet parallax
 
 table inet parallax {
-	set wg_73dc6608ed236d94 {
+	set wg_53482b845be81b33 {
 		type ipv4_addr
 		flags interval
 		comment "wireguard peers of tier personal"
 		elements = { 10.8.1.1, 10.8.1.2 }
 	}
 
-	set ts_4ac9b9b7bcc2562e {
+	set ts_96582c5719a94b05 {
 		type ipv4_addr
 		flags interval
 		comment "tailscale nodes of tier personal (synced from Headscale)"
 	}
 
-	set wg_9b26b12120d13a8f {
+	set wg_9ed9f59f06df863c {
 		type ipv4_addr
 		flags interval
 		comment "wireguard peers of tier family"
 		elements = { 10.8.2.1 }
 	}
 
-	set ts_0b627671e8aead94 {
+	set ts_806754f55375a2e4 {
 		type ipv4_addr
 		flags interval
 		comment "tailscale nodes of tier family (synced from Headscale)"
+		elements = { 100.64.0.1, 100.64.0.2 }
 	}
 
-	set log_flows_83ed5b9a4b2e1681 {
+	set log_flows_ee71b1dad50b949a {
 		type ipv4_addr
 		flags interval
 		comment "peers whose connections are logged"
-		elements = { 10.8.1.1 }
+		elements = { 10.8.1.1, 100.64.0.1, 100.64.0.2 }
 	}
 
-	set log_denied_931bd645d88e2b46 {
+	set log_denied_e65fc0f81677d7b1 {
 		type ipv4_addr
 		flags interval
 		comment "peers whose blocked attempts are logged"
-		elements = { 10.8.1.1, 10.8.2.1 }
+		elements = { 10.8.1.1, 10.8.2.1, 100.64.0.1, 100.64.0.2 }
 	}
 
 	chain input {
@@ -54,10 +55,10 @@ table inet parallax {
 		ct state related accept comment "related (ICMP errors)"
 		iifname { "wg0", "tailscale0" } ip daddr 10.8.0.1 udp dport 53 accept comment "dns shim"
 		iifname { "wg0", "tailscale0" } ip daddr 10.8.0.1 tcp dport 53 accept comment "dns shim"
-		ct state new iifname { "wg0", "tailscale0" } ip saddr @log_flows_83ed5b9a4b2e1681 ct mark set ct mark or 0x20000000 comment "logged peers: mark new flows"
+		ct state new iifname { "wg0", "tailscale0" } ip saddr @log_flows_ee71b1dad50b949a ct mark set ct mark or 0x20000000 comment "logged peers: mark new flows"
 		udp dport 51820 accept comment "wireguard listen port"
 		iifname { "wg0", "tailscale0" } icmp type echo-request accept comment "ping the gateway"
-		iifname { "wg0", "tailscale0" } ip saddr @log_denied_931bd645d88e2b46 limit rate 20/second burst 40 packets log prefix "parallax denied gateway" group 20568 comment "logged peers: blocked attempts"
+		iifname { "wg0", "tailscale0" } ip saddr @log_denied_e65fc0f81677d7b1 limit rate 20/second burst 40 packets log prefix "parallax denied gateway" group 20568 comment "logged peers: blocked attempts"
 		iifname { "wg0", "tailscale0" } drop comment "tunnel peers may not reach anything else on the gateway host"
 	}
 
@@ -67,24 +68,24 @@ table inet parallax {
 		ct state invalid drop comment "invalid state"
 		ct direction reply accept comment "replies"
 		ct state related accept comment "related (ICMP errors)"
-		ct state new iifname { "wg0", "tailscale0" } ip saddr @log_flows_83ed5b9a4b2e1681 ct mark set ct mark or 0x20000000 comment "logged peers: mark new flows"
+		ct state new iifname { "wg0", "tailscale0" } ip saddr @log_flows_ee71b1dad50b949a ct mark set ct mark or 0x20000000 comment "logged peers: mark new flows"
 		iifname "wg0" ip saddr vmap { 10.8.1.1 : jump tier_0, 10.8.1.2 : jump tier_0, 10.8.2.1 : jump tier_1 } comment "wireguard: each peer's tier chain, by source address"
-		iifname "tailscale0" ip saddr @ts_4ac9b9b7bcc2562e jump tier_0 comment "personal/tailscale"
-		iifname "tailscale0" ip saddr @ts_0b627671e8aead94 jump tier_1 comment "family/tailscale"
-		iifname { "wg0", "tailscale0" } ip saddr @log_denied_931bd645d88e2b46 limit rate 20/second burst 40 packets log prefix "parallax denied" group 20568 comment "logged peers: blocked attempts"
+		iifname "tailscale0" ip saddr @ts_96582c5719a94b05 jump tier_0 comment "personal/tailscale"
+		iifname "tailscale0" ip saddr @ts_806754f55375a2e4 jump tier_1 comment "family/tailscale"
+		iifname { "wg0", "tailscale0" } ip saddr @log_denied_e65fc0f81677d7b1 limit rate 20/second burst 40 packets log prefix "parallax denied" group 20568 comment "logged peers: blocked attempts"
 		iifname "wg0" drop comment "wireguard: unknown source"
 		iifname "tailscale0" drop comment "tailscale: unknown source"
 	}
 
 	chain tier_0 {
 		oifname "eth0" ip daddr 192.168.1.0/24 accept comment "personal: network home"
-		ip saddr @log_denied_931bd645d88e2b46 limit rate 20/second burst 40 packets log prefix "parallax denied" group 20568 comment "logged peers: blocked attempts"
+		ip saddr @log_denied_e65fc0f81677d7b1 limit rate 20/second burst 40 packets log prefix "parallax denied" group 20568 comment "logged peers: blocked attempts"
 		drop comment "personal: default deny"
 	}
 
 	chain tier_1 {
 		oifname "eth0" ip daddr 192.168.1.5 tcp dport 443 accept comment "family: service immich"
-		ip saddr @log_denied_931bd645d88e2b46 limit rate 20/second burst 40 packets log prefix "parallax denied" group 20568 comment "logged peers: blocked attempts"
+		ip saddr @log_denied_e65fc0f81677d7b1 limit rate 20/second burst 40 packets log prefix "parallax denied" group 20568 comment "logged peers: blocked attempts"
 		drop comment "family: default deny"
 	}
 

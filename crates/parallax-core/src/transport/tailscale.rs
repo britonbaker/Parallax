@@ -151,6 +151,7 @@ mod tests {
             user_id,
             user: user.into(),
             address,
+            name: format!("{user}-device"),
         }
     }
 

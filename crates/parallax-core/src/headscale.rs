@@ -41,7 +41,9 @@ pub struct User {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub id: u64,
-    /// The name it registered with (its hostname).
+    /// The name Headscale shows for it (`givenName`): the hostname it
+    /// logged in with, made unique by Headscale; only an admin changes it
+    /// after that.
     pub name: String,
     /// The user it belongs to; empty for a node without one.
     pub user: String,
@@ -66,6 +68,10 @@ pub struct Member {
     pub user_id: u64,
     pub user: String,
     pub address: Ipv4Addr,
+    /// Its name ([`Node::name`]), which activity records keep. Its id, not
+    /// this, says which device it is: a new device may pick a familiar
+    /// name.
+    pub name: String,
 }
 
 /// The nodes that can be peers, by node id: what generation needs.
@@ -416,10 +422,21 @@ pub fn tailnet(nodes: &[Node], users: &[User]) -> Tailnet {
                 user_id: n.user_id?,
                 user: n.user.clone(),
                 address: n.address?,
+                name: n.name.clone(),
             };
             Some((n.id, member))
         })
         .collect()
+}
+
+/// Whether `a` and `b` give the same access: the same nodes, of the same
+/// users, at the same addresses. Names aside: a device renamed changes no
+/// firewall, DNS or proxy rule, only what activity records call it.
+pub fn same_access(a: &Tailnet, b: &Tailnet) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|((i, m), (j, n))| {
+            i == j && m.user_id == n.user_id && m.user == n.user && m.address == n.address
+        })
 }
 
 /// What changed between two tailnets, one line per node, for the log.
@@ -447,15 +464,31 @@ pub fn changes(before: Option<&Tailnet>, after: &Tailnet) -> Vec<String> {
                 "Headscale node {id} moved from user {} to user {user}, at {address}",
                 old.user
             )),
-            Some(old) => lines.push(format!(
+            Some(old) if old.address != address => lines.push(format!(
                 "Headscale node {id} of user {user} moved from {} to {address}",
                 old.address
             )),
-            None => lines.push(format!("Headscale node {id} of user {user} is {address}")),
+            Some(_) => {}
+            None => lines.push(format!(
+                "Headscale node {id} {:?} of user {user} is {address}",
+                m.name
+            )),
+        }
+        if let Some(old) = before
+            .get(id)
+            .filter(|old| old.user_id == m.user_id && old.name != m.name)
+        {
+            lines.push(format!(
+                "Headscale node {id} of user {user}: {:?} is now called {:?}",
+                old.name, m.name
+            ));
         }
     }
     for (id, old) in before.iter().filter(|(id, _)| !after.contains_key(id)) {
-        lines.push(format!("Headscale node {id} of user {} is gone", old.user));
+        lines.push(format!(
+            "Headscale node {id} {:?} of user {} is gone",
+            old.name, old.user
+        ));
     }
     lines
 }
@@ -792,7 +825,13 @@ mod tests {
         );
         assert_eq!(
             tailnet(&nodes, &sister()),
-            Tailnet::from([(1, member(1, "sister", Ipv4Addr::new(100, 64, 0, 1)))])
+            Tailnet::from([(
+                1,
+                Member {
+                    name: "sister-phone".into(),
+                    ..member(1, "sister", Ipv4Addr::new(100, 64, 0, 1))
+                }
+            )])
         );
     }
 
@@ -855,6 +894,7 @@ mod tests {
             user_id,
             user: user.into(),
             address,
+            name: "device".into(),
         }
     }
 
@@ -940,9 +980,9 @@ mod tests {
             changes(Some(&before), &after),
             vec![
                 "Headscale node 1 of user grandma moved from 100.64.0.1 to 100.64.0.2",
-                "Headscale node 3 of user stranger is 100.64.0.1",
+                "Headscale node 3 \"device\" of user stranger is 100.64.0.1",
                 "Headscale node 4 moved from user grandma to user stranger, at 100.64.0.2",
-                "Headscale node 2 of user grandma is gone",
+                "Headscale node 2 \"device\" of user grandma is gone",
             ]
         );
         assert!(changes(Some(&after), &after).is_empty());
@@ -953,6 +993,19 @@ mod tests {
                 &renamed
             ),
             vec!["Headscale node 1: its user grandma is now called granny"]
+        );
+        let mut phone = member(4, "grandma", a);
+        phone.name = "phone".into();
+        let before = Tailnet::from([(1, member(4, "grandma", a))]);
+        assert!(same_access(&before, &Tailnet::from([(1, phone.clone())])));
+        assert!(!same_access(&before, &renamed), "a user renamed");
+        assert!(!same_access(&before, &Tailnet::new()));
+        assert_eq!(
+            changes(
+                Some(&Tailnet::from([(1, member(4, "grandma", a))])),
+                &Tailnet::from([(1, phone)])
+            ),
+            vec!["Headscale node 1 of user grandma: \"device\" is now called \"phone\""]
         );
     }
 

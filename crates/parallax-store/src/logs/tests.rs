@@ -12,6 +12,8 @@ fn record(time: u64, peer: &str, kind: RecordKind) -> Record {
         peer: peer.into(),
         grants: "family".into(),
         source: Ipv4Addr::new(10, 8, 2, 1),
+        device_id: None,
+        device: None,
         destination: Ipv4Addr::new(198, 18, 1, 5),
         real_destination: Some(Ipv4Addr::new(192, 168, 1, 5)),
         network: Some("home".into()),
@@ -81,6 +83,13 @@ async fn records_come_back_as_written_oldest_first() {
             query_type: Some("A".into()),
             outcome: Some("answered".into()),
             ..record(6000, "sister-phone", RecordKind::Query)
+        },
+        // A Tailscale device.
+        Record {
+            source: Ipv4Addr::new(100, 64, 0, 7),
+            device_id: Some(7),
+            device: Some("grandma-tablet".into()),
+            ..record(7000, "grandma", RecordKind::Opened)
         },
     ];
     logs.writer().unwrap().write(&written).await.unwrap();

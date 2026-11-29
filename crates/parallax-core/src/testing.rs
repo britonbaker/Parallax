@@ -167,3 +167,18 @@ pub fn tier<'m, 'a>(model: &'m crate::Model<'a>, label: &str) -> &'m crate::Tier
         .find(|t| t.label() == label)
         .unwrap_or_else(|| panic!("no tier '{label}'"))
 }
+
+/// A Tailscale peer `name`: Headscale user `user`, with `grants`.
+pub fn tailscale_peer(name: &str, user: &str, grants: &[&str]) -> Peer {
+    Peer {
+        name: name.into(),
+        grants: grants.iter().map(|g| g.to_string()).collect(),
+        log: None,
+        log_dns: None,
+        transport: TransportKind::Tailscale,
+        enabled: true,
+        expires: None,
+        wireguard: None,
+        tailscale: Some(TailscalePeer { user: user.into() }),
+    }
+}

@@ -11,7 +11,10 @@ use std::sync::{Arc, RwLock};
 
 use ipnet::Ipv4Net;
 
+use crate::headscale::Tailnet;
 use crate::model::{LogLevel, LogsServer, Peer, TransportKind};
+use crate::secret::PublicKey;
+use crate::transport::TailscaleTransport;
 use crate::{Config, Error, Model, Result};
 
 /// Whose level `parallax log level` sets.
@@ -144,55 +147,143 @@ pub fn dns(config: &Config, peer: &Peer) -> bool {
         .unwrap_or(config.server.logs.dns)
 }
 
-/// Tunnel addresses of the active WireGuard peers logged at `at_least` or
-/// more, sorted. Not Tailscale nodes yet: the collector can't tell whose
-/// they are (ADR 0016).
+/// Tunnel addresses of the active peers logged at `at_least` or more,
+/// sorted: WireGuard peers' and their Tailscale users' nodes'.
 pub fn addresses(model: &Model<'_>, at_least: LogLevel) -> Vec<Ipv4Net> {
-    let mut out: Vec<Ipv4Net> = model
+    let logged = |p: &&Peer| level(model.config(), p) >= at_least;
+    let wireguard = model
         .peers_on(TransportKind::WireGuard)
-        .filter(|p| level(model.config(), p) >= at_least)
-        .filter_map(|p| p.wireguard.as_ref().and_then(|w| w.address))
-        .map(Ipv4Net::from)
-        .collect();
+        .filter(logged)
+        .filter_map(|p| p.wireguard.as_ref().and_then(|w| w.address));
+    let tailscale = model
+        .peers_on(TransportKind::Tailscale)
+        .filter(logged)
+        .flat_map(|p| TailscaleTransport::addresses(model, p));
+    let mut out: Vec<Ipv4Net> = wireguard.chain(tailscale).map(Ipv4Net::from).collect();
+    // An address twice would be a conflicting interval to nft.
     out.sort();
+    out.dedup();
     out
 }
 
-/// The enabled WireGuard peers that `logged` picks, by tunnel address. From
-/// the configuration alone; expired peers count, which only means listening
-/// for traffic nobody sends.
-fn logged_clients(config: &Config, logged: impl Fn(&Peer) -> bool) -> HashMap<Ipv4Addr, Logged> {
-    config
-        .peers
-        .iter()
-        .filter(|p| p.enabled && p.transport == TransportKind::WireGuard)
-        .filter(|p| logged(p))
-        .filter_map(|p| {
-            let address = p.wireguard.as_ref().and_then(|w| w.address)?;
+/// Which device of a peer holds a tunnel address. The same peer on another
+/// device is someone else as far as the log goes: a peer added again under
+/// its old name has a new key, and a node can move to another user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Device<'a> {
+    WireGuard(&'a PublicKey),
+    /// A node of a Headscale user, at that Headscale (`server_url`).
+    Tailscale {
+        node: u64,
+        user_id: u64,
+        headscale: &'a str,
+    },
+}
+
+/// The peer `config` gives `address` to, and which of its devices: a
+/// WireGuard peer's tunnel address, or a node `tailnet` lists under a
+/// Tailscale peer's user. Disabled and expired peers count: their traffic
+/// is theirs, even if the firewall lets none through.
+pub fn holder<'a>(
+    config: &'a Config,
+    tailnet: Option<&'a Tailnet>,
+    address: Ipv4Addr,
+) -> Option<(&'a Peer, Device<'a>)> {
+    let wireguard = config.peers.iter().find_map(|p| {
+        let wg = p.wireguard.as_ref()?;
+        (p.transport == TransportKind::WireGuard && wg.address == Some(address))
+            .then_some((p, Device::WireGuard(&wg.public_key)))
+    });
+    wireguard.or_else(|| node_holder(config, tailnet?, address))
+}
+
+/// The Tailscale peer whose user's node has `address`. Nobody's when two
+/// nodes report it, or two Headscale users share the node's user name
+/// ([`crate::headscale::nodes_of`]).
+fn node_holder<'a>(
+    config: &'a Config,
+    tailnet: &'a Tailnet,
+    address: Ipv4Addr,
+) -> Option<(&'a Peer, Device<'a>)> {
+    let mut at = tailnet.iter().filter(|(_, m)| m.address == address);
+    let (node, member) = at.next()?;
+    if at.next().is_some()
+        || tailnet
+            .values()
+            .any(|m| m.user == member.user && m.user_id != member.user_id)
+    {
+        return None;
+    }
+    let peer = config.peers.iter().find(|p| {
+        p.transport == TransportKind::Tailscale
+            && p.tailscale.as_ref().is_some_and(|t| t.user == member.user)
+    })?;
+    let headscale = config.server.headscale.server_url.trim_end_matches('/');
+    let device = Device::Tailscale {
+        node: *node,
+        user_id: member.user_id,
+        headscale,
+    };
+    Some((peer, device))
+}
+
+/// The enabled peers that `logged` picks, by tunnel address: WireGuard
+/// peers', and every node of a Tailscale peer's user in `tailnet`. From the
+/// configuration alone; expired peers count. An expired WireGuard peer can't
+/// send anything, but an expired Tailscale peer's nodes stay in the tailnet
+/// and can still ask the DNS server, which refuses them: those refusals are
+/// recorded, as for a peer whose grants don't cover the name.
+fn logged_clients(
+    config: &Config,
+    tailnet: Option<&Tailnet>,
+    logged: impl Fn(&Peer) -> bool,
+) -> HashMap<Ipv4Addr, Logged> {
+    let mut out = HashMap::new();
+    for p in config.peers.iter().filter(|p| p.enabled && logged(p)) {
+        let devices: Vec<(Ipv4Addr, Option<u64>)> =
+            match (p.transport, &p.wireguard, &p.tailscale, tailnet) {
+                (TransportKind::WireGuard, Some(wg), _, _) => {
+                    wg.address.map(|a| (a, None)).into_iter().collect()
+                }
+                (TransportKind::Tailscale, _, Some(ts), Some(tailnet)) => {
+                    crate::headscale::nodes_of(tailnet, &ts.user)
+                        .into_iter()
+                        .map(|(node, m)| (m.address, Some(node)))
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+        for (address, device_id) in devices {
             let logged = Logged {
                 peer: p.name.clone(),
+                device_id,
                 level: level(config, p),
             };
-            Some((address, logged))
-        })
-        .collect()
+            out.insert(address, logged);
+        }
+    }
+    out
 }
 
 /// The peers logged at `at_least` or more: whose requests the HTTPS proxy
 /// hands over (at `blocked` and up).
-pub fn level_clients(config: &Config, at_least: LogLevel) -> HashMap<Ipv4Addr, Logged> {
-    logged_clients(config, |p| level(config, p) >= at_least)
+pub fn level_clients(
+    config: &Config,
+    tailnet: Option<&Tailnet>,
+    at_least: LogLevel,
+) -> HashMap<Ipv4Addr, Logged> {
+    logged_clients(config, tailnet, |p| level(config, p) >= at_least)
 }
 
 /// The peers whose DNS queries are logged.
-pub fn dns_clients(config: &Config) -> HashMap<Ipv4Addr, Logged> {
-    logged_clients(config, |p| dns(config, p))
+pub fn dns_clients(config: &Config, tailnet: Option<&Tailnet>) -> HashMap<Ipv4Addr, Logged> {
+    logged_clients(config, tailnet, |p| dns(config, p))
 }
 
-/// Whether some enabled WireGuard peer with an address is logged at
-/// `at_least` or more: what the collector reads for.
-pub fn configured(config: &Config, at_least: LogLevel) -> bool {
-    !level_clients(config, at_least).is_empty()
+/// Whether some enabled peer with an address is logged at `at_least` or
+/// more: what the collector reads for.
+pub fn configured(config: &Config, tailnet: Option<&Tailnet>, at_least: LogLevel) -> bool {
+    !level_clients(config, tailnet, at_least).is_empty()
 }
 
 /// Whether some peer the firewall can mark is logged at `at_least` or
@@ -239,8 +330,10 @@ pub struct Blocked {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub client: Ipv4Addr,
-    /// The peer the client was when the request came in.
+    /// The peer the client was when the request came in, and which of its
+    /// Tailscale devices.
     pub peer: String,
+    pub device_id: Option<u64>,
     /// The site the peer asked for (the TLS server name), if it named one.
     pub hostname: Option<String>,
     /// The site's upstream, when the hostname is a configured site.
@@ -259,8 +352,10 @@ pub struct Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
     pub client: Ipv4Addr,
-    /// The peer the client was when the query came in.
+    /// The peer the client was when the query came in, and which of its
+    /// Tailscale devices.
     pub peer: String,
+    pub device_id: Option<u64>,
     /// The DNS server's address and port.
     pub server: SocketAddrV4,
     pub protocol: u8,
@@ -312,6 +407,8 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Logged {
     pub peer: String,
+    /// Which of a Tailscale peer's devices ([`Record::device_id`]).
+    pub device_id: Option<u64>,
     pub level: LogLevel,
 }
 
@@ -385,6 +482,11 @@ pub struct Record {
     /// The grants the peer had then, comma-separated.
     pub grants: String,
     pub source: Ipv4Addr,
+    /// A Tailscale peer's device: its Headscale node id, and the name
+    /// Headscale showed for it then. None for WireGuard peers, one device
+    /// each.
+    pub device_id: Option<u64>,
+    pub device: Option<String>,
     /// As the peer addressed it (a mapped address for a home host).
     pub destination: Ipv4Addr,
     /// The real address, when the gateway translated it.
@@ -465,12 +567,12 @@ impl std::str::FromStr for RecordKind {
     }
 }
 
-/// The peer each open flow was recorded for, so a flow's end is never put
-/// down to another peer that has since taken its address (a removed peer's
-/// connections can outlive it by days, and the next peer added gets its
-/// address).
+/// The peer (and Tailscale device) each open flow was recorded for, so a
+/// flow's end is never put down to another peer or device that has since
+/// taken its address (a removed peer's connections can outlive it by days,
+/// and the next peer added gets its address).
 #[derive(Debug, Default)]
-pub struct OpenFlows(std::collections::HashMap<u32, String>);
+pub struct OpenFlows(std::collections::HashMap<u32, (String, Option<u64>)>);
 
 impl OpenFlows {
     /// Past this many open flows (closes lost while the collector was
@@ -486,12 +588,13 @@ impl OpenFlows {
                     if self.0.len() >= Self::MAX {
                         self.0.clear();
                     }
-                    self.0.insert(f.id, r.peer.clone());
+                    self.0.insert(f.id, (r.peer.clone(), r.device_id));
                 }
                 record
             }
             Event::Closed(f) => match (self.0.remove(&f.id), record) {
-                (Some(began), Some(r)) if began != r.peer => None,
+                // Another peer, or another of its devices.
+                (Some((peer, device)), Some(r)) if peer != r.peer || device != r.device_id => None,
                 (_, record) => record,
             },
             Event::Blocked(_) | Event::Request(_) | Event::Query(_) => record,
@@ -515,8 +618,14 @@ pub fn protocol_name(protocol: u8) -> String {
 /// query, its queries aren't logged). The firewall already marks only
 /// logged peers' flows, and the proxy and DNS server hand over only logged
 /// peers'; this checks again against the configuration now, which may have
-/// changed since.
-pub fn attribute(config: &Config, event: &Event, time: u64) -> Option<Record> {
+/// changed since. `tailnet` is the Headscale answer that configuration went
+/// with: who its Tailscale peers' nodes are.
+pub fn attribute(
+    config: &Config,
+    tailnet: Option<&Tailnet>,
+    event: &Event,
+    time: u64,
+) -> Option<Record> {
     let marked = |f: &Flow| f.mark & crate::generate::firewall::FLOW_MARK != 0;
     let src = match event {
         Event::Opened(f) | Event::Closed(f) if !marked(f) => return None,
@@ -525,17 +634,22 @@ pub fn attribute(config: &Config, event: &Event, time: u64) -> Option<Record> {
         Event::Request(r) => r.client,
         Event::Query(q) => q.client,
     };
-    let peer = config.peers.iter().find(|p| {
-        p.transport == TransportKind::WireGuard
-            && p.wireguard.as_ref().and_then(|w| w.address) == Some(src)
-    })?;
-    // Another peer has the address since the request or query came in.
+    let (peer, device) = holder(config, tailnet, src)?;
+    let (device_id, device_name) = match device {
+        Device::WireGuard(_) => (None, None),
+        Device::Tailscale { node, .. } => {
+            let name = tailnet.and_then(|t| t.get(&node)).map(|m| m.name.clone());
+            (Some(node), name)
+        }
+    };
+    // Another peer, or another of its devices, has the address since the
+    // request or query came in.
     let admitted = match event {
-        Event::Request(r) => Some(&r.peer),
-        Event::Query(q) => Some(&q.peer),
+        Event::Request(r) => Some((&r.peer, r.device_id)),
+        Event::Query(q) => Some((&q.peer, q.device_id)),
         _ => None,
     };
-    if admitted.is_some_and(|name| *name != peer.name) {
+    if admitted.is_some_and(|(name, device)| *name != peer.name || device != device_id) {
         return None;
     }
     let level = level(config, peer);
@@ -566,6 +680,8 @@ pub fn attribute(config: &Config, event: &Event, time: u64) -> Option<Record> {
         peer: peer.name.clone(),
         grants: grants.clone(),
         source: src,
+        device_id,
+        device: device_name.clone(),
         destination,
         network: network_of(real.unwrap_or(destination)),
         real_destination: real,
@@ -722,13 +838,15 @@ mod tests {
         let mut open = OpenFlows::default();
         let opened = Event::Opened(flow([10, 8, 2, 1], mark));
         let closed = Event::Closed(flow([10, 8, 2, 1], mark));
-        let r = open.settle(&opened, attribute(&cfg, &opened, 1));
+        let r = open.settle(&opened, attribute(&cfg, None, &opened, 1));
         assert_eq!(r.unwrap().peer, "sister-phone");
         // sister-phone is gone; another peer has its address now.
         cfg.peers[2].name = "new-tablet".into();
-        assert!(open.settle(&closed, attribute(&cfg, &closed, 2)).is_none());
+        assert!(open
+            .settle(&closed, attribute(&cfg, None, &closed, 2))
+            .is_none());
         // A close the collector saw no start of is kept.
-        let r = open.settle(&closed, attribute(&cfg, &closed, 3));
+        let r = open.settle(&closed, attribute(&cfg, None, &closed, 3));
         assert_eq!(r.unwrap().peer, "new-tablet");
     }
 
@@ -776,7 +894,7 @@ mod tests {
         cfg.server.logs.level = LogLevel::Connections;
         let mark = crate::generate::firewall::FLOW_MARK | 0x1;
         // sister-phone, 10.8.2.1
-        let r = attribute(&cfg, &Event::Opened(flow([10, 8, 2, 1], mark)), 1000).unwrap();
+        let r = attribute(&cfg, None, &Event::Opened(flow([10, 8, 2, 1], mark)), 1000).unwrap();
         assert_eq!(r.peer, "sister-phone");
         assert_eq!(r.grants, "family");
         assert_eq!(r.kind, RecordKind::Opened);
@@ -790,21 +908,21 @@ mod tests {
 
         // A flow's end only at `detailed`.
         let closed = Event::Closed(flow([10, 8, 2, 1], mark));
-        assert!(attribute(&cfg, &closed, 2000).is_none());
+        assert!(attribute(&cfg, None, &closed, 2000).is_none());
         cfg.server.logs.level = LogLevel::Detailed;
-        let r = attribute(&cfg, &closed, 2000).unwrap();
+        let r = attribute(&cfg, None, &closed, 2000).unwrap();
         assert_eq!((r.bytes_out, r.bytes_in), (Some(1200), Some(34_000)));
 
         // A connection isn't kept below `connections`.
         let mut quiet = cfg.clone();
         quiet.server.logs.level = LogLevel::Blocked;
-        assert!(attribute(&quiet, &Event::Opened(flow([10, 8, 2, 1], mark)), 1).is_none());
+        assert!(attribute(&quiet, None, &Event::Opened(flow([10, 8, 2, 1], mark)), 1).is_none());
 
         // Unmarked flows, unknown sources and peers at `off` give nothing.
-        assert!(attribute(&cfg, &Event::Opened(flow([10, 8, 2, 1], 0x1)), 1).is_none());
-        assert!(attribute(&cfg, &Event::Opened(flow([10, 8, 9, 9], mark)), 1).is_none());
+        assert!(attribute(&cfg, None, &Event::Opened(flow([10, 8, 2, 1], 0x1)), 1).is_none());
+        assert!(attribute(&cfg, None, &Event::Opened(flow([10, 8, 9, 9], mark)), 1).is_none());
         cfg.peers[2].log = Some(LogLevel::Off);
-        assert!(attribute(&cfg, &closed, 1).is_none());
+        assert!(attribute(&cfg, None, &closed, 1).is_none());
     }
 
     #[test]
@@ -815,7 +933,7 @@ mod tests {
         let mut f = flow([10, 8, 2, 1], crate::generate::firewall::FLOW_MARK);
         f.port = Some(443);
         f.answered_by = proxy;
-        let r = attribute(&cfg, &Event::Opened(f), 1).unwrap();
+        let r = attribute(&cfg, None, &Event::Opened(f), 1).unwrap();
         assert_eq!(r.destination, Ipv4Addr::new(198, 18, 1, 5));
         assert_eq!(r.real_destination, Some(Ipv4Addr::new(192, 168, 1, 5)));
         assert_eq!(r.network.as_deref(), Some("home"));
@@ -834,16 +952,16 @@ mod tests {
         };
         let blocked = Event::Blocked(b.clone());
         cfg.server.logs.level = LogLevel::Off;
-        assert!(attribute(&cfg, &blocked, 1).is_none());
+        assert!(attribute(&cfg, None, &blocked, 1).is_none());
         cfg.server.logs.level = LogLevel::Blocked;
-        let r = attribute(&cfg, &blocked, 1).unwrap();
+        let r = attribute(&cfg, None, &blocked, 1).unwrap();
         assert_eq!(r.kind, RecordKind::Blocked);
         assert_eq!(r.destination, Ipv4Addr::new(198, 18, 1, 9));
         assert_eq!(r.real_destination, Some(Ipv4Addr::new(192, 168, 1, 9)));
         assert_eq!(r.protocol, "udp");
         // Without the conntrack entry, only what was seen: never a guess.
         b.addressed = None;
-        let r = attribute(&cfg, &Event::Blocked(b), 1).unwrap();
+        let r = attribute(&cfg, None, &Event::Blocked(b), 1).unwrap();
         assert_eq!(r.destination, Ipv4Addr::new(192, 168, 1, 9));
         assert_eq!(r.real_destination, None);
     }
@@ -854,6 +972,7 @@ mod tests {
         Request {
             client: Ipv4Addr::new(10, 8, 2, 1),
             peer: "sister-phone".into(),
+            device_id: None,
             hostname: Some("immich.example.com".into()),
             upstream: Some("192.168.1.5:443".parse().unwrap()),
             method: Some("GET".into()),
@@ -869,8 +988,8 @@ mod tests {
         let ok = Event::Request(request(None));
         let refused = Event::Request(request(Some("this connection serves a different hostname")));
         cfg.server.logs.level = LogLevel::Blocked;
-        assert!(attribute(&cfg, &ok, 1).is_none());
-        let r = attribute(&cfg, &refused, 1).unwrap();
+        assert!(attribute(&cfg, None, &ok, 1).is_none());
+        let r = attribute(&cfg, None, &refused, 1).unwrap();
         assert_eq!(r.kind, RecordKind::Refused);
         assert_eq!(r.status, Some(421));
         assert_eq!(
@@ -879,7 +998,7 @@ mod tests {
         );
 
         cfg.server.logs.level = LogLevel::Connections;
-        let r = attribute(&cfg, &ok, 1).unwrap();
+        let r = attribute(&cfg, None, &ok, 1).unwrap();
         assert_eq!(r.kind, RecordKind::Request);
         assert_eq!(r.peer, "sister-phone");
         assert_eq!(r.hostname.as_deref(), Some("immich.example.com"));
@@ -892,7 +1011,7 @@ mod tests {
         assert_eq!((r.bytes_out, r.bytes_in), (None, None), "bytes at detailed");
 
         cfg.server.logs.level = LogLevel::Detailed;
-        let r = attribute(&cfg, &ok, 1).unwrap();
+        let r = attribute(&cfg, None, &ok, 1).unwrap();
         assert_eq!((r.bytes_out, r.bytes_in), (Some(0), Some(4096)));
     }
 
@@ -908,7 +1027,7 @@ mod tests {
             bytes: None,
             ..request(Some("no site for this hostname"))
         });
-        let r = attribute(&cfg, &event, 1).unwrap();
+        let r = attribute(&cfg, None, &event, 1).unwrap();
         assert_eq!(r.kind, RecordKind::Refused);
         assert_eq!(r.destination, cfg.server.wireguard.gateway_address());
         assert_eq!(r.real_destination, None);
@@ -919,6 +1038,7 @@ mod tests {
         Event::Query(Query {
             client: Ipv4Addr::new(10, 8, 2, 1),
             peer: "sister-phone".into(),
+            device_id: None,
             server: "10.8.0.1:53".parse().unwrap(),
             protocol: 17,
             name: "immich.example.com.".into(),
@@ -936,12 +1056,12 @@ mod tests {
             peer: "a-removed-peer".into(),
             ..request(None)
         };
-        assert!(attribute(&cfg, &Event::Request(moved), 1).is_none());
+        assert!(attribute(&cfg, None, &Event::Request(moved), 1).is_none());
         let Event::Query(mut q) = query() else {
             unreachable!()
         };
         q.peer = "a-removed-peer".into();
-        assert!(attribute(&cfg, &Event::Query(q), 1).is_none());
+        assert!(attribute(&cfg, None, &Event::Query(q), 1).is_none());
     }
 
     #[test]
@@ -949,12 +1069,12 @@ mod tests {
         let mut cfg = canonical_config();
         cfg.server.logs.level = LogLevel::Detailed;
         assert!(
-            attribute(&cfg, &query(), 1).is_none(),
+            attribute(&cfg, None, &query(), 1).is_none(),
             "no level implies it"
         );
         cfg.server.logs.dns = true;
         cfg.server.logs.level = LogLevel::Off;
-        let r = attribute(&cfg, &query(), 1).unwrap();
+        let r = attribute(&cfg, None, &query(), 1).unwrap();
         assert_eq!(r.kind, RecordKind::Query);
         assert_eq!(r.hostname.as_deref(), Some("immich.example.com."));
         assert_eq!(r.query_type.as_deref(), Some("A"));
@@ -1006,6 +1126,149 @@ mod tests {
         assert_eq!(cfg.server.logs.level, LogLevel::Off);
     }
 
+    /// A Tailscale peer's requests and queries are logged from each of its
+    /// user's nodes, under the peer; the taps want those nodes, and the
+    /// firewall's logging sets hold them.
+    #[test]
+    fn a_tailscale_peer_is_logged_from_every_node_of_its_user() {
+        use crate::headscale::Member;
+        let mut cfg = canonical_config();
+        cfg.server.logs.dns = true;
+        let mut grandma = crate::testing::tailscale_peer("grandma", "grandma", &["family"]);
+        grandma.log = Some(LogLevel::Connections);
+        cfg.peers.push(grandma);
+        let member = |user_id, user: &str, last| Member {
+            user_id,
+            user: user.into(),
+            address: Ipv4Addr::new(100, 64, 0, last),
+            name: format!("{user}-{last}"),
+        };
+        let tailnet = Tailnet::from([
+            (1, member(4, "grandma", 1)),
+            (2, member(4, "grandma", 2)),
+            (3, member(5, "stranger", 3)),
+        ]);
+        // From node `node` at 100.64.0.`last`, admitted as `peer`'s `node`.
+        let from_node = |last, peer: &str, node| {
+            let request = Event::Request(Request {
+                client: Ipv4Addr::new(100, 64, 0, last),
+                peer: peer.into(),
+                device_id: Some(node),
+                ..request(None)
+            });
+            let Event::Query(q) = query() else {
+                unreachable!()
+            };
+            let query = Event::Query(Query {
+                client: Ipv4Addr::new(100, 64, 0, last),
+                peer: peer.into(),
+                device_id: Some(node),
+                ..q
+            });
+            [request, query]
+        };
+        let from = |last: u8, peer: &str| from_node(last, peer, u64::from(last));
+        for last in [1, 2] {
+            for event in from(last, "grandma") {
+                let r = attribute(&cfg, Some(&tailnet), &event, 1).unwrap();
+                assert_eq!(r.peer, "grandma");
+                assert_eq!(r.source, Ipv4Addr::new(100, 64, 0, last));
+                assert_eq!(r.device_id, Some(u64::from(last)), "its node");
+                assert_eq!(r.device, Some(format!("grandma-{last}")));
+                assert_eq!(r.grants, "family");
+            }
+        }
+        // Admitted as another device of grandma's: the address changed hands
+        // since.
+        for event in from_node(1, "grandma", 2) {
+            assert!(
+                attribute(&cfg, Some(&tailnet), &event, 1).is_none(),
+                "{event:?}"
+            );
+        }
+        for event in from(3, "grandma").into_iter().chain(from(1, "stranger")) {
+            assert!(
+                attribute(&cfg, Some(&tailnet), &event, 1).is_none(),
+                "{event:?}"
+            );
+        }
+        // Without Headscale's answer, nobody's.
+        for event in from(1, "grandma") {
+            assert!(attribute(&cfg, None, &event, 1).is_none());
+        }
+
+        let wanted = |clients: HashMap<Ipv4Addr, Logged>| {
+            let mut out: Vec<Ipv4Addr> = clients
+                .into_iter()
+                .filter(|(_, l)| l.peer == "grandma")
+                .map(|(a, _)| a)
+                .collect();
+            out.sort();
+            out
+        };
+        let both = vec![Ipv4Addr::new(100, 64, 0, 1), Ipv4Addr::new(100, 64, 0, 2)];
+        let at = Some(&tailnet);
+        assert_eq!(wanted(level_clients(&cfg, at, LogLevel::Blocked)), both);
+        assert_eq!(wanted(dns_clients(&cfg, at)), both);
+        assert!(wanted(level_clients(&cfg, at, LogLevel::Detailed)).is_empty());
+        assert!(wanted(dns_clients(&cfg, None)).is_empty());
+
+        let model = Model::resolve(&cfg, today())
+            .unwrap()
+            .with_tailnet(Some(tailnet.clone()));
+        let flows = addresses(&model, LogLevel::Connections);
+        assert!(flows.contains(&Ipv4Net::from(Ipv4Addr::new(100, 64, 0, 2))));
+        assert!(!flows.contains(&Ipv4Net::from(Ipv4Addr::new(100, 64, 0, 3))));
+        // A disabled peer's nodes are neither marked nor wanted.
+        cfg.peers.last_mut().unwrap().enabled = false;
+        assert!(wanted(dns_clients(&cfg, at)).is_empty());
+        let model = Model::resolve(&cfg, today())
+            .unwrap()
+            .with_tailnet(Some(tailnet));
+        assert!(!addresses(&model, LogLevel::Blocked)
+            .contains(&Ipv4Net::from(Ipv4Addr::new(100, 64, 0, 1))));
+    }
+
+    /// A flow one device of a Tailscale peer opened isn't put down to
+    /// another of its devices that has the address by the time it closes.
+    #[test]
+    fn a_flow_s_end_never_goes_to_another_device_of_the_same_peer() {
+        let mut cfg = canonical_config();
+        cfg.server.logs.level = LogLevel::Detailed;
+        cfg.peers.push(crate::testing::tailscale_peer(
+            "grandma",
+            "grandma",
+            &["family"],
+        ));
+        let at = |node| {
+            let member = crate::headscale::Member {
+                user_id: 4,
+                user: "grandma".into(),
+                address: Ipv4Addr::new(100, 64, 0, 1),
+                name: format!("device-{node}"),
+            };
+            Tailnet::from([(node, member)])
+        };
+        let flow = Flow {
+            id: 9,
+            protocol: 6,
+            src: Ipv4Addr::new(100, 64, 0, 1),
+            dst: Ipv4Addr::new(198, 18, 1, 5),
+            answered_by: Ipv4Addr::new(192, 168, 1, 5),
+            port: Some(443),
+            mark: crate::generate::firewall::FLOW_MARK,
+            bytes: Some((1, 2)),
+        };
+        let mut open = OpenFlows::default();
+        let opened = Event::Opened(flow.clone());
+        let r = open.settle(&opened, attribute(&cfg, Some(&at(7)), &opened, 1));
+        assert_eq!(r.unwrap().device_id, Some(7));
+        let closed = Event::Closed(flow);
+        let r = attribute(&cfg, Some(&at(8)), &closed, 2);
+        assert_eq!(r.as_ref().unwrap().device_id, Some(8));
+        assert!(open.settle(&closed, r).is_none(), "node 8 didn't open it");
+    }
+
     #[test]
     fn a_tap_hands_over_only_the_peers_it_wants_and_counts_what_it_drops() {
         let (tap, events) = Tap::new(1);
@@ -1013,11 +1276,12 @@ mod tests {
         assert_eq!(tap.admit(sister), None, "nobody to begin with");
         let mut cfg = canonical_config();
         cfg.server.logs.dns = true;
-        tap.set_clients(dns_clients(&cfg));
+        tap.set_clients(dns_clients(&cfg, None));
         assert_eq!(
             tap.admit(sister),
             Some(Logged {
                 peer: "sister-phone".into(),
+                device_id: None,
                 level: LogLevel::Off
             })
         );
@@ -1027,7 +1291,10 @@ mod tests {
         assert_eq!(tap.take_dropped(), 1);
         assert_eq!(tap.take_dropped(), 0);
         cfg.peers.iter_mut().for_each(|p| p.enabled = false);
-        assert!(dns_clients(&cfg).is_empty(), "disabled peers aren't wanted");
+        assert!(
+            dns_clients(&cfg, None).is_empty(),
+            "disabled peers aren't wanted"
+        );
     }
 
     #[test]

@@ -733,6 +733,7 @@ fn refused_connection(
         tap.send(Event::Request(logging::Request {
             client,
             peer: logged.peer,
+            device_id: logged.device_id,
             hostname: hostname.map(str::to_string),
             upstream,
             method: None,
@@ -882,6 +883,7 @@ impl Exchange {
             event: Some(logging::Request {
                 client,
                 peer: logged.peer,
+                device_id: logged.device_id,
                 hostname: Some(hostname.to_string()),
                 upstream: None,
                 method: Some(logged_method(method)),
