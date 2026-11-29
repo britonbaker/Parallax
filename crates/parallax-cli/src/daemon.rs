@@ -1269,8 +1269,8 @@ fn nothing_served(before: &ProxyRoutes) -> ProxyRoutes {
 ///
 /// Routes that don't load leave the proxy serving nothing, which grants
 /// less than either, so the apply goes on, recorded as just that (#114),
-/// unless another program holds a port they listen on: the firewall would
-/// send connections there, so the apply stops (#116).
+/// unless the proxy can't open a port they listen on: the firewall would
+/// send connections to a port it doesn't hold, so the apply stops (#116).
 fn narrow_proxy(
     rt: &tokio::runtime::Runtime,
     proxy: Option<&parallax_proxy::Reload>,
@@ -1316,12 +1316,13 @@ fn narrow_proxy(
         Ok(Ok(())) => {}
         Ok(Err(why)) => {
             *served = Some(refused);
-            // The firewall would send connections to whatever holds the
-            // port (#116). An address not on the interface yet is fine:
-            // nobody holds it, and the full routes open it after the apply.
-            if why.in_use {
+            // The firewall would send connections to a port the proxy
+            // doesn't hold, maybe another program's (#116). An address not
+            // on the interface yet is fine: the full routes open it once
+            // the apply has put it there.
+            if why.cant_listen {
                 bail!(
-                    "the HTTPS proxy can't listen where the change moves it ({why}); something else holds that port, so the firewall and WireGuard weren't changed. The proxy refuses every connection until a reload works"
+                    "the HTTPS proxy can't listen where the change moves it ({why}), so the firewall and WireGuard weren't changed: they would send connections to a port it doesn't hold. The proxy refuses every connection until a reload works"
                 );
             }
             warn(format!(
@@ -2229,6 +2230,7 @@ mod tests {
 
     /// #116: a port another program holds stops the apply before the
     /// firewall sends connections there; the proxy refuses everything.
+    /// Checked before the routes load: these have a site and no CA bundle.
     #[test]
     fn a_port_held_elsewhere_stops_the_apply() {
         let proxy_rt = tokio::runtime::Runtime::new().unwrap();
@@ -2240,9 +2242,10 @@ mod tests {
         let std::net::SocketAddr::V4(port) = held.local_addr().unwrap() else {
             unreachable!("bound on IPv4")
         };
-        let mut new = routes(&[]);
+        let mut new = routes(&["10.8.2.1/32"]);
         new.listen = port;
-        let mut served = Some(routes(&[]));
+        let before = routes(&["10.8.2.1/32"]);
+        let mut served = Some(before.clone());
         let mut confirmed = true;
         let err = narrow_proxy(
             &engine_rt(),
@@ -2254,9 +2257,12 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("something else holds that port"), "{err}");
+        assert!(
+            err.contains("can't listen where the change moves it"),
+            "{err}"
+        );
         assert!(err.contains("weren't changed"), "{err}");
-        assert_eq!(served, Some(routes(&[])));
+        assert_eq!(served, Some(nothing_served(&before)));
         assert!(!confirmed);
     }
 

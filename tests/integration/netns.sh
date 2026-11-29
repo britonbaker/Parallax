@@ -1087,6 +1087,7 @@ if inns gw ss -Hltn 'sport = :8443' | grep >/dev/null .; then fail "(z) the prox
 [ "$(https_as $GUEST immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(z) guest -> immich on the new port"
 apply "$WORK/union.toml"
 inns gw ss -Hltn 'sport = :8443' | grep >/dev/null . || fail "(z) the proxy did not move back to 8443"
+if inns gw ss -Hltn 'sport = :9443' | grep >/dev/null .; then fail "(z) the proxy still listens on 9443"; fi
 [ "$(https_as $FRIEND immich.mydomain.com 198.18.1.5)" = home-immich ] || fail "(z) friend -> family's Immich"
 mv "$CA" "$CA.away"
 # Friend loses family; guest keeps Immich, so the proxy still needs the bundle.

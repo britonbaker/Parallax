@@ -698,7 +698,7 @@ async fn a_failed_reload_refuses_everything() {
     broken.upstream_ca = env.dir.join("missing.pem");
     // The daemon is told, so it can count the apply as failed (#103).
     let why = env.reload_with(broken).await.unwrap_err();
-    assert!(why.why.contains("missing.pem") && !why.in_use, "{why}");
+    assert!(why.why.contains("missing.pem") && !why.cant_listen, "{why}");
     assert!(env.connect(IMMICH, b"http/1.1").await.is_err());
     env.reload_with(env.routes.clone()).await.unwrap();
     assert!(env.connect(IMMICH, b"http/1.1").await.is_ok());
@@ -757,6 +757,12 @@ async fn moving_the_listener_opens_the_new_one_and_closes_the_old() {
         StatusCode::OK,
         "a connection open on the old listener goes on"
     );
+    // And is still cut off by a revocation.
+    let mut revoked = env.routes.clone();
+    revoked.listen = new;
+    revoked.sites[0].allowed = vec!["10.0.0.0/8".parse().unwrap()];
+    env.reload_with(revoked).await.unwrap();
+    assert!(h2.send_request(req()).await.is_err());
 }
 
 /// #116: a listener that can't be opened fails the reload like routes that
@@ -772,7 +778,10 @@ async fn a_listener_that_cannot_open_fails_the_reload() {
     moved.listen = busy;
     let why = env.reload_with(moved).await.unwrap_err();
     // The daemon stops the apply on this one, before the firewall moves.
-    assert!(why.in_use && why.why.contains(&busy.to_string()), "{why}");
+    assert!(
+        why.cant_listen && why.why.contains(&busy.to_string()),
+        "{why}"
+    );
     let tcp = TcpStream::connect(env.proxy).await;
     assert!(tcp.is_ok(), "the old listener stays open");
     assert!(env.connect(IMMICH, b"http/1.1").await.is_err());

@@ -93,27 +93,29 @@ impl ProxyRoutes {
         all
     }
 
-    /// Whether `self` grants nothing `other` doesn't: each site that allows
-    /// anyone is one `other` has alike (hostname, service, upstream), for
-    /// addresses it allows too, with the same certificate folder and CA
-    /// bundle. Where it listens doesn't count, nor a site allowing no one
-    /// ([`certificate_check`] lists those). With the CA bundle or a certificate
+    /// Whether `self` grants nothing `other` doesn't: each site is one
+    /// `other` has alike (hostname, service, upstream), for addresses it
+    /// allows too, with the same certificate folder and CA bundle. Where it
+    /// listens doesn't count. A site no one may use yet whose name hasn't
+    /// resolved ([`certificate_check`]) matches on hostname and service
+    /// alone: one new to `other` would need its certificate once someone
+    /// may use it. With the CA bundle or a certificate
     /// missing, such a change still goes through: the proxy refuses what
     /// it can't serve, and the change only takes access away (#116).
     pub fn grants_no_more_than(&self, other: &ProxyRoutes) -> bool {
         self.certificates == other.certificates
             && self.upstream_ca == other.upstream_ca
             && self.sites.iter().all(|site| {
-                site.allowed.is_empty()
-                    || other.sites.iter().any(|o| {
-                        o.hostname == site.hostname
-                            && o.service == site.service
-                            && o.upstream == site.upstream
-                            && site
-                                .allowed
-                                .iter()
-                                .all(|b| o.allowed.iter().any(|a| a.contains(b)))
-                    })
+                let unresolved = site.allowed.is_empty() && site.upstream.ip().is_unspecified();
+                other.sites.iter().any(|o| {
+                    o.hostname == site.hostname
+                        && o.service == site.service
+                        && (unresolved || o.upstream == site.upstream)
+                        && site
+                            .allowed
+                            .iter()
+                            .all(|b| o.allowed.iter().any(|a| a.contains(b)))
+                })
             })
     }
 
@@ -223,7 +225,15 @@ pub fn certificate_check(model: &Model<'_>) -> ProxyRoutes {
             routes.sites.push(ProxySite {
                 hostname: hostname.clone(),
                 service: svc.name.clone(),
-                upstream: SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, HTTPS),
+                // Where it would go once someone may use it; unspecified
+                // while the name hasn't resolved.
+                upstream: SocketAddrV4::new(
+                    addresses
+                        .first()
+                        .copied()
+                        .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
+                    HTTPS,
+                ),
                 allowed: Vec::new(),
             });
         }
@@ -595,13 +605,16 @@ mod tests {
         other_certs.certificates = "/srv/other-certs".into();
         assert!(!other_certs.grants_no_more_than(&applied));
         // A site no one may use yet (`certificate_check`'s placeholders for
-        // a name not resolved, or members without an address) grants nothing.
+        // members without an address, or a name not resolved) is fine where
+        // it was already a site, and not where it's new.
         let mut placeholder = applied.clone();
-        placeholder.sites[0] = site("immich.mydomain.com", "0.0.0.0:443", &[]);
-        placeholder
-            .sites
-            .push(site("new.mydomain.com", "0.0.0.0:443", &[]));
+        placeholder.sites[0] = site("immich.mydomain.com", "192.168.1.5:443", &[]);
+        placeholder.sites[1] = site("photos.mydomain.com", "0.0.0.0:443", &[]);
         assert!(placeholder.grants_no_more_than(&applied));
+        placeholder.sites[0] = site("immich.mydomain.com", "192.168.1.9:443", &[]);
+        assert!(!placeholder.grants_no_more_than(&applied));
+        placeholder.sites[0] = site("new.mydomain.com", "0.0.0.0:443", &[]);
+        assert!(!placeholder.grants_no_more_than(&applied));
     }
 
     /// #115: an address that changes hands is allowed nothing while the

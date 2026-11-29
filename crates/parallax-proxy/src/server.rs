@@ -150,9 +150,12 @@ struct Handover {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unloaded {
     pub why: String,
-    /// Another socket already holds an address they listen on, so what the
-    /// firewall sends there would reach whatever holds it (#116).
-    pub in_use: bool,
+    /// A listener couldn't be opened on an address this machine has (it's
+    /// taken, or the port needs a privilege the proxy lacks), so what the
+    /// firewall sends there wouldn't reach the proxy, and may reach whatever
+    /// holds the port (#116). Not set for an address the machine doesn't
+    /// have yet, nor for routes that don't load.
+    pub cant_listen: bool,
 }
 
 impl std::fmt::Display for Unloaded {
@@ -286,7 +289,9 @@ impl Proxy {
             // only once this has moved on, so a listener they drop is
             // closed by then.
             let state = Arc::clone(&current.borrow_and_update());
+            // A change first, so the old listeners aren't accepted on again.
             let accepted = tokio::select! {
+                biased;
                 () = &mut reloading => return Ok(()),
                 Ok(()) = current.changed() => continue,
                 accepted = accept_any(&state.listeners) => accepted,
@@ -361,7 +366,7 @@ async fn listeners_for(
                 Ok(l) => Arc::new(l),
                 Err(e) => {
                     return Err(Unloaded {
-                        in_use: e.kind() == std::io::ErrorKind::AddrInUse,
+                        cant_listen: e.kind() != std::io::ErrorKind::AddrNotAvailable,
                         why: Error::io(format!("listening on {addr}"), e).to_string(),
                     })
                 }
@@ -578,17 +583,19 @@ async fn reload(
     replaced: &[Weak<State>],
 ) -> (Arc<State>, std::result::Result<(), Unloaded>) {
     let old = Arc::clone(&tx.borrow());
-    let loaded = match load_state(routes) {
-        Ok(mut state) => listeners_for(&state.routes, &old, replaced)
-            .await
-            .map(|listeners| {
+    // Listeners first: routes that don't load mustn't hide a port the
+    // proxy can't take.
+    let loaded = match listeners_for(&routes, &old, replaced).await {
+        Ok(listeners) => load_state(routes)
+            .map(|mut state| {
                 state.listeners = listeners;
                 state
+            })
+            .map_err(|e| Unloaded {
+                why: e.to_string(),
+                cant_listen: false,
             }),
-        Err(e) => Err(Unloaded {
-            why: e.to_string(),
-            in_use: false,
-        }),
+        Err(e) => Err(e),
     };
     match loaded {
         Ok(state) => {
