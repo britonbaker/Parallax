@@ -101,8 +101,9 @@ pub trait HeadscaleApi {
     fn get(&self, path: &str) -> Result<HttpReply>;
     /// `POST path` with the API key and a JSON body.
     fn post(&self, path: &str, body: &str) -> Result<HttpReply>;
-    /// `PUT path` with the API key and a JSON body.
-    fn put(&self, path: &str, body: &str) -> Result<HttpReply>;
+    /// `POST path` with the API key, a body and `If-Match: etag`, which
+    /// Headscale answers 412 when it no longer holds.
+    fn post_if_match(&self, path: &str, body: &str, etag: &str) -> Result<HttpReply>;
 }
 
 /// Everything `apply` needs, bundled.
@@ -279,6 +280,8 @@ pub mod memory {
         replies: BTreeMap<String, HttpReply>,
         pub asked: RefCell<Vec<String>>,
         pub posted: RefCell<Vec<(String, String)>>,
+        /// The `If-Match` of each conditional post.
+        pub matched: RefCell<Vec<String>>,
     }
 
     impl FakeHeadscale {
@@ -315,13 +318,18 @@ pub mod memory {
                 .cloned()
                 .ok_or_else(|| Error::Headscale(format!("POST {path}: connection refused")))
         }
-        /// Answered from the table under `PUT path`; recorded with the
-        /// posts as `PUT path`.
-        fn put(&self, path: &str, body: &str) -> Result<HttpReply> {
-            let key = format!("PUT {path}");
+        /// Answered from the table under `POST path` (or `POST path
+        /// If-Match etag`, first); recorded with the posts as `POST path`,
+        /// the tag in `matched`.
+        fn post_if_match(&self, path: &str, body: &str, etag: &str) -> Result<HttpReply> {
+            let key = format!("POST {path}");
             self.posted
                 .borrow_mut()
                 .push((key.clone(), body.to_string()));
+            self.matched.borrow_mut().push(etag.to_string());
+            if let Some(reply) = self.replies.get(&format!("{key} If-Match {etag}")) {
+                return Ok(reply.clone());
+            }
             self.replies
                 .get(&key)
                 .cloned()

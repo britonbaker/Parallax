@@ -157,9 +157,12 @@ struct View {
     headscale: Option<Arc<HeadscaleWanted>>,
 }
 
-/// Headscale's policy and DNS settings (ADR 0017).
-#[derive(Debug, PartialEq, Eq)]
+/// Headscale's policy and DNS settings (ADR 0017), with the configuration
+/// they were made from: where Headscale is, and whether any peer is on
+/// Tailscale, are that configuration's, not a newer one's.
+#[derive(Debug)]
 struct HeadscaleWanted {
+    config: Arc<Config>,
     policy: String,
     dns: String,
 }
@@ -888,17 +891,21 @@ async fn refresh_tailnet(tx: mpsc::UnboundedSender<Msg>, mut views: Views) {
 
 /// Keep Headscale's policy and DNS settings as the last apply that worked
 /// made them (ADR 0017), every [`TAILNET_EVERY`] (so a hand edit is put
-/// back) and after each apply that changes them. The policy is written over
-/// an empty one or Parallax's own only. Without Tailscale peers Headscale
-/// may not be there at all: it's asked once per configuration then, quietly,
-/// so the peers' grants go once the last one is removed. Problems are
-/// logged once.
+/// back) and after each apply. The policy is written over none or
+/// Parallax's own only. Without a Tailscale peer Headscale may not be there
+/// at all: it's asked once, quietly, unless a peer was on Tailscale earlier
+/// in this run. Then the policy that takes their grants away is kept trying
+/// until Headscale has it. Problems are logged once.
 async fn keep_headscale(mut views: Views, env_file: Option<PathBuf>) {
     let mut every = tokio::time::interval(TAILNET_EVERY);
     every.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut said: Option<String> = None;
     let mut env_said: Option<String> = None;
-    let mut quietly_asked: Option<Arc<Config>> = None;
+    // What Headscale last confirmed, and what was last asked quietly: the
+    // policy and the Headscale it went to.
+    let mut confirmed: Option<(String, String)> = None;
+    let mut asked: Option<(String, String)> = None;
+    let mut ever_needed = false;
     loop {
         tokio::select! {
             _ = every.tick() => {}
@@ -908,11 +915,8 @@ async fn keep_headscale(mut views: Views, env_file: Option<PathBuf>) {
                 }
             }
         }
-        let now = views
-            .borrow()
-            .as_ref()
-            .and_then(|v| Some((Arc::clone(&v.config), Arc::clone(v.headscale.as_ref()?))));
-        let Some((config, wanted)) = now else {
+        let wanted = views.borrow().as_ref().and_then(|v| v.headscale.clone());
+        let Some(wanted) = wanted else {
             continue;
         };
         if let Some(path) = &env_file {
@@ -935,19 +939,21 @@ async fn keep_headscale(mut views: Views, env_file: Option<PathBuf>) {
                 env_said = note;
             }
         }
-        let needed = headscale::needed(&config);
+        let needed = headscale::needed(&wanted.config);
+        ever_needed |= needed;
+        let key = (
+            wanted.policy.clone(),
+            wanted.config.server.headscale.server_url.clone(),
+        );
         if !needed {
-            if quietly_asked
-                .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(c, &config))
-            {
+            if confirmed.as_ref() == Some(&key) || (!ever_needed && asked.as_ref() == Some(&key)) {
                 continue;
             }
-            quietly_asked = Some(Arc::clone(&config));
+            asked = Some(key.clone());
         }
         let kept = tokio::task::spawn_blocking({
-            let config = Arc::clone(&config);
-            move || crate::keep_policy(&config, &wanted.policy, false)
+            let wanted = Arc::clone(&wanted);
+            move || crate::keep_policy(&wanted.config, &wanted.policy, false)
         })
         .await;
         let Ok(kept) = kept else {
@@ -956,15 +962,20 @@ async fn keep_headscale(mut views: Views, env_file: Option<PathBuf>) {
         let note = match kept {
             Ok(headscale::PolicyState::Written) => {
                 log("headscale: wrote its policy");
+                confirmed = Some(key);
                 None
             }
-            Ok(headscale::PolicyState::InPlace) => None,
+            Ok(headscale::PolicyState::InPlace) => {
+                confirmed = Some(key);
+                None
+            }
+            // Not confirmed: the operator's policy is looked at again.
             Ok(headscale::PolicyState::NotOurs) => Some(
                 "warning: headscale: it has a policy Parallax didn't write, so Tailscale devices aren't limited to their grants there: see it with `parallax headscale policy`, replace it with `parallax headscale policy --take-over`".to_string(),
             ),
             Err(e) => Some(format!("warning: headscale: could not keep its policy: {e}")),
         };
-        if !needed {
+        if !ever_needed {
             continue;
         }
         if note != said {
@@ -1787,10 +1798,10 @@ impl Engine {
                     &new_dns,
                 )?;
                 made = Some((new, new_dns, new_holders, checked));
-                headscale = Some(HeadscaleWanted {
-                    policy: generate::headscale::policy(model),
-                    dns: generate::headscale::dns_env(model),
-                });
+                headscale = Some((
+                    generate::headscale::policy(model),
+                    generate::headscale::dns_env(model),
+                ));
                 Ok(())
             },
         );
@@ -1830,11 +1841,12 @@ impl Engine {
                 // What the activity log attributes by from now on.
                 self.view.applied = Some(Arc::clone(&self.view.config));
                 self.view.applied_tailnet = self.view.tailnet.clone();
-                // An equal one stays the same `Arc`: Headscale isn't asked again.
-                if let Some(wanted) = headscale {
-                    if self.view.headscale.as_deref() != Some(&wanted) {
-                        self.view.headscale = Some(Arc::new(wanted));
-                    }
+                if let Some((policy, dns)) = headscale {
+                    self.view.headscale = Some(Arc::new(HeadscaleWanted {
+                        config: Arc::clone(&self.view.config),
+                        policy,
+                        dns,
+                    }));
                 }
                 if !failed.is_empty() {
                     let e: Vec<String> = failed.iter().map(|e| format!("{e:#}")).collect();

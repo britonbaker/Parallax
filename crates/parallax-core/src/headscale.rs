@@ -412,12 +412,15 @@ pub enum PolicyState {
     NotOurs,
 }
 
-/// Whether Parallax may replace `live`: an empty policy, or one it wrote.
+/// Whether Parallax may replace `live`: none, or one it wrote (its first
+/// line is exactly [`crate::generate::headscale::MARKER`]).
 pub fn policy_is_ours(live: &str) -> bool {
-    live.trim().is_empty() || live.starts_with(crate::generate::headscale::MARKER)
+    live.trim().is_empty() || live.lines().next() == Some(crate::generate::headscale::MARKER)
 }
 
-/// Headscale's policy as stored, comments and all.
+/// Headscale's policy as stored, comments and all; empty when none is.
+/// The v1 API keeps the text as written (v2 serves comments only to a
+/// client asking for HuJSON).
 pub fn policy(server: &HeadscaleServer, api: &dyn HeadscaleApi) -> Result<String> {
     #[derive(Deserialize)]
     struct Reply {
@@ -425,36 +428,65 @@ pub fn policy(server: &HeadscaleServer, api: &dyn HeadscaleApi) -> Result<String
         policy: String,
     }
     const PATH: &str = "/api/v1/policy";
-    let body = get(server, api, PATH)?;
+    let reply = api.get(PATH)?;
+    // A database with no policy yet answers this way (Headscale's
+    // `ErrPolicyNotFound`).
+    if reply.status == 500 && reply.body.contains("acl policy not found") {
+        return Ok(String::new());
+    }
+    let body = answer(server, "GET", PATH, reply)?;
     Ok(parse::<Reply>(server, PATH, &body)?.policy)
 }
 
+/// The `If-Match` that holds while Headscale still stores `live`: its
+/// ETag, the quoted SHA-256 of the stored text, or `ts-default` while none
+/// is stored (Headscale's v2 ACL API).
+fn if_match(live: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if live.is_empty() {
+        return "\"ts-default\"".into();
+    }
+    let sum = Sha256::digest(live.as_bytes());
+    let hex: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+    format!("\"{hex}\"")
+}
+
 /// Give Headscale `wanted` unless it has it already, or has a policy
-/// Parallax didn't write and `take_over` isn't set.
+/// Parallax didn't write and `take_over` isn't set. The write holds only if
+/// Headscale still has the policy just read, so one an operator saves in
+/// between is never replaced unseen: it's read again and judged again.
 pub fn keep_policy(
     server: &HeadscaleServer,
     api: &dyn HeadscaleApi,
     wanted: &str,
     take_over: bool,
 ) -> Result<PolicyState> {
-    let live = policy(server, api)?;
-    if live == wanted {
-        return Ok(PolicyState::InPlace);
+    const PATH: &str = "/api/v2/tailnet/-/acl";
+    for _ in 0..3 {
+        let live = policy(server, api)?;
+        if live == wanted {
+            return Ok(PolicyState::InPlace);
+        }
+        if !take_over && !policy_is_ours(&live) {
+            return Ok(PolicyState::NotOurs);
+        }
+        let reply = api.post_if_match(PATH, wanted, &if_match(&live))?;
+        match reply.status {
+            412 => continue,
+            // Headscale takes a policy over its API only from its database.
+            400 if reply.body.contains("update is disabled") => {
+                return Err(Error::Headscale(format!(
+                    "Headscale at {} keeps its policy in a file, so Parallax can't write it: set `policy.mode: database` in Headscale's config.yaml (as docker/headscale/config.yaml does) and restart it",
+                    server.server_url
+                )))
+            }
+            _ => return answer(server, "POST", PATH, reply).map(|_| PolicyState::Written),
+        }
     }
-    if !take_over && !policy_is_ours(&live) {
-        return Ok(PolicyState::NotOurs);
-    }
-    const PATH: &str = "/api/v1/policy";
-    let body = serde_json::json!({ "policy": wanted }).to_string();
-    let reply = api.put(PATH, &body)?;
-    // Headscale takes a policy over its API only from its database.
-    if reply.status == 400 && reply.body.contains("update is disabled") {
-        return Err(Error::Headscale(format!(
-            "Headscale at {} keeps its policy in a file, so Parallax can't write it: set `policy.mode: database` in Headscale's config.yaml (as docker/headscale/config.yaml does) and restart it",
-            server.server_url
-        )));
-    }
-    answer(server, "PUT", PATH, reply).map(|_| PolicyState::Written)
+    Err(Error::Headscale(format!(
+        "Headscale at {}: its policy kept changing while Parallax wrote its own; trying again later",
+        server.server_url
+    )))
 }
 
 /// The nodes that can be peers: those with a user, no tags and an IPv4
@@ -674,25 +706,53 @@ pub fn check_policy(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
         Outcome::Ok("not asked: no peer is on Tailscale".into())
     } else {
         let wanted = crate::generate::headscale::policy(model);
-        match policy(server, api) {
+        match policy(server, api).and_then(|live| Ok((live, nodes(server, api)?))) {
             Err(e) => Outcome::Warn(e.to_string()),
-            Ok(live) if live == wanted => Outcome::Ok(format!(
-                "Headscale at {} has Parallax's policy",
-                server.server_url
-            )),
-            // What names resolved to here may lag the daemon's.
-            Ok(live) if policy_is_ours(&live) && !live.trim().is_empty() => Outcome::Ok(format!(
-                "Headscale at {} has a policy Parallax wrote; the daemon keeps it current",
-                server.server_url
-            )),
-            Ok(live) if policy_is_ours(&live) => Outcome::Warn(format!(
-                "Headscale at {} has no policy yet, so every Tailscale device reaches every other: the daemon writes Parallax's within {POLL_SECONDS} seconds of starting",
-                server.server_url
-            )),
-            Ok(_) => Outcome::Warn(format!(
-                "Headscale at {} has a policy Parallax didn't write, so Tailscale devices aren't limited to their grants there; `parallax headscale policy --take-over` replaces it",
-                server.server_url
-            )),
+            Ok((live, nodes)) => {
+                let mut problems = Vec::new();
+                if live != wanted {
+                    problems.push(if live.trim().is_empty() {
+                        "has no policy yet, so every Tailscale device reaches every other: the daemon writes Parallax's within seconds".to_string()
+                    } else if policy_is_ours(&live) {
+                        // Names resolved here may lag the daemon's; a
+                        // failing write is in its log.
+                        "has a policy Parallax wrote, but not the one this configuration gives (`parallax headscale policy` shows it): the daemon writes it within seconds; if this stays, see the daemon's log".to_string()
+                    } else {
+                        "has a policy Parallax didn't write, so Tailscale devices aren't limited to their grants there; `parallax headscale policy --take-over` replaces it".to_string()
+                    });
+                }
+                let routes = crate::subnet_router::routes(model);
+                let serving: Vec<&str> = nodes
+                    .iter()
+                    .filter(|n| {
+                        n.approved_routes.iter().any(|r| {
+                            r.parse::<ipnet::Ipv4Net>().is_ok_and(|r| {
+                                routes.iter().any(|o| o.contains(&r) || r.contains(o))
+                            })
+                        })
+                    })
+                    .map(|n| n.name.as_str())
+                    .collect();
+                if serving.len() > 1 {
+                    problems.push(format!(
+                        "has nodes {} all with approved routes into Parallax's ({}): it may send Tailscale devices through one that isn't Parallax's router, where its firewall checks nothing. Leave those routes to Parallax's router",
+                        serving.join(", "),
+                        routes.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                if problems.is_empty() {
+                    Outcome::Ok(format!(
+                        "Headscale at {} has Parallax's policy",
+                        server.server_url
+                    ))
+                } else {
+                    Outcome::Warn(format!(
+                        "Headscale at {} {}",
+                        server.server_url,
+                        problems.join("; it ")
+                    ))
+                }
+            }
         }
     };
     Check {
@@ -721,7 +781,7 @@ impl DnsSettings {
                 split: model
                     .zones()
                     .into_iter()
-                    .map(|(z, _)| (z.to_string(), vec![shim.clone()]))
+                    .map(|(z, _)| (z.to_ascii_lowercase(), vec![shim.clone()]))
                     .collect(),
             }),
             crate::model::DnsMode::TunnelWide => Some(DnsSettings {
@@ -1408,27 +1468,23 @@ mod tests {
         let body = serde_json::json!({ "policy": live, "updatedAt": "2026-11-29T00:00:00Z" });
         FakeHeadscale::new()
             .reply("/api/v1/policy", 200, &body.to_string())
-            .reply("PUT /api/v1/policy", 200, &body.to_string())
+            .reply("POST /api/v2/tailnet/-/acl", 200, live)
     }
 
     const WANTED: &str = "// Generated by Parallax from its grants.\n{\"grants\": []}\n";
 
     #[test]
     fn the_policy_is_written_over_an_empty_one_or_parallaxs_own() {
-        for live in [
-            "",
-            "  \n",
-            "// Generated by Parallax from its grants.\n{}\n",
-        ] {
+        let older = format!("{}\n{{}}\n", crate::generate::headscale::MARKER);
+        for live in ["", "  \n", older.as_str()] {
             let api = with_policy(live);
             assert_eq!(
                 keep_policy(&server(), &api, WANTED, false).unwrap(),
                 PolicyState::Written
             );
             let posted = api.posted.borrow();
-            assert_eq!(posted[0].0, "PUT /api/v1/policy");
-            let body: serde_json::Value = serde_json::from_str(&posted[0].1).unwrap();
-            assert_eq!(body["policy"], WANTED);
+            assert_eq!(posted[0].0, "POST /api/v2/tailnet/-/acl");
+            assert_eq!(posted[0].1, WANTED);
         }
     }
 
@@ -1462,7 +1518,7 @@ mod tests {
         let api = FakeHeadscale::new()
             .reply("/api/v1/policy", 200, r#"{"policy": ""}"#)
             .reply(
-                "PUT /api/v1/policy",
+                "POST /api/v2/tailnet/-/acl",
                 400,
                 r#"{"title":"Bad Request","status":400,"detail":"update is disabled for modes other than 'database'"}"#,
             );
@@ -1513,17 +1569,107 @@ mod tests {
         let model = crate::Model::resolve(&config, crate::testing::today()).unwrap();
         let wanted = crate::generate::headscale::policy(&model);
         let reply = |p: &str| serde_json::json!({ "policy": p }).to_string();
-        let api = FakeHeadscale::new().reply("/api/v1/policy", 200, &reply(&wanted));
-        assert!(matches!(check_policy(&model, &api).outcome, Outcome::Ok(_)));
-        let api = FakeHeadscale::new().reply("/api/v1/policy", 200, &reply("{}"));
-        let Outcome::Warn(w) = check_policy(&model, &api).outcome else {
+        let with = |p: &str| {
+            FakeHeadscale::new()
+                .reply("/api/v1/policy", 200, &reply(p))
+                .reply("/api/v1/node", 200, r#"{"nodes": []}"#)
+        };
+        assert!(matches!(
+            check_policy(&model, &with(&wanted)).outcome,
+            Outcome::Ok(_)
+        ));
+        let Outcome::Warn(w) = check_policy(&model, &with("{}")).outcome else {
             panic!()
         };
         assert!(w.contains("--take-over"), "{w}");
-        let api = FakeHeadscale::new().reply("/api/v1/policy", 200, &reply(""));
         assert!(matches!(
-            check_policy(&model, &api).outcome,
+            check_policy(&model, &with("")).outcome,
             Outcome::Warn(_)
         ));
+        // Parallax's own, but an older one.
+        let older = format!("{}\n{{}}\n", crate::generate::headscale::MARKER);
+        let Outcome::Warn(w) = check_policy(&model, &with(&older)).outcome else {
+            panic!()
+        };
+        assert!(w.contains("not the one this configuration gives"), "{w}");
+    }
+
+    #[test]
+    fn doctor_warns_when_another_node_serves_parallaxs_routes() {
+        let config = with_user("sister");
+        let model = crate::Model::resolve(&config, crate::testing::today()).unwrap();
+        let wanted = crate::generate::headscale::policy(&model);
+        let node = |id: u32, name: &str, route: &str| {
+            serde_json::json!({
+                "id": id.to_string(), "givenName": name, "ipAddresses": [],
+                "user": {"id": "1", "name": "parallax"}, "approvedRoutes": [route]
+            })
+        };
+        let nodes = serde_json::json!({ "nodes": [
+            node(1, "parallax-gateway", "198.18.1.0/24"),
+            node(2, "old-router", "198.18.1.0/25"),
+        ]});
+        let api = FakeHeadscale::new()
+            .reply(
+                "/api/v1/policy",
+                200,
+                &serde_json::json!({ "policy": wanted }).to_string(),
+            )
+            .reply("/api/v1/node", 200, &nodes.to_string());
+        let Outcome::Warn(w) = check_policy(&model, &api).outcome else {
+            panic!()
+        };
+        assert!(w.contains("parallax-gateway, old-router"), "{w}");
+    }
+
+    #[test]
+    fn a_write_holds_only_while_headscale_has_what_was_read() {
+        // Headscale's ETag: the quoted SHA-256 of the stored text.
+        assert_eq!(
+            if_match("{}"),
+            "\"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\""
+        );
+        assert_eq!(if_match(""), "\"ts-default\"");
+        let api = with_policy("");
+        keep_policy(&server(), &api, WANTED, false).unwrap();
+        assert_eq!(api.matched.borrow()[0], "\"ts-default\"");
+        // Changed under it every time: never written blind.
+        let api = with_policy("").reply(
+            "POST /api/v2/tailnet/-/acl If-Match \"ts-default\"",
+            412,
+            "",
+        );
+        let e = keep_policy(&server(), &api, WANTED, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("kept changing"), "{e}");
+        assert_eq!(api.matched.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_fresh_database_has_no_policy_yet() {
+        let api = FakeHeadscale::new()
+            .reply(
+                "/api/v1/policy",
+                500,
+                r#"{"title":"Internal Server Error","status":500,"detail":"loading ACL from database","errors":[{"message":"acl policy not found"}]}"#,
+            )
+            .reply("POST /api/v2/tailnet/-/acl", 200, WANTED);
+        assert_eq!(policy(&server(), &api).unwrap(), "");
+        assert_eq!(
+            keep_policy(&server(), &api, WANTED, false).unwrap(),
+            PolicyState::Written
+        );
+    }
+
+    #[test]
+    fn only_an_exact_first_line_makes_a_policy_parallaxs() {
+        let marker = crate::generate::headscale::MARKER;
+        assert!(policy_is_ours(&format!("{marker}\n{{}}")));
+        assert!(!policy_is_ours(&format!(
+            "{marker} by hand, then mine\n{{}}"
+        )));
+        assert!(!policy_is_ours("{}"));
+        assert!(policy_is_ours(""));
     }
 }

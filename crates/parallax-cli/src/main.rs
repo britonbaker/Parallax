@@ -1770,6 +1770,15 @@ fn run() -> anyhow::Result<()> {
             let api = headscale::Api::new(&config.server, ctx.config_files());
             let server = &config.server.headscale;
             let state = if take_over {
+                // The policy follows the firewall, never ahead of it: with a
+                // daemon, only while its last apply (of this configuration) worked.
+                if let Some(Reply::Status {
+                    apply_error: Some(e),
+                    ..
+                }) = ctx.ask(&Request::Status)?
+                {
+                    bail!("the daemon's last apply failed, so this configuration isn't in effect and its policy would run ahead of the firewall: {e}");
+                }
                 parallax_core::headscale::keep_policy(server, &api, &wanted, true)?
             } else {
                 let live = parallax_core::headscale::policy(server, &api)?;
