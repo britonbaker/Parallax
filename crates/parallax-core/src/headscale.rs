@@ -498,23 +498,44 @@ pub fn keep_policy(
 /// of the same name (possible with OIDC logins) may have no nodes at all,
 /// so the node list alone can't tell.
 pub fn tailnet(nodes: &[Node], users: &[User]) -> Tailnet {
-    let is_member = |n: &Node| member_of(n, users).is_some();
     nodes
         .iter()
         .filter_map(|n| {
             let mut member = member_of(n, users)?;
-            // A route a node outside the map also serves isn't only this
-            // user's: Headscale may send it there (ADR 0018). Between members,
-            // generation decides, and says why.
-            member.routes.retain(|r| {
-                !nodes
-                    .iter()
-                    .filter(|o| o.id != n.id && !is_member(o))
-                    .any(|o| serves_overlapping(o, r))
-            });
+            // A route another user's node, or one outside the map, also
+            // serves isn't only this user's: Headscale sends a route to one
+            // node for everyone (ADR 0018). Judged here, against every node,
+            // before anything is left out.
+            let routes = std::mem::take(&mut member.routes);
+            member.routes = routes
+                .into_iter()
+                .filter(|r| contester(nodes, users, n, member.user_id, r).is_none())
+                .collect();
             Some((n.id, member))
         })
         .collect()
+}
+
+/// Another node serving a route that overlaps `route` of `node` (of user
+/// `user_id`): one not of the same user, or outside the map. Not
+/// Parallax's own router: it serves only Parallax's routes, which
+/// generation judges against the configuration, and says so.
+fn contester<'n>(
+    nodes: &'n [Node],
+    users: &[User],
+    node: &Node,
+    user_id: u64,
+    route: &ipnet::IpNet,
+) -> Option<&'n Node> {
+    nodes.iter().find(|o| {
+        let member = member_of(o, users);
+        o.id != node.id
+            && !member
+                .as_ref()
+                .is_some_and(|m| m.user == crate::subnet_router::USER)
+            && member.is_none_or(|m| m.user_id != user_id)
+            && serves_overlapping(o, route)
+    })
 }
 
 /// `n` as a [`Member`], if it can be a peer's: a user, no tags, an IPv4
@@ -570,9 +591,10 @@ pub fn left_out_routes(model: &crate::Model<'_>, nodes: &[Node], users: &[User])
         .collect()
 }
 
-/// The routes members serve that [`tailnet`] leaves out because a node
-/// outside it (tagged, of a user whose name two users share, or without
-/// an IPv4 address) serves an overlapping one, as `parallax doctor` says.
+/// The routes members serve that [`tailnet`] leaves out because another
+/// user's node, or one outside it (tagged, of a user whose name two users
+/// share, or without an IPv4 address), serves an overlapping one, as
+/// `parallax doctor` says.
 pub fn contested_routes(nodes: &[Node], users: &[User]) -> Vec<String> {
     let mut out = Vec::new();
     for n in nodes {
@@ -580,14 +602,20 @@ pub fn contested_routes(nodes: &[Node], users: &[User]) -> Vec<String> {
             continue;
         };
         for route in &member.routes {
-            if let Some(o) = nodes.iter().find(|o| {
-                o.id != n.id && member_of(o, users).is_none() && serves_overlapping(o, route)
-            }) {
-                out.push(format!(
-                    "user {}'s node {:?} serves {route}, which node {:?} also serves (tagged, of an ambiguous user or without an IPv4 address), and Headscale sends a route to one node for everyone",
-                    member.user, member.name, o.name
-                ));
-            }
+            let Some(o) = contester(nodes, users, n, member.user_id, route) else {
+                continue;
+            };
+            let whose = match member_of(o, users) {
+                Some(m) => format!("user {}'s node {:?}", m.user, m.name),
+                None => format!(
+                    "node {:?} (tagged, of an ambiguous user or without an IPv4 address)",
+                    o.name
+                ),
+            };
+            out.push(format!(
+                "user {}'s node {:?} serves {route}, which overlaps a route {whose} serves, and Headscale sends a route to one node for everyone",
+                member.user, member.name
+            ));
         }
     }
     out
@@ -1459,7 +1487,64 @@ mod tests {
         );
         assert_eq!(
             contested_routes(&nodes, &sister()),
-            ["user sister's node \"node-1\" serves 192.168.50.0/24, which node \"node-2\" also serves (tagged, of an ambiguous user or without an IPv4 address), and Headscale sends a route to one node for everyone"]
+            ["user sister's node \"node-1\" serves 192.168.50.0/24, which overlaps a route node \"node-2\" (tagged, of an ambiguous user or without an IPv4 address) serves, and Headscale sends a route to one node for everyone"]
+        );
+    }
+
+    #[test]
+    fn routes_are_judged_against_every_node_before_any_is_left_out() {
+        let node = |id, user: &str, user_id, tags: &[&str], routes: &[&str]| Node {
+            id,
+            name: format!("node-{id}"),
+            user: user.into(),
+            user_id: Some(user_id),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            address: Some(Ipv4Addr::new(100, 64, 0, id as u8)),
+            online: true,
+            node_key: String::new(),
+            available_routes: routes.iter().map(|r| r.to_string()).collect(),
+            approved_routes: routes.iter().map(|r| r.to_string()).collect(),
+        };
+        let users = vec![
+            User {
+                id: 1,
+                name: "sister".into(),
+            },
+            User {
+                id: 2,
+                name: "grandma".into(),
+            },
+            User {
+                id: 3,
+                name: "parallax".into(),
+            },
+        ];
+        // grandma's /24 covers sister's /25, and a tagged node takes the
+        // other half: neither user's route is only theirs.
+        let nodes = vec![
+            node(1, "sister", 1, &[], &["192.168.50.0/25"]),
+            node(2, "grandma", 2, &[], &["192.168.50.0/24"]),
+            node(3, "sister", 1, &["tag:lab"], &["192.168.50.128/25"]),
+            // The same user's other node: no contest.
+            node(4, "sister", 1, &[], &["192.168.50.0/25", "192.168.70.0/24"]),
+            // Parallax's router: generation judges its routes.
+            node(5, "parallax", 3, &[], &["192.168.70.0/24"]),
+        ];
+        let net = tailnet(&nodes, &users);
+        assert!(net[&1].routes.is_empty(), "{:?}", net[&1]);
+        assert!(net[&2].routes.is_empty(), "{:?}", net[&2]);
+        assert_eq!(
+            net[&4].routes,
+            vec!["192.168.70.0/24".parse::<ipnet::IpNet>().unwrap()]
+        );
+        let said = contested_routes(&nodes, &users);
+        assert!(
+            said.iter().any(|p| p.starts_with("user sister's node \"node-1\" serves 192.168.50.0/25, which overlaps a route user grandma's node \"node-2\" serves")),
+            "{said:?}"
+        );
+        assert!(
+            said.iter().any(|p| p.starts_with("user grandma's node \"node-2\" serves 192.168.50.0/24, which overlaps a route user sister's node")),
+            "{said:?}"
         );
     }
 

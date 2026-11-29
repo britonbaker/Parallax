@@ -32,7 +32,9 @@ Headscale:
 - **The node's own tailnet address is Tailscale's.** In the input chain,
   after the invalid-state drop (and, for IPv4, the marking of logged peers'
   connections), the firewall accepts on the Tailscale interface IPv6 to
-  `fd7a:115c:a1e0::/48` and IPv4 to `100.64.0.0/10`. `tailscaled` hands that interface only packets
+  `fd7a:115c:a1e0::/48` and IPv4 to `100.64.0.0/10` (under `iptables-nft`,
+  it returns from Parallax's chain instead, so the host's own INPUT rules
+  still decide, as other tables do under nftables). `tailscaled` hands that interface only packets
   for its own addresses and the routes it serves (IPv4, where only the DNS
   and proxy addresses are local to the gateway), each already checked
   against Headscale's policy. So what these rules accept is traffic to the
@@ -59,6 +61,8 @@ Headscale:
     share, or without an IPv4 address): Headscale picks one node per route
     for everyone, so one user's devices could land on the other's network,
     and a policy can't name the node without tags.
+  Contests are judged against every node Headscale has before anything is
+  left out, so a route covering one that's left out can't slip through.
   A route left out for any but the first two reasons is named by
   `parallax doctor` and `parallax headscale policy`.
 - **MagicDNS, certificates and Taildrop stay Headscale's configuration**,

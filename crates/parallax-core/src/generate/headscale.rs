@@ -144,9 +144,9 @@ fn entries(model: &Model<'_>) -> Vec<Entry> {
 /// their own exit nodes without tags), nothing inside the tailnet's own
 /// ranges, nothing overlapping Parallax's routes (the gateway's own
 /// tailscaled serves those in host mode, and only Parallax's firewall may
-/// decide them), and nothing another user's node serves too: Headscale
-/// picks one node per route for everyone, so that user's devices could
-/// land on the other's network.
+/// decide them). A route another user's node also serves is already gone:
+/// [`crate::headscale::tailnet`] leaves it out, judged against every node
+/// Headscale has, and [`crate::headscale::contested_routes`] says so.
 pub fn own_routes(model: &Model<'_>) -> (BTreeMap<String, Vec<IpNet>>, Vec<String>) {
     let mut out: BTreeMap<String, Vec<IpNet>> = BTreeMap::new();
     let mut problems = Vec::new();
@@ -174,16 +174,6 @@ pub fn own_routes(model: &Model<'_>) -> (BTreeMap<String, Vec<IpNet>>, Vec<Strin
                     "overlaps Parallax's own routes".to_string()
                 } else if tailnet_ranges.iter().any(|t| overlaps(t, route)) {
                     "overlaps the tailnet's own addresses".to_string()
-                } else if let Some(other) = tailnet.values().find(|m| {
-                    m.user_id != node.user_id
-                        && m.routes
-                            .iter()
-                            .any(|r| r.prefix_len() > 0 && overlaps(r, route))
-                }) {
-                    format!(
-                        "overlaps a route of user {}'s node {:?}, and Headscale sends a route to one node for everyone",
-                        other.user, other.name
-                    )
                 } else {
                     mine.push(*route);
                     continue;
@@ -399,8 +389,8 @@ mod tests {
             ),
             (2, node(1, "grandma", 2, &["192.168.50.0/24"])),
             (3, node(2, "sister", 3, &["192.168.60.0/24"])),
-            // Not a peer: an exit node, and half of sister's network.
-            (4, node(3, "stranger", 4, &["0.0.0.0/0", "192.168.60.0/25"])),
+            // Not a peer: its exit route gives no one anything.
+            (4, node(3, "stranger", 4, &["0.0.0.0/0"])),
         ]);
         let model = Model::resolve(&config, today())
             .unwrap()
@@ -412,17 +402,19 @@ mod tests {
             .collect();
         assert_eq!(
             shown,
-            [(
-                "grandma".to_string(),
-                vec!["192.168.50.0/24".to_string(), "2001:db8::/48".to_string()]
-            )]
+            [
+                (
+                    "grandma".to_string(),
+                    vec!["192.168.50.0/24".to_string(), "2001:db8::/48".to_string()]
+                ),
+                ("sister".to_string(), vec!["192.168.60.0/24".to_string()])
+            ]
         );
         assert_eq!(
             problems,
             [
                 "user grandma's node \"grandma-1\" serves 100.64.5.0/24, which overlaps the tailnet's own addresses",
                 "user grandma's node \"grandma-1\" serves 198.18.0.0/16, which overlaps Parallax's own routes",
-                "user sister's node \"sister-3\" serves 192.168.60.0/24, which overlaps a route of user stranger's node \"stranger-4\", and Headscale sends a route to one node for everyone",
             ]
         );
         let text = policy(&model);
@@ -432,7 +424,10 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(!text.contains("192.168.60."), "{text}");
+        assert!(
+            text.contains(r#"{"src": ["sister@"], "dst": ["192.168.60.0/24"], "ip": ["*"]}"#),
+            "{text}"
+        );
         assert!(!text.contains("0.0.0.0/0"), "{text}");
     }
 
