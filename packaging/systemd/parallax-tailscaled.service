@@ -23,6 +23,10 @@ Conflicts=tailscaled.service
 Type=notify
 # Clears what a crashed run left; a failure there mustn't stop the start.
 ExecStartPre=-/usr/sbin/tailscaled --cleanup
+# Tells the daemon this tailscaled is Parallax's own, started as below: it
+# logs in only such a one (#130). Gone with the runtime directory when this
+# stops, so a host's tailscaled.service started instead doesn't have it.
+ExecStartPre=/usr/bin/touch /run/tailscale/tailscaled.sock.parallax
 # The socket is Tailscale's usual one, so `tailscale status` just works.
 # --config: it starts stopped and advertising nothing, whatever it saved, so
 # it routes only once a running daemon brings it up, after its firewall: an

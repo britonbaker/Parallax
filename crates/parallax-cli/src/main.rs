@@ -1243,6 +1243,7 @@ pub(crate) fn sync_router(
     let operator = owner::tailscale_operator();
     let ts = parallax_core::subnet_router::Tailscaled {
         socket,
+        own: own_tailscaled(socket),
         operator: operator.as_deref(),
         runner: &RealRunner,
     };
@@ -1260,6 +1261,14 @@ pub(crate) fn sync_router(
     };
     let owner = match &router {
         parallax_core::subnet_router::Router::Ours { key, .. } => Owner::Ours(key.clone()),
+        // A stray one is Parallax's to withdraw at shutdown until its routes
+        // are gone; then there's nothing to withdraw, and it's not Parallax's.
+        parallax_core::subnet_router::Router::Stray {
+            key,
+            withdraw: true,
+            ..
+        } if done.is_empty() => Owner::Ours(key.clone()),
+        parallax_core::subnet_router::Router::Stray { .. } => Owner::Theirs,
         parallax_core::subnet_router::Router::Theirs { .. } => Owner::Theirs,
         _ => Owner::Unknown,
     };
@@ -1270,6 +1279,13 @@ pub(crate) fn sync_router(
         None
     };
     Ok(RouterLook { done, note, owner })
+}
+
+/// Whether Parallax started the tailscaled at `socket`
+/// ([`parallax_core::subnet_router::own_marker`]). Only that one is logged
+/// in: it routes nothing after a crash until the daemon is back (#130).
+fn own_tailscaled(socket: &str) -> bool {
+    Path::new(&parallax_core::subnet_router::own_marker(socket)).exists()
 }
 
 /// How long a stopping daemon waits for a tailscaled whose socket refuses
@@ -1309,6 +1325,7 @@ pub(crate) fn withdraw_router(
     let api = headscale::Api::new(&config.server, owner::ConfigFiles::default());
     let ts = parallax_core::subnet_router::Tailscaled {
         socket,
+        own: own_tailscaled(socket),
         operator: None,
         runner: &RealRunner,
     };
@@ -1842,6 +1859,7 @@ fn doctor(ctx: &Ctx) -> anyhow::Result<()> {
             let operator = owner::tailscale_operator();
             let ts = parallax_core::subnet_router::Tailscaled {
                 socket: &ctx.tailscale_socket,
+                own: own_tailscaled(&ctx.tailscale_socket),
                 operator: operator.as_deref(),
                 runner: &runner,
             };

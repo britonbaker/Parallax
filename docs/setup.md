@@ -452,12 +452,14 @@ in to the same Headscale as another node), don't start a second one: they'd
 share `tailscale0`, its port and its routing table. Parallax then uses that
 client as the router and never changes its settings or its routes; the
 daemon's log and `parallax doctor` say what to run (`tailscale set
---advertise-routes=...` and the route approval). Parallax uses a client only
-when it's logged out or logged in as its own node; one whose login expired
-stays yours to log in again. A host client that Parallax logged in starts
-again with the routes it saved, before Parallax is back after a crash or a
-power cut, with no firewall in between; the image's own client doesn't.
-The Headscale user `parallax` is Parallax's:
+--advertise-routes=...` and the route approval). One whose login expired
+stays yours to log in again. Parallax never logs in a host's own client,
+even a logged-out one: after a crash or a power cut it would start again
+with the routes it saved, before Parallax is back, with no firewall in
+between. Log it in as your own node, or use the image's own client, which
+starts routing nothing. A host client that an older Parallax logged in as
+its own node has its routes taken away, and the log and `parallax doctor`
+say to log it out. The Headscale user `parallax` is Parallax's:
 don't give your own account that name. A machine on Tailscale's hosted
 service rather than your Headscale can't be the router: Parallax reads its
 nodes from Headscale.

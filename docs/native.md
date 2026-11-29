@@ -299,10 +299,14 @@ distribution (Arch) or Tailscale's own repository (Debian, Ubuntu), then:
   `tailscale status` works as always. It starts stopped and advertising
   nothing, whatever it saved (`/usr/share/parallax/tailscaled.json`), and
   routes only once the service brings it up after its firewall: after a
-  crash or a power cut it starts before Parallax, with no firewall yet.
+  crash or a power cut it starts before Parallax, with no firewall yet. It
+  leaves `/run/tailscale/tailscaled.sock.parallax`, which tells the service
+  it's Parallax's own: the service logs in no other client.
 - **This machine is already on Tailscale** (`tailscaled.service`, logged in
   to your Headscale): leave `parallax-tailscaled` off. Parallax uses that
-  client without changing it; `parallax doctor` says what to run.
+  client without changing it; `parallax doctor` says what to run. Parallax
+  never logs `tailscaled.service` in, even logged out: it starts on the
+  routes it saved, before Parallax's firewall.
 
 ## What the service may do
 

@@ -46,6 +46,32 @@ if [ "$MODE" != "run" ]; then
     exec parallax "$@"
 fi
 
+# --- the subnet router's marker (#130) ----------------------------------------
+# /var/run/tailscale/tailscaled.sock.parallax tells the daemon the tailscaled
+# there is the image's own (below), which starts routing nothing: it logs in no
+# other. Settled before `parallax doctor` reads it.
+case "${PARALLAX_TAILSCALED:-own}" in
+    own)
+        # Mounted, the directory is the host's, and so is any tailscaled there.
+        if mountpoint -q /var/run/tailscale; then
+            echo "parallax: /var/run/tailscale is mounted from the host; to use the host's Tailscale, set PARALLAX_TAILSCALED=host (docker/compose.yml)" >&2
+            exit 1
+        fi
+        mkdir -p /var/run/tailscale
+        : >/var/run/tailscale/tailscaled.sock.parallax
+        ;;
+    host)
+        # Never the host's: one left on a directory mounted while the image ran
+        # its own would let the daemon log the host's in.
+        rm -f /var/run/tailscale/tailscaled.sock.parallax ||
+            echo "parallax: warning: could not remove /var/run/tailscale/tailscaled.sock.parallax: Parallax may log the host's tailscaled in" >&2
+        ;;
+    *)
+        echo "parallax: PARALLAX_TAILSCALED is own (the default) or host, not '$PARALLAX_TAILSCALED'" >&2
+        exit 1
+        ;;
+esac
+
 first_start
 
 # --- startup checks: privileges, kernel features, tools, interfaces --------
@@ -62,8 +88,9 @@ parallax keygen --if-missing --write-config
 # The daemon logs it in to Headscale and keeps its settings (its own filtering and
 # NAT off: Parallax's firewall is the gate). PARALLAX_TAILSCALED=host: this machine
 # already runs Tailscale, its socket is mounted at /var/run/tailscale (compose.yml),
-# and Parallax uses that client: logged in as the operator's own node, it's left
-# as it is; logged out, Parallax logs it in as its own router.
+# and Parallax uses that client as the operator's own node and leaves it as it is.
+# Logged out, it stays so: the host starts it on its saved routes, before Parallax
+# (#130). Only the image's own gets the marker (above) that lets the daemon log it in.
 # The image's own is kept running: nothing else would start it again if it
 # exited, and the container stays up as long as the daemon does (#80).
 # `--cleanup` clears what an exited one left, as parallax-tailscaled.service does.
@@ -80,16 +107,9 @@ keep_tailscaled() {
         sleep 5
     done
 }
-case "${PARALLAX_TAILSCALED:-own}" in
-    own)
-        keep_tailscaled &
-        ;;
-    host) ;;
-    *)
-        echo "parallax: PARALLAX_TAILSCALED is own (the default) or host, not '$PARALLAX_TAILSCALED'" >&2
-        exit 1
-        ;;
-esac
+if [ "${PARALLAX_TAILSCALED:-own}" = own ]; then
+    keep_tailscaled &
+fi
 
 # The daemon holds the database from here on; `docker exec parallax parallax ...`
 # goes through its socket. tini (the image's init) forwards signals to it and
