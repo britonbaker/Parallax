@@ -144,7 +144,11 @@ struct View {
     /// itself: lookups that started before then are older than its answers.
     names_set: u64,
     /// The addresses Headscale last gave its nodes; `None` until it answers.
-    tailnet: Option<Tailnet>,
+    /// Shared, since the activity log reads it for every event.
+    tailnet: Option<Arc<Tailnet>>,
+    /// The answer the last apply that worked went with: who its Tailscale
+    /// peers' nodes are, as `applied` is who its WireGuard peers are.
+    applied_tailnet: Option<Arc<Tailnet>>,
 }
 
 impl View {
@@ -152,7 +156,7 @@ impl View {
         crate::Learned {
             public_ip: self.public_ip,
             names: self.names.clone(),
-            tailnet: self.tailnet.clone(),
+            tailnet: self.tailnet.as_deref().cloned(),
         }
     }
 }
@@ -619,14 +623,14 @@ async fn dispatch(
             apply_error: view.apply_error,
             public_ip: public_ip::effective(&view.config.server, view.public_ip),
             names: view.names,
-            tailnet: view.tailnet,
+            tailnet: view.tailnet.map(Arc::unwrap_or_clone),
         },
         Request::Load => Reply::Configuration {
             configuration: Box::new((*view.config).clone()),
             revision: view.revision,
             public_ip: view.public_ip,
             names: view.names,
-            tailnet: view.tailnet,
+            tailnet: view.tailnet.map(Arc::unwrap_or_clone),
         },
         Request::Logs { query } => {
             let open = logs.read().ok().and_then(|l| l.clone());
@@ -1478,6 +1482,7 @@ impl Engine {
                 names_set: 0,
                 // Asked before the first apply.
                 tailnet: None,
+                applied_tailnet: None,
             },
             publish,
             out,
@@ -1711,6 +1716,7 @@ impl Engine {
                 }
                 // What the activity log attributes by from now on.
                 self.view.applied = Some(Arc::clone(&self.view.config));
+                self.view.applied_tailnet = self.view.tailnet.clone();
                 if !failed.is_empty() {
                     let e: Vec<String> = failed.iter().map(|e| format!("{e:#}")).collect();
                     let e = e.join("; ");
@@ -1883,15 +1889,15 @@ impl Engine {
         if self.tailnet_problem.take().is_some() {
             log("Headscale answers again");
         }
-        if found == self.view.tailnet {
+        if found.as_ref() == self.view.tailnet.as_deref() {
             return false;
         }
         if let Some(after) = &found {
-            headscale::changes(self.view.tailnet.as_ref(), after)
+            headscale::changes(self.view.tailnet.as_deref(), after)
                 .iter()
                 .for_each(log);
         }
-        self.view.tailnet = found;
+        self.view.tailnet = found.map(Arc::new);
         self.publish();
         true
     }
@@ -1900,7 +1906,7 @@ impl Engine {
     /// users and nodes mean nothing on another one) and still asks it (an
     /// answer nobody refreshes would come back stale with the next
     /// Tailscale peer).
-    fn tailnet_for(&self, config: &Config) -> Option<Tailnet> {
+    fn tailnet_for(&self, config: &Config) -> Option<Arc<Tailnet>> {
         let same =
             config.server.headscale.server_url == self.view.config.server.headscale.server_url;
         self.view
@@ -1992,7 +1998,7 @@ impl Engine {
         let learned = crate::Learned {
             public_ip: known_ip,
             names: resolved,
-            tailnet: self.tailnet_for(&config),
+            tailnet: self.tailnet_for(&config).as_deref().cloned(),
         };
         crate::preview(
             &config,

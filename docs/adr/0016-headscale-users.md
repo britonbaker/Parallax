@@ -53,8 +53,12 @@ the node id copied from Headscale.
   poll (10 seconds) of logging in.
 - Grants are per user, not per device. A device that needs other access
   logs in as another user, with its own peer.
-- Activity logging doesn't attribute Tailscale traffic yet: it still keys
-  on WireGuard addresses only. A follow-up gives the collector the nodes.
+- Activity logging records a Tailscale peer's traffic from every node of
+  its user (step 11b.2). The daemon keeps the Headscale answer the last
+  working apply used beside that apply's configuration, and the collector
+  logs a node's address only while that answer and the latest agree it's
+  the same node of the same user at the same Headscale, as it does for a
+  WireGuard key (issue #37).
 - What Tailscale devices reach of each other directly is still Headscale's
   own policy; step 12 generates it from the grants.
 

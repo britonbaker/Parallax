@@ -153,16 +153,34 @@ fn iptables_backend_matches_golden() {
 
 /// Logged peers get their blocked attempts handed to the collector, and at
 /// `connections` or more their flows marked; peers at `off` appear nowhere. (With nobody logged,
-/// the canonical goldens above have none of it.)
+/// the canonical goldens above have none of it.) A Tailscale peer is logged
+/// on every node of its user, and a stranger's node not at all.
 #[test]
 fn logging_rules_match_golden() {
+    use parallax_core::headscale::{Member, Tailnet};
     let mut cfg = canonical_config();
     let family = cfg.grants.iter().position(|g| g.name == "family").unwrap();
     cfg.grants[family].log = Some(LogLevel::Blocked);
     cfg.peers[0].log = Some(LogLevel::Connections);
+    let mut grandma = parallax_core::testing::tailscale_peer("grandma", "grandma", &["family"]);
+    grandma.log = Some(LogLevel::Connections);
+    cfg.peers.push(grandma);
+    let member = |user_id, user: &str, address: &str| Member {
+        user_id,
+        user: user.into(),
+        address: address.parse().unwrap(),
+    };
+    let tailnet = Tailnet::from([
+        (1, member(4, "grandma", "100.64.0.1")),
+        (2, member(4, "grandma", "100.64.0.2")),
+        (3, member(5, "stranger", "100.64.0.3")),
+    ]);
     for backend in [FirewallBackend::Nftables, FirewallBackend::IptablesNft] {
         cfg.server.firewall.backend = backend;
-        let bundle = bundle_for(&cfg);
+        let model = Model::resolve(&cfg, today())
+            .unwrap()
+            .with_tailnet(Some(tailnet.clone()));
+        let bundle = generate::generate_all(&model, &fs_with_server_key()).unwrap();
         let fw = bundle.of_kind(ArtifactKind::Firewall).next().unwrap();
         let name = match backend {
             FirewallBackend::Nftables => "variants/logging.nft",
@@ -171,7 +189,9 @@ fn logging_rules_match_golden() {
         check_golden(name, &fw.contents);
     }
     cfg.server.firewall.backend = FirewallBackend::Nftables;
-    let model = Model::resolve(&cfg, today()).unwrap();
+    let model = Model::resolve(&cfg, today())
+        .unwrap()
+        .with_tailnet(Some(tailnet));
     let flows = parallax_core::logging::addresses(&model, LogLevel::Connections);
     let denied = parallax_core::logging::addresses(&model, LogLevel::Blocked);
     let address = |i: usize| {
@@ -187,8 +207,22 @@ fn logging_rules_match_golden() {
     assert!(denied.iter().any(|n| n.addr() == address(0)));
     assert!(!flows.iter().any(|n| n.addr() == address(2)));
     assert!(denied.iter().any(|n| n.addr() == address(2)));
+    // Both of grandma's devices, never the stranger's.
+    for set in [&flows, &denied] {
+        let has = |a: &str| {
+            set.iter()
+                .any(|n| n.addr() == a.parse::<std::net::Ipv4Addr>().unwrap())
+        };
+        assert!(has("100.64.0.1") && has("100.64.0.2"), "{set:?}");
+        assert!(!has("100.64.0.3"), "{set:?}");
+    }
     // Everyone not logged stays out of both sets.
-    for (i, p) in cfg.peers.iter().enumerate() {
+    for (i, p) in cfg
+        .peers
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.wireguard.is_some())
+    {
         let logged = p.log.is_some() || p.grants.iter().any(|g| g == "family");
         if !logged {
             assert!(!flows.iter().any(|n| n.addr() == address(i)), "{}", p.name);

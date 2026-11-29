@@ -44,8 +44,8 @@ parallax log level inherit --peer laptop             # back to its grants' level
 
 A peer's own level wins. Otherwise it gets the most detailed level among its
 grants (grants for everyone included). Otherwise it gets `server.logs.level`.
-Only WireGuard peers are logged so far: a Tailscale peer's settings are kept
-but record nothing yet.
+A Tailscale peer is logged on every device its Headscale user has logged in,
+at the peer's level; the source address says which device it was.
 So "my guests' blocked attempts, nothing of my own devices" is `log level
 blocked --grant family` with the global level left at `off`.
 
@@ -175,7 +175,11 @@ limit. Packets dropped for being out of a connection's state (stale or
 malformed) aren't blocked attempts and aren't logged.
 
 Records go under the peer the last apply that worked gives the address to,
-since that's who WireGuard lets send from it. While a saved change that
-gives an address to another peer isn't applied yet, or its apply is under
-way, nothing from that address is logged, rather than put under the wrong
-peer.
+since that's who WireGuard lets send from it, and for a Tailscale device,
+whose user's node Headscale said it was in that apply. While a saved change
+that gives an address to another peer or device isn't applied yet, or its
+apply is under way, nothing from that address is logged, rather than put
+under the wrong peer. For Tailscale that includes Headscale reporting the
+address on another node, on another user's node, or a node gone: until the
+apply that follows, the address is nobody's. Without an answer from
+Headscale yet, nothing from a Tailscale device is logged.

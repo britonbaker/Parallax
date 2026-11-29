@@ -24,42 +24,61 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parallax_core::generate::firewall::LOG_GROUP;
-use parallax_core::logging::{self, Event, Logged, Record, Tap};
-use parallax_core::model::{Config, LogLevel, TransportKind};
+use parallax_core::headscale::Tailnet;
+use parallax_core::logging::{self, Device, Event, Logged, Record, Tap};
+use parallax_core::model::{Config, LogLevel};
 use parallax_core::netlink;
-use parallax_core::secret::PublicKey;
 use parallax_store::logs::{Logs, Writer};
 use rustix::net::netlink::{SocketAddrNetlink, NETFILTER};
 use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 
 use super::{log, warn, Views};
 
+/// A configuration and the Headscale answer it went with: who its peers'
+/// addresses are.
+#[derive(Clone)]
+struct Owners {
+    config: Arc<Config>,
+    tailnet: Option<Arc<Tailnet>>,
+}
+
+impl Owners {
+    fn tailnet(&self) -> Option<&Tailnet> {
+        self.tailnet.as_deref()
+    }
+
+    /// The peer `address` is, and which of its devices.
+    fn holder(&self, address: Ipv4Addr) -> Option<(&str, Device<'_>)> {
+        logging::holder(&self.config, self.tailnet(), address).map(|(p, d)| (p.name.as_str(), d))
+    }
+}
+
 /// What the log goes by: the last configuration that applied, and the
-/// saved one. `None` before the first apply has worked.
-fn configs(views: &Views) -> Option<(Arc<Config>, Arc<Config>)> {
+/// saved one, each with its Headscale answer. `None` before the first
+/// apply has worked.
+fn configs(views: &Views) -> Option<(Owners, Owners)> {
     let view = views.borrow();
     let view = view.as_ref()?;
-    Some((Arc::clone(view.applied.as_ref()?), Arc::clone(&view.config)))
+    let applied = Owners {
+        config: Arc::clone(view.applied.as_ref()?),
+        tailnet: view.applied_tailnet.clone(),
+    };
+    let saved = Owners {
+        config: Arc::clone(&view.config),
+        tailnet: view.tailnet.clone(),
+    };
+    Some((applied, saved))
 }
 
-/// The WireGuard peer `config` gives `address` to: its name and key (a
-/// peer added again under its old name has a new key).
-fn holder(config: &Config, address: Ipv4Addr) -> Option<(&str, &PublicKey)> {
-    config.peers.iter().find_map(|p| {
-        let wg = p.wireguard.as_ref()?;
-        (p.transport == TransportKind::WireGuard && wg.address == Some(address))
-            .then_some((p.name.as_str(), &wg.public_key))
-    })
-}
-
-/// Both configurations give `address` to `peer`, under the same key.
-fn same_holder(applied: &Config, saved: &Config, address: Ipv4Addr, peer: &str) -> bool {
-    let now = holder(applied, address);
-    now.is_some_and(|(name, _)| name == peer) && now == holder(saved, address)
+/// Both give `address` to `peer`, on the same device: the same WireGuard
+/// key, or the same node of the same user at the same Headscale.
+fn same_holder(applied: &Owners, saved: &Owners, address: Ipv4Addr, peer: &str) -> bool {
+    let now = applied.holder(address);
+    now.is_some_and(|(name, _)| name == peer) && now == saved.holder(address)
 }
 
 /// `record` if the saved configuration gives its address to the same peer.
-fn agreed(record: Option<Record>, applied: &Config, saved: &Config) -> Option<Record> {
+fn agreed(record: Option<Record>, applied: &Owners, saved: &Owners) -> Option<Record> {
     record.filter(|r| same_holder(applied, saved, r.source, &r.peer))
 }
 
@@ -69,20 +88,20 @@ fn agreed(record: Option<Record>, applied: &Config, saved: &Config) -> Option<Re
 fn kernel_record(
     open: &mut logging::OpenFlows,
     event: &Event,
-    applied: &Config,
-    saved: &Config,
+    applied: &Owners,
+    saved: &Owners,
     time: u64,
 ) -> Option<Record> {
-    let record = open.settle(event, logging::attribute(applied, event, time));
-    agreed(record, applied, saved)
+    let record = logging::attribute(&applied.config, applied.tailnet(), event, time);
+    agreed(open.settle(event, record), applied, saved)
 }
 
 /// The clients a tap wants, less those the saved configuration gives to
 /// another peer.
 fn agreed_clients(
     clients: HashMap<Ipv4Addr, Logged>,
-    applied: &Config,
-    saved: &Config,
+    applied: &Owners,
+    saved: &Owners,
 ) -> HashMap<Ipv4Addr, Logged> {
     clients
         .into_iter()
@@ -278,20 +297,25 @@ pub async fn supervise(mut views: Views, slot: Slot, taps: Taps) {
             }
             _ = check.tick() => {}
         }
-        let Some((config, saved)) = configs(&views) else {
+        let Some((applied, saved)) = configs(&views) else {
             continue;
         };
+        let config = &applied.config;
         for feed in &mut feeds {
-            feed.wanted = logging::configured(&config, feed.level);
+            feed.wanted = logging::configured(config, applied.tailnet(), feed.level);
         }
         // The proxy's refusals are blocked attempts, so whoever logs at
         // `blocked` or more.
         proxy.set_clients(agreed_clients(
-            logging::level_clients(&config, LogLevel::Blocked),
-            &config,
+            logging::level_clients(config, applied.tailnet(), LogLevel::Blocked),
+            &applied,
             &saved,
         ));
-        let dns_clients = agreed_clients(logging::dns_clients(&config), &config, &saved);
+        let dns_clients = agreed_clients(
+            logging::dns_clients(config, applied.tailnet()),
+            &applied,
+            &saved,
+        );
         let wanted = feeds.iter().any(|f| f.wanted) || !dns_clients.is_empty();
         dns.set_clients(dns_clients);
         // A new place for the records: the old database is let go first, so
@@ -620,14 +644,11 @@ impl Sink {
     }
 
     fn attribute(&self, event: Event, pending: &mut Pending) {
-        let Some((config, saved)) = configs(&self.views) else {
+        let Some((applied, saved)) = configs(&self.views) else {
             return;
         };
-        if let Some(record) = agreed(
-            logging::attribute(&config, &event, now_ms()),
-            &config,
-            &saved,
-        ) {
+        let record = logging::attribute(&applied.config, applied.tailnet(), &event, now_ms());
+        if let Some(record) = agreed(record, &applied, &saved) {
             pending.push(record);
         }
     }
@@ -786,34 +807,46 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parallax_core::headscale::Member;
+
+    /// `config` with no Tailscale nodes known.
+    fn owners(config: &Config) -> Owners {
+        Owners {
+            config: Arc::new(config.clone()),
+            tailnet: None,
+        }
+    }
 
     /// #37: 10.8.1.1 is `router`'s in the applied configuration, and the
     /// saved one gives it to a new peer. Until that's applied, nothing from
     /// it is logged under either.
     #[test]
     fn an_address_changing_hands_logs_nothing_until_applied() {
-        let applied = parallax_core::testing::canonical_config();
-        let router = holder(&applied, "10.8.1.1".parse().unwrap())
+        let config = parallax_core::testing::canonical_config();
+        let applied = owners(&config);
+        let router = applied
+            .holder("10.8.1.1".parse().unwrap())
             .unwrap()
             .0
             .to_string();
-        let mut saved = applied.clone();
+        let mut saved = config.clone();
         saved.peers[0].name = "new-key".into();
+        let saved = owners(&saved);
         let mut r = record(1);
         r.peer = router.clone();
         r.source = "10.8.1.1".parse().unwrap();
         assert!(agreed(Some(r.clone()), &applied, &applied).is_some());
         assert!(agreed(Some(r.clone()), &applied, &saved).is_none());
         // Added again under its old name: a new key, so not the same peer.
-        let mut rekeyed = applied.clone();
-        let other = applied.peers[1]
+        let mut rekeyed = config.clone();
+        let other = config.peers[1]
             .wireguard
             .as_ref()
             .unwrap()
             .public_key
             .clone();
         rekeyed.peers[0].wireguard.as_mut().unwrap().public_key = other;
-        assert!(agreed(Some(r), &applied, &rekeyed).is_none());
+        assert!(agreed(Some(r), &applied, &owners(&rekeyed)).is_none());
         let clients: HashMap<Ipv4Addr, Logged> = [(
             "10.8.1.1".parse().unwrap(),
             Logged {
@@ -853,10 +886,117 @@ mod tests {
         };
         let mut open = logging::OpenFlows::default();
         let opened = Event::Opened(flow.clone());
+        let (applied, saved) = (owners(&applied), owners(&saved));
         assert!(kernel_record(&mut open, &opened, &applied, &saved, 1).is_none());
         // Applied: both say `new-key` now.
         let closed = Event::Closed(flow);
         assert!(kernel_record(&mut open, &closed, &saved, &saved, 2).is_none());
+    }
+
+    /// A Tailscale peer's node and what the collector makes of it.
+    fn tailnet_owners(nodes: &[(u64, u64, &str, [u8; 4])]) -> Owners {
+        let mut config = parallax_core::testing::canonical_config();
+        config.server.logs.level = LogLevel::Detailed;
+        config.peers.push(parallax_core::testing::tailscale_peer(
+            "sister-tailnet",
+            "sister",
+            &["family"],
+        ));
+        let tailnet: Tailnet = nodes
+            .iter()
+            .map(|&(node, user_id, user, address)| {
+                let member = Member {
+                    user_id,
+                    user: user.into(),
+                    address: address.into(),
+                };
+                (node, member)
+            })
+            .collect();
+        Owners {
+            config: Arc::new(config),
+            tailnet: Some(Arc::new(tailnet)),
+        }
+    }
+
+    fn flow_from(src: [u8; 4]) -> Event {
+        Event::Opened(logging::Flow {
+            id: 7,
+            protocol: 6,
+            src: src.into(),
+            dst: "198.18.1.5".parse().unwrap(),
+            answered_by: "192.168.1.5".parse().unwrap(),
+            port: Some(443),
+            mark: parallax_core::generate::firewall::FLOW_MARK,
+            bytes: None,
+        })
+    }
+
+    /// A node's address is logged under its user's peer only while the
+    /// applied and the saved answer agree it's the same node of the same
+    /// user at the same Headscale.
+    #[test]
+    fn a_tailscale_node_is_logged_only_while_both_answers_agree() {
+        let phone = [100, 64, 0, 1];
+        let applied = tailnet_owners(&[(1, 4, "sister", phone)]);
+        let mut open = logging::OpenFlows::default();
+        let r = kernel_record(&mut open, &flow_from(phone), &applied, &applied, 1).unwrap();
+        assert_eq!(r.peer, "sister-tailnet");
+        assert_eq!(r.source, Ipv4Addr::from(phone));
+        assert_eq!(r.grants, "family");
+
+        // Headscale now gives the address to another node, or the same
+        // node to another user of the same name, or the same node is on
+        // another Headscale: nothing until that's applied.
+        let other_node = tailnet_owners(&[(2, 4, "sister", phone)]);
+        let other_user = tailnet_owners(&[(1, 5, "sister", phone)]);
+        let mut elsewhere = tailnet_owners(&[(1, 4, "sister", phone)]);
+        Arc::make_mut(&mut elsewhere.config)
+            .server
+            .headscale
+            .server_url = "https://other.example.test".into();
+        for saved in [&other_node, &other_user, &elsewhere] {
+            let mut open = logging::OpenFlows::default();
+            assert!(kernel_record(&mut open, &flow_from(phone), &applied, saved, 1).is_none());
+        }
+        // The node is gone from Headscale.
+        let gone = tailnet_owners(&[]);
+        assert!(kernel_record(&mut open, &flow_from(phone), &applied, &gone, 1).is_none());
+
+        // The taps want the same nodes.
+        let clients = logging::level_clients(&applied.config, applied.tailnet(), LogLevel::Blocked);
+        assert_eq!(
+            clients.get(&Ipv4Addr::from(phone)).map(|l| l.peer.as_str()),
+            Some("sister-tailnet")
+        );
+        assert_eq!(agreed_clients(clients.clone(), &applied, &applied), clients);
+        let moved = agreed_clients(clients, &applied, &other_node);
+        assert!(!moved.contains_key(&Ipv4Addr::from(phone)));
+        assert!(!moved.is_empty(), "the WireGuard peers stay");
+    }
+
+    /// Nodes of a user no peer names, nodes of a user whose name two
+    /// Headscale users share, and an address two nodes report are
+    /// nobody's.
+    #[test]
+    fn a_node_nobody_can_be_sure_of_is_nobody_s() {
+        let mut open = logging::OpenFlows::default();
+        let mut check = |nodes: &[(u64, u64, &str, [u8; 4])]| {
+            let owners = tailnet_owners(nodes);
+            kernel_record(&mut open, &flow_from([100, 64, 0, 1]), &owners, &owners, 1)
+        };
+        assert!(check(&[(1, 9, "stranger", [100, 64, 0, 1])]).is_none());
+        assert!(check(&[
+            (1, 4, "sister", [100, 64, 0, 1]),
+            (2, 5, "sister", [100, 64, 0, 2]),
+        ])
+        .is_none());
+        assert!(check(&[
+            (1, 4, "sister", [100, 64, 0, 1]),
+            (2, 4, "sister", [100, 64, 0, 1]),
+        ])
+        .is_none());
+        assert!(check(&[(1, 4, "sister", [100, 64, 0, 1])]).is_some());
     }
 
     fn record(n: u64) -> logging::Record {
