@@ -79,6 +79,9 @@ pub struct Options {
     pub out: PathBuf,
     /// The subnet router's `tailscaled`.
     pub tailscale_socket: String,
+    /// Where Headscale's DNS settings go, for Parallax's Headscale image to
+    /// load (ADR 0017). Unset: nowhere (`parallax headscale dns` prints them).
+    pub headscale_env: Option<PathBuf>,
     /// Between checks for drift and a new day.
     pub reconcile_every: Duration,
 }
@@ -149,6 +152,16 @@ struct View {
     /// The answer the last apply that worked went with: who its Tailscale
     /// peers' nodes are, as `applied` is who its WireGuard peers are.
     applied_tailnet: Option<Arc<Tailnet>>,
+    /// What Headscale should have, from the last apply that worked: its
+    /// policy follows the firewall, never ahead of it.
+    headscale: Option<Arc<HeadscaleWanted>>,
+}
+
+/// Headscale's policy and DNS settings (ADR 0017).
+#[derive(Debug, PartialEq, Eq)]
+struct HeadscaleWanted {
+    policy: String,
+    dns: String,
 }
 
 impl View {
@@ -312,6 +325,7 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
     let refresher = tokio::spawn(refresh_public_ip(tx.clone(), views.clone()));
     let names = tokio::spawn(refresh_names(tx.clone(), views.clone()));
     let tailnet = tokio::spawn(refresh_tailnet(tx.clone(), views.clone()));
+    let keeping = tokio::spawn(keep_headscale(views.clone(), opts.headscale_env.clone()));
     let (stop_router, router_stop) = watch::channel(false);
     let router = tokio::spawn(keep_router(
         views.clone(),
@@ -349,6 +363,7 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
     refresher.abort();
     names.abort();
     tailnet.abort();
+    keeping.abort();
     // Before teardown removes the firewall: the router stops routing first.
     // Until it's known to have, the firewall stays, as after a crash (#75).
     let _ = stop_router.send(true);
@@ -867,6 +882,98 @@ async fn refresh_tailnet(tx: mpsc::UnboundedSender<Msg>, mut views: Views) {
             if tx.send(Msg::Tailnet(asked, found)).is_err() {
                 return;
             }
+        }
+    }
+}
+
+/// Keep Headscale's policy and DNS settings as the last apply that worked
+/// made them (ADR 0017), every [`TAILNET_EVERY`] (so a hand edit is put
+/// back) and after each apply that changes them. The policy is written over
+/// an empty one or Parallax's own only. Without Tailscale peers Headscale
+/// may not be there at all: it's asked once per configuration then, quietly,
+/// so the peers' grants go once the last one is removed. Problems are
+/// logged once.
+async fn keep_headscale(mut views: Views, env_file: Option<PathBuf>) {
+    let mut every = tokio::time::interval(TAILNET_EVERY);
+    every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut said: Option<String> = None;
+    let mut env_said: Option<String> = None;
+    let mut quietly_asked: Option<Arc<Config>> = None;
+    loop {
+        tokio::select! {
+            _ = every.tick() => {}
+            changed = views.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+        let now = views
+            .borrow()
+            .as_ref()
+            .and_then(|v| Some((Arc::clone(&v.config), Arc::clone(v.headscale.as_ref()?))));
+        let Some((config, wanted)) = now else {
+            continue;
+        };
+        if let Some(path) = &env_file {
+            let note = match crate::write_if_changed(path, &wanted.dns) {
+                Ok(true) => {
+                    log(format!(
+                        "headscale: wrote its DNS settings to {} (Headscale restarts to load them)",
+                        path.display()
+                    ));
+                    None
+                }
+                Ok(false) => None,
+                Err(e) => Some(format!(
+                    "warning: headscale: could not write its DNS settings to {}: {e}",
+                    path.display()
+                )),
+            };
+            if note != env_said {
+                note.iter().for_each(warn);
+                env_said = note;
+            }
+        }
+        let needed = headscale::needed(&config);
+        if !needed {
+            if quietly_asked
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &config))
+            {
+                continue;
+            }
+            quietly_asked = Some(Arc::clone(&config));
+        }
+        let kept = tokio::task::spawn_blocking({
+            let config = Arc::clone(&config);
+            move || crate::keep_policy(&config, &wanted.policy, false)
+        })
+        .await;
+        let Ok(kept) = kept else {
+            continue;
+        };
+        let note = match kept {
+            Ok(headscale::PolicyState::Written) => {
+                log("headscale: wrote its policy");
+                None
+            }
+            Ok(headscale::PolicyState::InPlace) => None,
+            Ok(headscale::PolicyState::NotOurs) => Some(
+                "warning: headscale: it has a policy Parallax didn't write, so Tailscale devices aren't limited to their grants there: see it with `parallax headscale policy`, replace it with `parallax headscale policy --take-over`".to_string(),
+            ),
+            Err(e) => Some(format!("warning: headscale: could not keep its policy: {e}")),
+        };
+        if !needed {
+            continue;
+        }
+        if note != said {
+            match &note {
+                Some(note) => warn(note),
+                None if said.is_some() => log("headscale: policy in place"),
+                None => {}
+            }
+            said = note;
         }
     }
 }
@@ -1483,6 +1590,7 @@ impl Engine {
                 // Asked before the first apply.
                 tailnet: None,
                 applied_tailnet: None,
+                headscale: None,
             },
             publish,
             out,
@@ -1651,6 +1759,7 @@ impl Engine {
         let (served, dns_served) = (&mut self.proxy_routes, &mut self.dns_routes);
         let (confirmed, dns_confirmed) = (&mut self.proxy_confirmed, &mut self.dns_confirmed);
         let holders = &self.holders;
+        let mut headscale = None;
         let applied = crate::apply_config(
             &self.view.config,
             &self.out,
@@ -1678,6 +1787,10 @@ impl Engine {
                     &new_dns,
                 )?;
                 made = Some((new, new_dns, new_holders, checked));
+                headscale = Some(HeadscaleWanted {
+                    policy: generate::headscale::policy(model),
+                    dns: generate::headscale::dns_env(model),
+                });
                 Ok(())
             },
         );
@@ -1717,6 +1830,12 @@ impl Engine {
                 // What the activity log attributes by from now on.
                 self.view.applied = Some(Arc::clone(&self.view.config));
                 self.view.applied_tailnet = self.view.tailnet.clone();
+                // An equal one stays the same `Arc`: Headscale isn't asked again.
+                if let Some(wanted) = headscale {
+                    if self.view.headscale.as_deref() != Some(&wanted) {
+                        self.view.headscale = Some(Arc::new(wanted));
+                    }
+                }
                 if !failed.is_empty() {
                     let e: Vec<String> = failed.iter().map(|e| format!("{e:#}")).collect();
                     let e = e.join("; ");

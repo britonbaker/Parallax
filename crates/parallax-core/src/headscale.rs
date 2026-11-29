@@ -665,6 +665,175 @@ pub fn check(config: &Config, api: &dyn HeadscaleApi) -> Check {
     }
 }
 
+/// `parallax doctor`: whether Headscale has the policy Parallax gives it
+/// (ADR 0017). Only asked while a peer is on Tailscale; only warns.
+pub fn check_policy(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
+    let config = model.config();
+    let server = &config.server.headscale;
+    let outcome = if !needed(config) {
+        Outcome::Ok("not asked: no peer is on Tailscale".into())
+    } else {
+        let wanted = crate::generate::headscale::policy(model);
+        match policy(server, api) {
+            Err(e) => Outcome::Warn(e.to_string()),
+            Ok(live) if live == wanted => Outcome::Ok(format!(
+                "Headscale at {} has Parallax's policy",
+                server.server_url
+            )),
+            // What names resolved to here may lag the daemon's.
+            Ok(live) if policy_is_ours(&live) && !live.trim().is_empty() => Outcome::Ok(format!(
+                "Headscale at {} has a policy Parallax wrote; the daemon keeps it current",
+                server.server_url
+            )),
+            Ok(live) if policy_is_ours(&live) => Outcome::Warn(format!(
+                "Headscale at {} has no policy yet, so every Tailscale device reaches every other: the daemon writes Parallax's within {POLL_SECONDS} seconds of starting",
+                server.server_url
+            )),
+            Ok(_) => Outcome::Warn(format!(
+                "Headscale at {} has a policy Parallax didn't write, so Tailscale devices aren't limited to their grants there; `parallax headscale policy --take-over` replaces it",
+                server.server_url
+            )),
+        }
+    };
+    Check {
+        name: "headscale policy".into(),
+        outcome,
+    }
+}
+
+/// Headscale's DNS settings for Tailscale devices, as its running
+/// configuration has them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DnsSettings {
+    pub override_local_dns: bool,
+    pub global: Vec<String>,
+    pub split: BTreeMap<String, Vec<String>>,
+}
+
+impl DnsSettings {
+    /// What `server.headscale.dns` asks for; `None` for `none`.
+    pub fn wanted(model: &crate::Model<'_>) -> Option<DnsSettings> {
+        let shim = model.shim_address().to_string();
+        match model.server().headscale.dns {
+            crate::model::DnsMode::Split => Some(DnsSettings {
+                override_local_dns: false,
+                global: Vec::new(),
+                split: model
+                    .zones()
+                    .into_iter()
+                    .map(|(z, _)| (z.to_string(), vec![shim.clone()]))
+                    .collect(),
+            }),
+            crate::model::DnsMode::TunnelWide => Some(DnsSettings {
+                override_local_dns: true,
+                global: vec![shim],
+                split: BTreeMap::new(),
+            }),
+            crate::model::DnsMode::None => None,
+        }
+    }
+
+    /// The `dns` section of the YAML `GET /api/v1/config` returns. That's
+    /// Headscale's own rendering, two spaces an indent, so only that shape
+    /// is read: `key: value`, `key: []`/`{}`, and `- item` lists.
+    pub fn from_config(yaml: &str) -> Option<DnsSettings> {
+        let mut out = DnsSettings::default();
+        let mut in_dns = false;
+        // The key above the current line, by indent: dns > nameservers > ...
+        let mut path: Vec<(usize, String)> = Vec::new();
+        let mut seen = false;
+        for line in yaml.lines() {
+            let text = line.trim_end();
+            let content = text.trim_start();
+            if content.is_empty() || content.starts_with('#') {
+                continue;
+            }
+            let indent = text.len() - content.len();
+            if indent == 0 {
+                in_dns = content == "dns:";
+                seen |= in_dns;
+                path.clear();
+                continue;
+            }
+            if !in_dns {
+                continue;
+            }
+            while path.last().is_some_and(|(i, _)| *i >= indent) {
+                path.pop();
+            }
+            let unquote = |s: &str| s.trim().trim_matches('"').trim_matches('\'').to_string();
+            let keys: Vec<&str> = path.iter().map(|(_, k)| k.as_str()).collect();
+            if let Some(item) = content.strip_prefix("- ") {
+                match keys.as_slice() {
+                    ["nameservers", "global"] => out.global.push(unquote(item)),
+                    ["nameservers", "split", zone] => out
+                        .split
+                        .entry((*zone).to_string())
+                        .or_default()
+                        .push(unquote(item)),
+                    _ => {}
+                }
+                continue;
+            }
+            let Some((key, value)) = content.split_once(':') else {
+                continue;
+            };
+            let (key, value) = (unquote(key), value.trim());
+            match (keys.as_slice(), key.as_str()) {
+                ([], "override_local_dns") => out.override_local_dns = value == "true",
+                (["nameservers", "split"], zone) => {
+                    out.split.entry(zone.to_string()).or_default();
+                }
+                _ => {}
+            }
+            if value.is_empty() {
+                path.push((indent, key));
+            }
+        }
+        seen.then_some(out)
+    }
+}
+
+/// `parallax doctor`: whether Headscale tells Tailscale devices to ask
+/// Parallax's DNS server, as `server.headscale.dns` says (ADR 0017). Only
+/// asked while a peer is on Tailscale; only warns.
+pub fn check_dns(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
+    let config = model.config();
+    let server = &config.server.headscale;
+    let fix = "Parallax's Headscale image loads them from the daemon (PARALLAX_HEADSCALE_ENV); give any other Headscale the variables `parallax headscale dns` prints, in its environment, and restart it";
+    let outcome = match DnsSettings::wanted(model) {
+        _ if !needed(config) => Outcome::Ok("not asked: no peer is on Tailscale".into()),
+        None => Outcome::Ok("server.headscale.dns is none: Headscale's own settings apply".into()),
+        Some(wanted) => {
+            const PATH: &str = "/api/v1/config?docs=false";
+            match get(server, api, PATH).map(|yaml| DnsSettings::from_config(&yaml)) {
+                Err(e) => Outcome::Warn(e.to_string()),
+                Ok(None) => Outcome::Warn(format!(
+                    "Headscale at {} answered {PATH} without a dns section",
+                    server.server_url
+                )),
+                Ok(Some(live)) if live == wanted => Outcome::Ok(format!(
+                    "Headscale at {} sends Tailscale devices to Parallax's DNS server ({})",
+                    server.server_url,
+                    config.server.headscale.dns.as_str()
+                )),
+                Ok(Some(live)) => Outcome::Warn(format!(
+                    "Headscale at {} doesn't send Tailscale devices to Parallax's DNS server as server.headscale.dns = {} says (it has override_local_dns {}, global {:?}, split {:?}), so home names don't resolve for them: {fix}",
+                    server.server_url,
+                    config.server.headscale.dns.as_str(),
+                    live.override_local_dns,
+                    live.global,
+                    live.split
+                )),
+            }
+        }
+    };
+    Check {
+        name: "headscale dns".into(),
+        outcome,
+    }
+}
+
 /// Fields of Headscale's replies that Parallax reads. Unknown fields are
 /// ignored, unlike in the configuration: Headscale adds fields between
 /// releases, and that must not stop the gateway.
@@ -1301,5 +1470,60 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("policy.mode: database"), "{e}");
+    }
+
+    /// The dns section as `GET /api/v1/config?docs=false` renders it at the
+    /// pinned commit, between its neighbours.
+    const RUNNING: &str = "log:\n  level: info\ndns:\n  magic_dns: true\n  base_domain: ts.example.net\n  override_local_dns: false\n  nameservers:\n    global: []\n    split:\n      mydomain.com:\n        - 10.8.0.1\n      other.example:\n        - 10.8.0.1\n  search_domains: []\n  extra_records: []\nunix_socket: /var/run/headscale/headscale.sock\n";
+
+    #[test]
+    fn reads_the_running_dns_settings() {
+        let dns = DnsSettings::from_config(RUNNING).unwrap();
+        assert!(!dns.override_local_dns);
+        assert!(dns.global.is_empty());
+        assert_eq!(dns.split.len(), 2);
+        assert_eq!(dns.split["mydomain.com"], vec!["10.8.0.1".to_string()]);
+        let wide = "dns:\n  override_local_dns: true\n  nameservers:\n    global:\n      - 10.8.0.1\n    split: {}\n";
+        let dns = DnsSettings::from_config(wide).unwrap();
+        assert!(dns.override_local_dns);
+        assert_eq!(dns.global, vec!["10.8.0.1".to_string()]);
+        assert!(dns.split.is_empty());
+        assert_eq!(DnsSettings::from_config("log:\n  level: info\n"), None);
+    }
+
+    #[test]
+    fn doctor_says_when_headscale_sends_lookups_elsewhere() {
+        let config = with_user("sister");
+        let model = crate::Model::resolve(&config, crate::testing::today()).unwrap();
+        let api = FakeHeadscale::new().reply("/api/v1/config?docs=false", 200, RUNNING);
+        let check = check_dns(&model, &api);
+        // The scenario's one zone, not also other.example.
+        let Outcome::Warn(w) = check.outcome else {
+            panic!("{:?}", check.outcome)
+        };
+        assert!(w.contains("parallax headscale dns"), "{w}");
+        let only = RUNNING.replace("      other.example:\n        - 10.8.0.1\n", "");
+        let api = FakeHeadscale::new().reply("/api/v1/config?docs=false", 200, &only);
+        assert!(matches!(check_dns(&model, &api).outcome, Outcome::Ok(_)));
+    }
+
+    #[test]
+    fn doctor_warns_about_a_policy_parallax_did_not_write() {
+        let config = with_user("sister");
+        let model = crate::Model::resolve(&config, crate::testing::today()).unwrap();
+        let wanted = crate::generate::headscale::policy(&model);
+        let reply = |p: &str| serde_json::json!({ "policy": p }).to_string();
+        let api = FakeHeadscale::new().reply("/api/v1/policy", 200, &reply(&wanted));
+        assert!(matches!(check_policy(&model, &api).outcome, Outcome::Ok(_)));
+        let api = FakeHeadscale::new().reply("/api/v1/policy", 200, &reply("{}"));
+        let Outcome::Warn(w) = check_policy(&model, &api).outcome else {
+            panic!()
+        };
+        assert!(w.contains("--take-over"), "{w}");
+        let api = FakeHeadscale::new().reply("/api/v1/policy", 200, &reply(""));
+        assert!(matches!(
+            check_policy(&model, &api).outcome,
+            Outcome::Warn(_)
+        ));
     }
 }

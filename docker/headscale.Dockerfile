@@ -42,9 +42,12 @@ FROM alpine:3.24
 RUN apk add --no-cache ca-certificates \
     && mkdir -p /var/lib/headscale /var/run/headscale
 COPY --from=build /headscale /usr/local/bin/headscale
+# Loads the DNS settings Parallax writes, and restarts Headscale when they
+# change (ADR 0017); other subcommands run Headscale directly.
+COPY headscale-entrypoint.sh /usr/local/bin/parallax-headscale-entrypoint
 COPY --from=build /licenses /usr/share/licenses/headscale
 LABEL org.opencontainers.image.source=https://github.com/ninbura/Parallax \
       org.opencontainers.image.licenses=BSD-3-Clause
 VOLUME ["/var/lib/headscale"]
-ENTRYPOINT ["/usr/local/bin/headscale"]
+ENTRYPOINT ["/usr/local/bin/parallax-headscale-entrypoint"]
 CMD ["serve"]

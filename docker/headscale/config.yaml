@@ -5,8 +5,8 @@
 # and list every option with `headscale generate config`.
 #
 # Adjust server_url to the HTTPS endpoint your reverse proxy exposes. Parallax
-# reads Headscale's nodes through its API at the same URL (ADR 0014); later
-# steps manage users, pre-auth keys, the policy, DNS and route approval there.
+# reads Headscale's nodes through its API at the same URL (ADR 0014), and
+# manages users, pre-auth keys, route approval and the policy there.
 server_url: https://headscale.mydomain.com
 listen_addr: 0.0.0.0:8080
 metrics_listen_addr: 0.0.0.0:9090
@@ -42,7 +42,8 @@ database:
 log:
   format: text
   level: info
-# Parallax will generate and push the policy (step 12); keep it in the database.
+# Parallax writes the policy from its grants through the API, which needs
+# the database mode (ADR 0017). It replaces only an empty policy or its own.
 policy:
   mode: database
 dns:
@@ -50,9 +51,13 @@ dns:
   # A public domain you control, so nodes can get certificates for their
   # MagicDNS names (below). Not the domain of server_url or below it.
   base_domain: ts.mydomain.com
+  # Parallax sets the nameservers (and override_local_dns) for Tailscale
+  # devices from server.headscale.dns: it writes them as HEADSCALE_DNS_*
+  # variables, which win over this file and which this image loads,
+  # restarting Headscale when they change (ADR 0017). Another Headscale gets
+  # them from `parallax headscale dns`, in its environment.
   nameservers:
     global: []
-    # Parallax will fill split nameservers per network domain -> its DNS server.
     split: {}
   # `tailscale cert` and HTTPS `tailscale serve`: nodes get Let's Encrypt
   # certificates for their MagicDNS names, and Headscale answers the DNS-01
