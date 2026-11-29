@@ -52,7 +52,7 @@ jobs:
         with:
           name: netns-bin # not parallax-*: release.yml publishes those
           path: target/debug/parallax
-          retention-days: 1
+          retention-days: 7
           if-no-files-found: error
 
   headscale-bins:
@@ -80,7 +80,7 @@ jobs:
         with:
           name: headscale-bins # not parallax-*: release.yml publishes those
           path: ~/.cache/parallax-headscale
-          retention-days: 1
+          retention-days: 7
           if-no-files-found: error
 
   # Ubuntu confines `wg` with AppArmor (files only under /etc/wireguard);
@@ -257,12 +257,14 @@ jobs:
         run: GOBIN=~/.cache/nfpm go install github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM_VERSION
       - run: echo ~/.cache/nfpm >> "$GITHUB_PATH"
       # The licenses of the crates in the binary (about.toml), cached per
-      # Cargo.lock and template so unchanged dependencies skip the scan.
+      # manifests, lockfile and template so unchanged dependencies skip the scan.
+      # Release tags always regenerate fresh to re-run the accepted-license gate.
       - id: licenses
+        if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v4
         with:
           path: ~/.cache/licenses
-          key: licenses-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_ABOUT_VERSION }}-${{ hashFiles('Cargo.lock', 'about.toml', 'about.hbs') }}
+          key: licenses-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_ABOUT_VERSION }}-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml', 'about.toml', 'about.hbs') }}
       - id: about
         if: steps.licenses.outputs.cache-hit != 'true'
         uses: actions/cache@v4
@@ -282,7 +284,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist ~/.cache/licenses
-          if [ ! -s ~/.cache/licenses/THIRD-PARTY-LICENSES ]; then
+          if [ "${{ steps.licenses.outputs.cache-hit }}" != "true" ] || [ ! -s ~/.cache/licenses/THIRD-PARTY-LICENSES ]; then
             ~/.cache/cargo-about/cargo-about generate --locked --fail about.hbs -o ~/.cache/licenses/THIRD-PARTY-LICENSES
           fi
           cp ~/.cache/licenses/THIRD-PARTY-LICENSES dist/THIRD-PARTY-LICENSES

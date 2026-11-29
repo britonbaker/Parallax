@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Parallax integration test on Linux network namespaces. Needs root, and:
 # nft, wg, ip, dnsmasq, dig, curl, openssl, ping, python3, and the parallax
-# binary (PARALLAX=...). KEEP_LOG=<file> keeps a copy of the daemon's log.
+# binary (PARALLAX=...). KEEP_LOG=<file> keeps a copy of the daemon's log
+# (under NETNS_SUITE=parallel, <file>.<suite> for each shard).
 # NETNS_PREFIX=<prefix> names the namespaces (default: one per run, so several
 # runs can share a machine). Interfaces live inside them and keep their names.
 # NETNS_DAEMON=unit runs the daemon (and a doctor) as an unprivileged user under
@@ -134,27 +135,20 @@ WORK_IN=$([ "$MODE" = unit ] && echo /run || echo /tmp)
 # Parallel mode: copy the binaries once into $WORK_IN (so every shard hardlinks
 # them without duplicating tmpfs RAM) and run all shards side by side.
 if [ "$SUITE" = parallel ]; then
-    PWORK=$(mktemp -d "$WORK_IN/parallax-par.XXXXXX")
-    chmod 0755 "$PWORK"
-    mkdir -m 0755 "$PWORK/bin"
-    cp "$PARALLAX" "$PWORK/bin/parallax"
-    chmod 0755 "$PWORK/bin/parallax"
+    SELF=$(realpath "$0")
     SHARDS=(wg-core wg-dynamic)
-    PENV=(PARALLAX="$PWORK/bin/parallax" NETNS_DAEMON="$MODE")
+    need=$(stat -L -c %s "$PARALLAX")
     if [ -n "$HS_ON" ]; then
-        cp "$HEADSCALE" "$PWORK/bin/headscale"
-        cp "$TAILSCALED" "$PWORK/bin/tailscaled"
-        cp "$TAILSCALE" "$PWORK/bin/tailscale"
-        chmod 0755 "$PWORK/bin/headscale" "$PWORK/bin/tailscaled" "$PWORK/bin/tailscale"
-        PENV+=(HEADSCALE="$PWORK/bin/headscale" TAILSCALED="$PWORK/bin/tailscaled" TAILSCALE="$PWORK/bin/tailscale")
-        if [ -n "${PEBBLE:-}" ]; then
-            cp "$PEBBLE" "$PWORK/bin/pebble"
-            chmod 0755 "$PWORK/bin/pebble"
-            PENV+=(PEBBLE="$PWORK/bin/pebble")
-        fi
-        # Start the longest shards first so they finish together.
         SHARDS=(hs-features hs-parity wg-core wg-dynamic hs-router hs-users hs-stop hs-edge hs-host)
+        need=$((need + $(stat -L -c %s "$HEADSCALE") + $(stat -L -c %s "$TAILSCALED") + $(stat -L -c %s "$TAILSCALE")))
+        [ -z "${PEBBLE:-}" ] || need=$((need + $(stat -L -c %s "$PEBBLE")))
     fi
+    # Binaries once, plus 96 MiB working headroom per concurrent shard (fits in
+    # a 1.6 GiB /run tmpfs on 16 GiB runners while catching low-space hosts).
+    need=$((need / 1024 + ${#SHARDS[@]} * 96 * 1024))
+    free=$(df --output=avail -k "$WORK_IN" | tail -n1)
+    [ "$free" -ge "$need" ] || { echo "only $((free / 1024)) MiB free in $WORK_IN; parallel run needs about $((need / 1024)) MiB"; exit 2; }
+    PWORK=$(mktemp -d "$WORK_IN/parallax-par.XXXXXX")
     PPIDS=()
     pclean() {
         trap '' INT TERM HUP
@@ -165,16 +159,33 @@ if [ "$SUITE" = parallel ]; then
     }
     trap pclean EXIT
     trap 'exit 130' INT TERM HUP
+    chmod 0755 "$PWORK"
+    mkdir -m 0755 "$PWORK/bin"
+    cp "$PARALLAX" "$PWORK/bin/parallax"
+    chmod 0555 "$PWORK/bin/parallax"
+    PENV=(PARALLAX="$PWORK/bin/parallax" NETNS_DAEMON="$MODE" NETNS_SHARED_BIN=1)
+    if [ -n "$HS_ON" ]; then
+        cp "$HEADSCALE" "$PWORK/bin/headscale"
+        cp "$TAILSCALED" "$PWORK/bin/tailscaled"
+        cp "$TAILSCALE" "$PWORK/bin/tailscale"
+        chmod 0555 "$PWORK/bin/headscale" "$PWORK/bin/tailscaled" "$PWORK/bin/tailscale"
+        PENV+=(HEADSCALE="$PWORK/bin/headscale" TAILSCALED="$PWORK/bin/tailscaled" TAILSCALE="$PWORK/bin/tailscale")
+        if [ -n "${PEBBLE:-}" ]; then
+            cp "$PEBBLE" "$PWORK/bin/pebble"
+            chmod 0555 "$PWORK/bin/pebble"
+            PENV+=(PEBBLE="$PWORK/bin/pebble")
+        fi
+    fi
+    # Initialize /run/netns once before shards call `ip netns add` concurrently.
+    ip netns add "${PREFIX}init" && ip netns del "${PREFIX}init"
     T0=$SECONDS
     declare -A SPID=()
     for s in "${SHARDS[@]}"; do
-        (
-            st=$SECONDS
-            rc=0
-            env "${PENV[@]}" NETNS_SUITE="$s" NETNS_PREFIX="${PREFIX}${s}-" "$0" >"$PWORK/$s.log" 2>&1 || rc=$?
-            echo "$((SECONDS - st))" > "$PWORK/$s.sec"
-            exit "$rc"
-        ) &
+        SENV=("${PENV[@]}" NETNS_SUITE="$s" NETNS_PREFIX="${PREFIX}${s}-" NETNS_TIME_FILE="$PWORK/$s.sec")
+        [ -z "${KEEP_LOG:-}" ] || SENV+=(KEEP_LOG="${KEEP_LOG}.$s")
+        # Launch the shard directly (no wrapper subshell) so $! is the shard's
+        # own PID and pclean's SIGTERM runs its cleanup trap.
+        env "${SENV[@]}" "$BASH" "$SELF" >"$PWORK/$s.log" 2>&1 &
         SPID[$s]=$!
         PPIDS+=($!)
         sleep 0.2
@@ -183,6 +194,7 @@ if [ "$SUITE" = parallel ]; then
     for s in "${SHARDS[@]}"; do
         if wait "${SPID[$s]}"; then
             echo "PASS suite $s ($(cat "$PWORK/$s.sec" 2>/dev/null || echo '?')s)"
+            grep '^SKIP:' "$PWORK/$s.log" || true
         else
             echo "FAIL suite $s ($(cat "$PWORK/$s.sec" 2>/dev/null || echo '?')s)"
             FAILED+=("$s")
@@ -210,26 +222,27 @@ for ns in $NAMESPACES; do
 done
 UNIT_FILE="$(cd "$(dirname "$0")/../.." && pwd)/packaging/systemd/parallax.service"
 
-# Hardlink when the source is already on $WORK_IN's filesystem (e.g. parallel
-# mode's shared binary copy), so concurrent shards don't multiply tmpfs usage.
-copy_bin() { ln "$1" "$2" 2>/dev/null || cp "$1" "$2"; }
-bin_copy_bytes() {
-    if [ "$(stat -L -c %d "$1")" = "$(stat -L -c %d "$WORK_IN")" ]; then
-        echo 0
+# Hardlink only explicitly staged read-only binaries from `parallel` mode; in a
+# standalone run always copy so we never share inodes with caller files.
+copy_bin() {
+    if [ -n "${NETNS_SHARED_BIN:-}" ]; then
+        ln "$1" "$2" 2>/dev/null || cp "$1" "$2"
     else
-        stat -L -c %s "$1"
+        cp "$1" "$2"
     fi
 }
 
-# The run copies the binary (and Tailscale's) in when they sit on another
-# filesystem, and both are often RAM-backed tmpfs: a full one fails a case
-# halfway with "No space left on device". Say so first: any copied bytes, plus
-# 128 MiB for databases, logs and Headscale.
-need=$(bin_copy_bytes "$PARALLAX")
-[ -z "$HS_ON" ] || need=$((need + $(bin_copy_bytes "$TAILSCALE") + $(bin_copy_bytes "$TAILSCALED")))
-need=$((need / 1024 + 128 * 1024))
-free=$(df --output=avail -k "$WORK_IN" | tail -n1)
-[ "$free" -ge "$need" ] || { echo "only $((free / 1024)) MiB free in $WORK_IN; a run needs about $((need / 1024)) MiB"; exit 2; }
+# The run copies the binary (and Tailscale's) in, and both are often RAM-backed
+# tmpfs: a full one fails a case halfway with "No space left on device". Say so
+# first: the copies, and 256 MiB for databases, logs and Headscale. (Parallel
+# mode already checked the aggregate budget before launching shards.)
+if [ -z "${NETNS_SHARED_BIN:-}" ]; then
+    need=$(stat -L -c %s "$PARALLAX")
+    [ -z "$HS_ON" ] || need=$((need + $(stat -L -c %s "$TAILSCALE") + $(stat -L -c %s "$TAILSCALED")))
+    need=$((need / 1024 + 256 * 1024))
+    free=$(df --output=avail -k "$WORK_IN" | tail -n1)
+    [ "$free" -ge "$need" ] || { echo "only $((free / 1024)) MiB free in $WORK_IN; a run needs about $((need / 1024)) MiB"; exit 2; }
+fi
 WORK=$(mktemp -d "$WORK_IN/parallax-it.XXXXXX")
 PIDS=()
 UNITS=()
@@ -250,9 +263,11 @@ cleanup() {
     sleep 0.2
     for ns in "${CREATED[@]:-}"; do ip netns del "$ns" 2>/dev/null; done
     [ -n "${KEEP_LOG:-}" ] && cp "$WORK/daemon.log" "$KEEP_LOG"
+    [ -n "${NETNS_TIME_FILE:-}" ] && echo "$SECONDS" > "$NETNS_TIME_FILE"
     rm -rf "$WORK"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 
 pass() { echo "PASS: $*"; }
 fail() {
@@ -530,7 +545,10 @@ if [ "$MODE" = unit ]; then
     AS_UNIT=(systemd-run --quiet --collect -p User=nobody -p "NetworkNamespacePath=/run/netns/${PREFIX}gw"
         -p "ReadWritePaths=$WORK" -p "Environment=PATH=$WORK/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"
         "${SANDBOX[@]}")
-    chown -R nobody "$WORK"
+    # Leave executables (which may be hardlinked to parallel mode's shared
+    # root-owned copies) owned by root, never writable by `nobody`.
+    chown nobody "$WORK"
+    find "$WORK" -mindepth 1 -maxdepth 1 ! -name parallax ! -name bin -exec chown -R nobody {} +
 fi
 if [ "$MODE" = unit ] && runs wg-core; then
     # A first start from nothing: the unit's own ExecStartPre lines, in order,
@@ -1923,6 +1941,15 @@ for n in json.load(sys.stdin)["nodes"]:
 import json, sys
 print(sum(k["user"]["name"] == "parallax" for k in json.load(sys.stdin)["preAuthKeys"]))'
     }
+    offered() { # socket dir, route -> whether a peer serves it to that device
+        { inns tsc "$TAILSCALE" --socket="$HS/$1/sock" debug netmap 2>/dev/null || true; } | python3 -c '
+import json, sys
+try:
+    peers = json.load(sys.stdin).get("Peers") or []
+except ValueError:
+    sys.exit(2)
+sys.exit(0 if any(sys.argv[1] in (p.get("AllowedIPs") or []) for p in peers) else 1)' "$2"
+    }
     for _ in $(seq 60); do
         [ "$(router_routes)" = "10.8.0.1/32,198.18.1.0/24 10.8.0.1/32,198.18.1.0/24" ] && break
         sleep 0.5
@@ -2447,15 +2474,6 @@ print(" ".join(sorted(out)))'
         || { inns tsc ip route show table 52; fail "(ad) the phone has no route to its user's own LAN"; }
     ad_wait 20 eval '[ "$(phone http://192.168.77.5:9077/)" = lab-lan ]' \
         || fail "(ad) the phone did not reach a host behind its user's own subnet router"
-    offered() { # socket dir, route -> whether a peer serves it to that device
-        { inns tsc "$TAILSCALE" --socket="$HS/$1/sock" debug netmap 2>/dev/null || true; } | python3 -c '
-import json, sys
-try:
-    peers = json.load(sys.stdin).get("Peers") or []
-except ValueError:
-    sys.exit(2)
-sys.exit(0 if any(sys.argv[1] in (p.get("AllowedIPs") or []) for p in peers) else 1)' "$2"
-    }
     sleep 2
     # A control first: the outsider's netmap reads, and has its own grant's route.
     offered outsider 198.18.1.0/24 || fail "(ad) the outsider's netmap does not read or lacks its grant's route (no control)"
@@ -2511,10 +2529,8 @@ sys.exit(0 if "phone-laptop.ts.mydomain.com" in domains else 1)'
         inns gw $P doctor > "$WORK/doctor-features" 2>&1 || true
         grep -q "^ok    headscale features: .*certificates on" "$WORK/doctor-features" \
             || { cat "$WORK/doctor-features"; fail "(ad) doctor does not report certificates on"; }
-        if [ "$SUITE" = all ]; then
-            wait_router_back "(ad)"
-            phone_back "(ad)"
-        fi
+        wait_router_back "(ad)"
+        phone_back "(ad)"
     else
         echo "SKIP: (ad) tailscale cert (set PEBBLE; see tests/integration/headscale-binaries.sh)"
     fi
@@ -2529,7 +2545,12 @@ if hs_runs hs-host; then
     # as the phone's user: Parallax's firewall leaves its own tailnet traffic
     # to Tailscale's policy, IPv4 and IPv6, on a port no grant opens. Not for a
     # WireGuard peer, nor another user's device.
-    [ -S "$HS/outsider/sock" ] || ts_device tsc outsider "$HS_USER" http://10.114.0.1:18080
+    if [ ! -S "$HS/outsider/sock" ]; then
+        ts_device tsc outsider "$HS_USER" http://10.114.0.1:18080
+        # Control: prove the outsider has a live netmap and its grant's route.
+        ad_wait 40 offered outsider 198.18.1.0/24 \
+            || fail "(ad) the outsider's netmap does not read or lacks its grant's route (no control)"
+    fi
     stop_daemon "(ad)"
     inns gw tailscale --socket="$TS_SOCK" logout >/dev/null 2>&1 || fail "(ad) could not log the router out"
     stop_router
@@ -2561,17 +2582,15 @@ print(n["id"], next(a for a in n["ipAddresses"] if "." in a), next(a for a in n[
     printf 'GET / HTTP/1.0\r\n\r\n' | inns tsc timeout 5 "$TAILSCALE" --socket="$HS/outsider/sock" nc "$GWH_IP" 9097 2>/dev/null \
         | grep >/dev/null gw-tailnet && fail "(ad) another user's device reached the gateway host's Tailscale address"
     kill "$GWTS" 2>/dev/null || true
-    if [ "$SUITE" = all ]; then
-        # Parallax's own router again, for what follows, as in (ac).
-        stop_daemon "(ad)"
-        inns gw tailscale --socket="$TS_SOCK" logout >/dev/null 2>&1 || fail "(ad) could not log the host's tailscaled out"
-        stop_router
-        start_router
-        start_daemon 3600
-        wait_router_back "(ad)"
-        phone_back "(ad)"
-        hs_api DELETE "/api/v1/node/$GWH_NODE" >/dev/null || fail "(ad) could not delete the host's node"
-    fi
+    # Parallax's own router again, as in (ac): confirms recovery after host mode.
+    stop_daemon "(ad)"
+    inns gw tailscale --socket="$TS_SOCK" logout >/dev/null 2>&1 || fail "(ad) could not log the host's tailscaled out"
+    stop_router
+    start_router
+    start_daemon 3600
+    wait_router_back "(ad)"
+    phone_back "(ad)"
+    hs_api DELETE "/api/v1/node/$GWH_NODE" >/dev/null || fail "(ad) could not delete the host's node"
     pass "(ad) the gateway host's own Tailscale is reachable from its user's device over IPv4 and IPv6, not from WireGuard or another user"
 fi
 
@@ -2931,7 +2950,7 @@ PY
     inns gw ip link del wan2
     for ns in tsp tsf; do ip netns del "$PREFIX$ns"; done
     wait_policy 'desk@' out || { hs_policy; fail "(ae) the removed desktop's user stayed in the policy"; }
-    [ "$SUITE" = all ] && phone_back "(ae)"
+    phone_back "(ae)"
 
 fi
 
