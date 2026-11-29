@@ -1691,6 +1691,8 @@ assert s["BackendState"] == "Stopped", s["BackendState"]' || fail "(aa) the rest
 import json, sys
 print(sum(k["user"]["name"] == "parallax" for k in json.load(sys.stdin)["preAuthKeys"]))'
     }
+    # Read, and empty: a failed read is no proof of no routes.
+    no_routes() { local r; r=$(advertises) && [ -z "$r" ]; }
     unclean_stop "(ac)"
     stop_router
     start_router host
@@ -1699,8 +1701,8 @@ print(sum(k["user"]["name"] == "parallax" for k in json.load(sys.stdin)["preAuth
     for _ in $(seq 3); do probe_reached && { reached=1; break; }; done
     [ -n "$reached" ] || fail "(ac) the phone can't reach the probe through the host's router with no firewall (the case under test)"
     start_daemon 3600
-    for _ in $(seq 60); do [ -z "$(advertises)" ] && break; sleep 0.5; done
-    [ -z "$(advertises)" ] || { tail -20 "$WORK/daemon.log"; fail "(ac) the daemon left the routes on a router it didn't start"; }
+    for _ in $(seq 60); do no_routes && break; sleep 0.5; done
+    no_routes || { tail -20 "$WORK/daemon.log"; fail "(ac) the daemon left the routes on a router it didn't start"; }
     grep -q "took the routes away from Parallax's node" "$WORK/daemon.log" \
         || { tail -20 "$WORK/daemon.log"; fail "(ac) taking the routes away was not logged"; }
     for _ in $(seq 40); do grep -q "on a tailscaled Parallax didn't start" "$WORK/daemon.log" && break; sleep 0.25; done
@@ -1710,7 +1712,16 @@ print(sum(k["user"]["name"] == "parallax" for k in json.load(sys.stdin)["preAuth
     unclean_stop "(ac)"
     stop_router
     start_router host
-    [ -z "$(advertises)" ] || fail "(ac) the host's router came back with routes"
+    no_routes || fail "(ac) the host's router came back with routes"
+    # Back online, as it would be at boot, before the packets count.
+    for _ in $(seq 50); do
+        inns gw tailscale --socket="$TS_SOCK" status --json 2>/dev/null | grep >/dev/null '"BackendState": *"Running"' && break
+        sleep 0.2
+    done
+    inns gw tailscale --socket="$TS_SOCK" status --json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["BackendState"] == "Running", s["BackendState"]' || fail "(ac) the host's router did not come back online"
     probe_blocked || fail "(ac) the phone reaches the probe through the host's router with Parallax down"
     # Logged out, the host's own is left so: no key minted, no login.
     inns gw tailscale --socket="$TS_SOCK" logout >/dev/null 2>&1 || fail "(ac) could not log the router out"

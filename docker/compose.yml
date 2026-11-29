@@ -34,7 +34,8 @@ services:
       - tailscale-state:/var/lib/tailscale
       # This machine already on Tailscale? Use its client as the subnet
       # router instead of starting a second one (they'd clash): mount its
-      # socket's directory here and set PARALLAX_TAILSCALED below. While
+      # socket's directory here and set PARALLAX_TAILSCALED below (mounted
+      # without it, the container refuses to start). While
       # that client is logged in as your own node, Parallax never changes
       # its settings; `parallax doctor` says what to run. Parallax never logs
       # it in: after a crash it would route before Parallax's firewall. Log

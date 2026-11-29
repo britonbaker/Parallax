@@ -67,6 +67,11 @@ jobs:
             for i in $(seq 50); do tailscale --socket=/tmp/ts.sock debug prefs >/tmp/prefs 2>/dev/null && break; sleep 0.2; done
             grep -q "\"WantRunning\": false" /tmp/prefs && grep -q "\"AdvertiseRoutes\": \[\]" /tmp/prefs \
               && tailscale --socket=/tmp/ts.sock set --operator=nobody || { cat /tmp/prefs /tmp/ts.log; exit 1; }'
+      # The entrypoint tells a mounted /var/run/tailscale (the host's) from the
+      # image's own with busybox's mountpoint (#130).
+      - run: |
+          docker run --rm -v "$PWD/docker:/var/run/tailscale:ro" --entrypoint sh parallax:ci -c \
+            'mountpoint -q /var/run/tailscale && ! mountpoint -q /var/lib'
       # The Headscale image, and the configuration we ship, which it must accept.
       - run: docker build -f docker/headscale.Dockerfile -t parallax-headscale:ci docker
       - run: docker run --rm -v "$PWD/docker/headscale:/etc/headscale:ro" parallax-headscale:ci check config -f /etc/headscale/config.yaml

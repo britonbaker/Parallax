@@ -1238,10 +1238,15 @@ pub(crate) fn sync_router(
         Err(e) => return Err(e.to_string()),
     };
     let owner = match &router {
-        // A stray one too: Parallax logged it in, so it's Parallax's to
-        // withdraw at shutdown, whatever a later look can tell.
-        parallax_core::subnet_router::Router::Ours { key, .. }
-        | parallax_core::subnet_router::Router::Stray { key, .. } => Owner::Ours(key.clone()),
+        parallax_core::subnet_router::Router::Ours { key, .. } => Owner::Ours(key.clone()),
+        // A stray one is Parallax's to withdraw at shutdown until its routes
+        // are gone; then there's nothing to withdraw, and it's not Parallax's.
+        parallax_core::subnet_router::Router::Stray {
+            key,
+            withdraw: true,
+            ..
+        } if done.is_empty() => Owner::Ours(key.clone()),
+        parallax_core::subnet_router::Router::Stray { .. } => Owner::Theirs,
         parallax_core::subnet_router::Router::Theirs { .. } => Owner::Theirs,
         _ => Owner::Unknown,
     };

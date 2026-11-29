@@ -7,14 +7,15 @@
 //! firewall Parallax generates is the gate, and each network's
 //! `masquerade` decides NAT, as for WireGuard.
 //!
-//! One `tailscaled` per machine. Parallax sets one up only when it's
-//! Parallax's own (started by its unit or its image, [`own_marker`]) and
-//! logged out, or logged in as Parallax's own node (user [`USER`] on the
+//! One `tailscaled` per machine. Parallax sets one up only when Parallax
+//! started it (its unit or its image, [`own_marker`]), and it's either
+//! logged out or logged in as Parallax's own node (user [`USER`] on the
 //! configured Headscale): it logs it in with a single-use pre-auth key,
 //! keeps its settings and routes as they should be, and approves the
 //! routes. A client logged in as anyone else's node is the operator's:
 //! Parallax never changes it, and says what the operator has to run
-//! instead. A host's own `tailscaled` is never logged in (#130).
+//! instead. A host's own `tailscaled` is never logged in, and one an older
+//! Parallax logged in as its node has its routes taken away (#130).
 
 use std::fmt;
 
@@ -782,8 +783,13 @@ pub fn describe(model: &Model<'_>, router: &Router) -> std::result::Result<Strin
             "this machine's own Tailscale (node {id}) is the router, and Parallax leaves its settings to you: {}",
             todo.join("; ")
         )),
-        Router::Stray { id, .. } => Err(format!(
-            "Parallax's node {id} is on a tailscaled Parallax didn't start, which would route before Parallax's firewall after a crash; Parallax took its routes away and doesn't use it. Log it out (`tailscale logout`) and use Parallax's own (parallax-tailscaled.service, or the image's), or log it in as your own node"
+        Router::Stray { id, withdraw, .. } => Err(format!(
+            "Parallax's node {id} is on a tailscaled Parallax didn't start, which would route before Parallax's firewall after a crash; {}. Log it out (`tailscale logout`) and use Parallax's own (parallax-tailscaled.service, or the image's), or log it in as your own node",
+            if *withdraw {
+                "it still advertises routes, which the daemon takes away"
+            } else {
+                "it advertises nothing, and Parallax doesn't use it"
+            }
         )),
         Router::Elsewhere(why) | Router::Waiting(why) => Err(why.clone()),
     }
@@ -1398,6 +1404,8 @@ mod tests {
             panic!("a stray router reads as fine");
         };
         assert!(why.contains("tailscale logout"), "{why}");
+        // Not "taken away" before it is.
+        assert!(why.contains("still advertises routes"), "{why}");
         // Expired, it isn't logged in again either.
         let expired = Client {
             own: false,

@@ -603,7 +603,9 @@ every 30 seconds and after each saved change, through the `tailscale` CLI
 `subnet_router::own_marker` next to its socket), it gets logged in as
 `subnet_router_node` under the Headscale user `parallax` with a single-use
 pre-auth key. A host's own `tailscaled` is never logged in: it starts on the
-routes it saved, before Parallax's firewall (#130). As Parallax's own node, it's kept advertising exactly
+routes it saved, before Parallax's firewall (#130). One an older Parallax
+logged in as its node has its routes taken away and is used no more. On
+Parallax's own `tailscaled`, as Parallax's own node, it's kept advertising exactly
 `subnet_router::routes` (each network's client subnet, the DNS and proxy
 addresses) with its filtering, SNAT, DNS and route acceptance off, and
 exactly those routes are approved. As anyone else's node (the machine's own

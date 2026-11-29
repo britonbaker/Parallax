@@ -97,7 +97,8 @@ operator's own Tailscale or Headscale objects (step 10, external mode).
   stops. Without it, a logged-out client stays logged out, and the operator
   is told to log it in as their own node or use Parallax's. One already
   logged in as Parallax's node (by an older Parallax) gets its routes taken
-  away and is used no more; it's still withdrawn at shutdown, as Parallax's.
+  away and is used no more; until they're gone, a stopping daemon still
+  withdraws it as Parallax's.
   This drops a host client Parallax used to take over: the operator's own
   node, the documented case, is unchanged.
 - **Native `tailscaled` runs as root, bounded:** only `CAP_NET_ADMIN` and
