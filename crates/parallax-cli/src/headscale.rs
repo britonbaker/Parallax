@@ -79,8 +79,14 @@ impl Api {
         Ok(Some(Secret::new(key)))
     }
 
-    /// `body` set: a POST of that JSON; otherwise a GET.
-    async fn ask(&self, path: &str, body: Option<&str>) -> std::result::Result<HttpReply, String> {
+    /// A GET without `body`, else a POST of it (JSON, or a policy), with
+    /// `If-Match: if_match` when given.
+    async fn ask(
+        &self,
+        path: &str,
+        body: Option<&str>,
+        if_match: Option<&str>,
+    ) -> std::result::Result<HttpReply, String> {
         let uri: Uri = format!("{}{path}", self.url).parse().map_err(|e| {
             format!(
                 "server.headscale.server_url '{}' isn't a URL: {e}",
@@ -113,6 +119,9 @@ impl Api {
             None => Request::get(uri),
         }
         .header(header::ACCEPT, "application/json");
+        if let Some(tag) = if_match {
+            request = request.header(header::IF_MATCH, tag);
+        }
         if let Some(key) = &key {
             let mut value = header::HeaderValue::try_from(format!("Bearer {}", key.expose()))
                 .map_err(|_| {
@@ -177,13 +186,18 @@ impl Api {
 impl Api {
     /// Blocks. Runs on a thread and runtime of its own, so it works from
     /// anywhere, inside an async runtime too (where it blocks that thread).
-    fn exchange(&self, path: &str, body: Option<&str>) -> Result<HttpReply> {
+    fn exchange(
+        &self,
+        path: &str,
+        body: Option<&str>,
+        if_match: Option<&str>,
+    ) -> Result<HttpReply> {
         let run = || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| format!("starting a runtime: {e}"))?
-                .block_on(self.ask(path, body))
+                .block_on(self.ask(path, body, if_match))
         };
         let method = if body.is_some() { "POST" } else { "GET" };
         std::thread::scope(|scope| {
@@ -198,11 +212,15 @@ impl Api {
 
 impl HeadscaleApi for Api {
     fn get(&self, path: &str) -> Result<HttpReply> {
-        self.exchange(path, None)
+        self.exchange(path, None, None)
     }
 
     fn post(&self, path: &str, body: &str) -> Result<HttpReply> {
-        self.exchange(path, Some(body))
+        self.exchange(path, Some(body), None)
+    }
+
+    fn post_if_match(&self, path: &str, body: &str, etag: &str) -> Result<HttpReply> {
+        self.exchange(path, Some(body), Some(etag))
     }
 }
 
@@ -281,6 +299,32 @@ mod tests {
             "{request}"
         );
         assert!(request.ends_with(r#"{"name":"parallax"}"#), "{request}");
+    }
+
+    #[test]
+    fn a_conditional_post_sends_if_match() {
+        let dir = scratch("post-if-match");
+        let key_file = dir.join("headscale-api.key");
+        std::fs::write(&key_file, "hskey-api-test\n").unwrap();
+        let (url, request) = serve_once(
+            "HTTP/1.1 412 Precondition Failed\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+        let reply = api(&url, key_file)
+            .post_if_match("/api/v2/tailnet/-/acl", "{}", "\"ts-default\"")
+            .unwrap();
+        let request = request.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(reply.status, 412);
+        assert!(
+            request.starts_with("POST /api/v2/tailnet/-/acl HTTP/1.1"),
+            "{request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("if-match: \"ts-default\"\r\n"),
+            "{request}"
+        );
     }
 
     #[test]

@@ -64,7 +64,7 @@ the node id copied from Headscale.
   leaving aren't records yet: that would need Headscale's answer kept
   across restarts, which ADR 0014 doesn't do.
 - What Tailscale devices reach of each other directly is still Headscale's
-  own policy; step 12 generates it from the grants.
+  own policy; step 12 generates it from the grants (ADR 0017).
 
 ## Alternatives
 

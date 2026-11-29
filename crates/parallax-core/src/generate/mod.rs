@@ -4,6 +4,7 @@
 pub mod client;
 pub mod dns;
 pub mod firewall;
+pub mod headscale;
 pub mod nginx;
 pub mod proxy;
 pub mod wg_server;
@@ -25,6 +26,8 @@ pub enum ArtifactKind {
     NginxSnippet,
     ProxyRoutes,
     ClientConfig,
+    HeadscalePolicy,
+    HeadscaleDns,
 }
 
 /// One generated file, addressed relative to the output directory.

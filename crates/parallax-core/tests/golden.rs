@@ -549,6 +549,19 @@ fn every_device_of_a_headscale_user_gets_its_peers_grants() {
     check_golden("variants/tailscale-users.nft", &tier_names(&fw.contents));
     let dns = bundle.of_kind(ArtifactKind::DnsRoutes).next().unwrap();
     check_golden("variants/tailscale-users-dns.toml", &dns.contents);
+    let policy = bundle
+        .of_kind(ArtifactKind::HeadscalePolicy)
+        .next()
+        .unwrap();
+    check_golden("variants/tailscale-users-policy.hujson", &policy.contents);
+    // Users, never addresses: a device logging in needs no new policy.
+    assert!(!policy.contents.contains("100.64."), "{}", policy.contents);
+    assert!(
+        policy.contents.contains("\"grandma@\""),
+        "{}",
+        policy.contents
+    );
+    assert!(!policy.contents.contains("stranger"), "{}", policy.contents);
     for text in [&fw.contents, &dns.contents] {
         assert!(text.contains("100.64.0.1"), "{text}");
         assert!(text.contains("100.64.0.2"), "{text}");

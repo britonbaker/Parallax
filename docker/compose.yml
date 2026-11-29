@@ -32,6 +32,9 @@ services:
       # are easy to copy elsewhere. Best on another disk. docs/backup.md.
       - ./backups:/var/lib/parallax/backups
       - tailscale-state:/var/lib/tailscale
+      # Headscale's DNS settings for Tailscale devices, which Parallax writes
+      # and the headscale container loads (ADR 0017).
+      - headscale-dns:/var/lib/parallax-headscale
       # This machine already on Tailscale? Use its client as the subnet
       # router instead of starting a second one (they'd clash): mount its
       # socket's directory here and set PARALLAX_TAILSCALED below (mounted
@@ -48,6 +51,7 @@ services:
       PARALLAX_CONFIG: /etc/parallax/parallax.toml
       PARALLAX_DB: /var/lib/parallax/parallax.db
       PARALLAX_OUT: /var/lib/parallax
+      PARALLAX_HEADSCALE_ENV: /var/lib/parallax-headscale/dns.env
     depends_on:
       - headscale
 
@@ -63,6 +67,9 @@ services:
     volumes:
       - ./headscale:/etc/headscale       # config.yaml (see headscale/config.yaml)
       - headscale-data:/var/lib/headscale
+      # Parallax's DNS settings for Tailscale devices: loaded at start, and
+      # Headscale restarts when they change.
+      - headscale-dns:/var/lib/parallax-headscale:ro
     ports:
       - "8080:8080"      # control plane (put behind TLS; server_url must be https)
       - "3478:3478/udp"  # embedded DERP STUN (derp = "embedded")
@@ -72,3 +79,4 @@ volumes:
   parallax-state:
   tailscale-state:
   headscale-data:
+  headscale-dns:
