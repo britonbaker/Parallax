@@ -1,0 +1,51 @@
+[package]
+name = "parallax-gui"
+description = "Parallax built-in Dioxus 0.7 fullstack web GUI (SSR + embedded WASM + Tailwind CSS)"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["server"]
+server = [
+    "dep:axum",
+    "dep:dioxus-ssr",
+    "dep:parallax-core",
+    "dep:parallax-store",
+    "dep:tokio",
+]
+web = [
+    "dep:dioxus-web",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:js-sys",
+    "dep:web-sys",
+]
+
+[dependencies]
+dioxus.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# Server-only (Axum + Dioxus SSR + daemon state)
+axum = { workspace = true, optional = true }
+dioxus-ssr = { workspace = true, optional = true }
+parallax-core = { path = "../parallax-core", optional = true }
+parallax-store = { path = "../parallax-store", optional = true }
+tokio = { workspace = true, optional = true }
+
+# Browser WASM client-only
+dioxus-web = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true }
+
+[dev-dependencies]
+tower-service.workspace = true
+http-body-util.workspace = true
+
+[lints]
+workspace = true

@@ -108,6 +108,14 @@ path = "/var/lib/parallax/logs.db"
 keep = "30d"
 max_size = "1GiB"
 
+[server.gui]
+# Built-in Dioxus web GUI (docs/adr/0019-web-gui.md). Defaults to localhost on
+# port 20568 (0x5058, "PX") for an operator's reverse proxy. Binding a LAN
+# address or 0.0.0.0 keeps tunnel peers out unless their grants include `gui`.
+enabled = true
+listen = "127.0.0.1"
+port = 20568
+
 # A physical network the gateway reaches. `mapped_to` is the collision-free
 # prefix clients see; host bits are preserved (192.168.1.5 -> 198.18.1.5).
 # 198.18.0.0/15 is reserved for benchmarking (RFC 2544), so no home or office

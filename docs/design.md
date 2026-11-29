@@ -15,6 +15,7 @@ crates/parallax-core/           pure library, no I/O of its own
                                 template-era TOML
   src/tier.rs                   peers with the same grants form a tier
   src/grants.rs                 changing grants and who has them (CLI, later GUI)
+  src/gui.rs                    read-only peer access summary and topology graph view models
   src/headscale.rs              Headscale's users and nodes, read through its API (ADR 0014);
                                 keeping its policy (ADR 0017)
   src/secret.rs                 PublicKey / PrivateKey / PresharedKey / Secret (Debug-redacted)
@@ -36,12 +37,15 @@ crates/parallax-store/          the database (Turso, SQLite's file format): Conf
 crates/parallax-core/src/reconcile.rs   the daemon's apply triggers, drift listing, teardown
 crates/parallax-proxy/          the HTTPS proxy (a task in the daemon)
 crates/parallax-dns/            the DNS server (a task in the daemon)
+crates/parallax-gui/            embedded web GUI (Axum + Dioxus SSR + Tailwind CSS, ADR 0019)
+crates/parallax-gui-web/        WebAssembly browser client bundled into parallax-gui
 crates/parallax-cli/            `parallax` binary (daemon, status, validate, plan,
                                 generate, apply, keygen, config import/export/edit,
-                                backup, grant, peer add/remove/show/grants,
+                                backup, grant, gui password, peer add/remove/show/grants,
                                 export, doctor);
                                 src/daemon.rs and src/protocol.rs: the daemon and
                                 its socket protocol
+dev/build-gui-assets.sh         builds Tailwind CSS + wasm-bindgen bundle (no Node/npm)
 docker/                         Dockerfile, entrypoint, compose (parallax + headscale)
 packaging/                      the native install (ADR 0013, docs/native.md): the
                                 systemd unit, sysusers.d, tmpfiles.d, modules-load.d,

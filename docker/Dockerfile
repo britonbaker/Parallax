@@ -8,11 +8,15 @@
 
 # Keep in sync with rust-toolchain.toml.
 FROM rust:1.100.0-alpine AS build
-RUN apk add --no-cache musl-dev
+RUN apk add --no-cache musl-dev curl bash \
+    && rustup target add wasm32-unknown-unknown
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release -p parallax-cli && strip target/release/parallax
+COPY dev/build-gui-assets.sh ./dev/build-gui-assets.sh
+RUN ./dev/build-gui-assets.sh \
+    && PARALLAX_GUI_REQUIRE_BUNDLE=1 cargo build --release -p parallax-cli \
+    && strip target/release/parallax
 
 FROM alpine:3.24 AS runtime
 # wireguard-tools: wg/wg-quick; nftables: nft; iptables+ipset: fallback backend;

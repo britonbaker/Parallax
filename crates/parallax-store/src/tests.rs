@@ -51,6 +51,11 @@ pub(crate) fn everything_config() -> Config {
     c.server.wan_interface = Some("eth1".into());
     c.server.dns.listen = Some(Ipv4Addr::new(10, 8, 0, 1));
     c.server.proxy.listen = Some(Ipv4Addr::new(10, 8, 0, 1));
+    c.server.gui = GuiServer {
+        enabled: false,
+        listen: Ipv4Addr::new(192, 168, 1, 2),
+        port: 20569,
+    };
     c.server.firewall.backend = FirewallBackend::IptablesNft;
     c.server.headscale.derp = DerpMode::Tailscale;
     c.server.backup = BackupServer {
@@ -117,6 +122,7 @@ pub(crate) fn everything_config() -> Config {
         },
         Rule::Internet,
         Rule::PublicDns,
+        Rule::Gui,
     ];
     c.grants.push(Grant {
         name: "public".into(),

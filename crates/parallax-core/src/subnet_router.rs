@@ -50,6 +50,12 @@ pub fn needed(config: &Config) -> bool {
 /// the DNS server's and the proxy's addresses. Sorted, nothing inside
 /// another.
 pub fn routes(model: &Model<'_>) -> Vec<Ipv4Net> {
+    let gui_route = model
+        .tiers()
+        .iter()
+        .any(|t| t.has(&crate::model::Rule::Gui))
+        .then(|| model.gui_client_address().map(Ipv4Net::from))
+        .flatten();
     let mut all: Vec<Ipv4Net> = model
         .config()
         .networks
@@ -59,6 +65,7 @@ pub fn routes(model: &Model<'_>) -> Vec<Ipv4Net> {
             Ipv4Net::from(model.shim_address()),
             Ipv4Net::from(model.proxy_address()),
         ])
+        .chain(gui_route)
         .collect();
     all.sort();
     all.dedup();

@@ -25,7 +25,7 @@ use parallax_core::secret::Secret;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Result, Store, TempDir, MIGRATIONS, RUNTIME_TABLES};
+use crate::{Error, Result, Store, TempDir, CLEARED_ON_RESTORE, MIGRATIONS, RUNTIME_TABLES};
 
 /// The layout described above. A backup in a newer format is refused.
 pub const FORMAT: u32 = 1;
@@ -243,6 +243,9 @@ impl Store {
                     .await?;
             }
             for table in tables {
+                if CLEARED_ON_RESTORE.contains(&table.as_str()) {
+                    continue;
+                }
                 // A busy source is named as itself, not as this database.
                 let columns: Vec<String> = source
                     .rows(&format!("PRAGMA table_info({table})"), Vec::new())

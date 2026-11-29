@@ -201,6 +201,11 @@ enum Command {
         #[command(subcommand)]
         command: LogCommand,
     },
+    /// Built-in web GUI administration (docs/adr/0019-web-gui.md).
+    Gui {
+        #[command(subcommand)]
+        command: GuiCommand,
+    },
     /// Ask Headscale, the Tailscale control server.
     Headscale {
         #[command(subcommand)]
@@ -352,7 +357,7 @@ enum PeerGrants {
 /// A rule on the command line: `all_networks`, `internet`, `public_dns`,
 /// `network:<name>`, `service:<name>`, `host:<address or name>[:<ports>]`
 /// with ufw-style ports (`host:nas.mydomain.com:139/tcp,445/tcp`).
-const RULE_HELP: &str = "Rules: all_networks, internet, public_dns, network:<name>, service:<name>, host:<address or name>[:<ports>] (ports like ufw: 445/tcp,137-138/udp,25565)";
+const RULE_HELP: &str = "Rules: all_networks, internet, public_dns, gui, network:<name>, service:<name>, host:<address or name>[:<ports>] (ports like ufw: 445/tcp,137-138/udp,25565)";
 
 #[derive(Subcommand)]
 enum GrantCommand {
@@ -467,6 +472,68 @@ enum LogCommand {
 
 fn parse_record_kind(s: &str) -> Result<RecordKind, String> {
     s.parse().map_err(|e: parallax_core::Error| e.to_string())
+}
+
+#[derive(Subcommand)]
+enum GuiCommand {
+    /// Set or replace the web GUI's local admin password and clear all active sessions.
+    Password {
+        /// Read the new password from stdin (one line, for scripts and automation).
+        #[arg(long)]
+        stdin: bool,
+    },
+}
+
+fn gui_command(ctx: &Ctx, command: GuiCommand) -> anyhow::Result<()> {
+    match command {
+        GuiCommand::Password { stdin } => {
+            let password = if stdin {
+                let mut line = String::new();
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .context("reading GUI password from stdin")?;
+                parallax_core::secret::Secret::new(
+                    line.trim_end_matches(&['\r', '\n'][..]).to_string(),
+                )
+            } else {
+                let first = backup::read_secret("New GUI admin password: ")?;
+                let second = backup::read_secret("Confirm GUI admin password: ")?;
+                if first != second {
+                    bail!("passwords did not match; nothing changed");
+                }
+                parallax_core::secret::Secret::new(first)
+            };
+            let password_hash = parallax_store::gui_auth::hash_password(&password)?;
+            let req = Request::GuiSetPassword {
+                password_hash: password_hash.clone(),
+            };
+            match ctx.ask(&req)? {
+                Some(Reply::Done { lines }) => {
+                    for line in lines {
+                        outln!("{line}")?;
+                    }
+                    Ok(())
+                }
+                Some(other) => Err(unexpected(other)),
+                None => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    block_on(async {
+                        let store = ctx.open_store().await?;
+                        store
+                            .gui_auth()
+                            .set_admin_password(&password_hash, now)
+                            .await?;
+                        anyhow::Ok(())
+                    })?;
+                    outln!("GUI admin password updated; active sessions cleared.")?;
+                    Ok(())
+                }
+            }
+        }
+    }
 }
 
 /// How far back `--follow` reads again each second. Feeds commit
@@ -1773,6 +1840,7 @@ fn run() -> anyhow::Result<()> {
         Command::Grant { command } => grant_command(&ctx, command)?,
         Command::Peer { command } => peer_command(&ctx, command)?,
         Command::Log { command } => log_command(&ctx, command)?,
+        Command::Gui { command } => gui_command(&ctx, command)?,
         Command::Headscale {
             command: HeadscaleCommand::Status,
         } => {

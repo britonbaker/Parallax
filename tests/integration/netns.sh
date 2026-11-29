@@ -13,7 +13,7 @@
 #   parallel     all shards concurrently on this machine, sharing one binary copy
 #   wg-core      doctor, the unit's first start, and (a) to (m)
 #   wg-names     (p), (o), (n), (q) (named hosts, public IP, lifecycle, port forwards)
-#   wg-grants    (r), (ab), (s), (t), (v) (grants, proxy port/CA, activity log, file writes)
+#   wg-grants    (r), (ab), (s), (t), (v), (af) (grants, proxy port/CA, activity log, file writes, web GUI)
 #   hs-users     (u) (Headscale users, policy, split DNS; no subnet router)
 #   hs-router    (w), (x) (subnet router, phone, logging, clean teardown)
 #   hs-stop      (aa), (ac) (unclean stop, failed first apply, host tailscaled)
@@ -1474,6 +1474,89 @@ rules = [{ kind = "host", host = "192.168.1.5", ports = ["8080/tcp"] }]\
         [ "$(stat -c %U "$WORK/backup.passphrase")" = nobody ] || fail "(v) the passphrase isn't the service's"
         pass "(v) root writes the files the service's configuration names as the service, and nowhere else"
     fi
+
+    # (af) Web GUI: embedded SSR + WASM bundle on localhost by default, session
+    # auth + CLI password reset, and explicit `gui` firewall gating when bound
+    # to a non-loopback address (even ahead of `all_networks` on gateway_address).
+    for _ in $(seq 30); do
+        [ "$(inns gw curl -sf http://127.0.0.1:20568/healthz || true)" = ok ] && break
+        sleep 0.1
+    done
+    [ "$(inns gw curl -sf http://127.0.0.1:20568/healthz || true)" = ok ] \
+        || fail "(af) GUI did not answer /healthz on 127.0.0.1:20568"
+    GUI_HTML=$(inns gw curl -sf http://127.0.0.1:20568/)
+    echo "$GUI_HTML" | grep >/dev/null 'Parallax' || fail "(af) GUI SSR HTML missing title"
+    echo "$GUI_HTML" | grep >/dev/null '/assets/boot.js' || fail "(af) GUI SSR HTML missing WASM boot script"
+    [ "$(inns gw curl -sf http://127.0.0.1:20568/assets/app.css | wc -c)" -gt 100 ] \
+        || fail "(af) bundled app.css missing or empty"
+    [ "$(inns gw curl -sf http://127.0.0.1:20568/assets/parallax_gui_web_bg.wasm | wc -c)" -gt 10000 ] \
+        || fail "(af) bundled WASM missing or empty"
+    [ "$(inns gw curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:20568/api/snapshot)" = 401 ] \
+        || fail "(af) /api/snapshot was not locked before setup"
+    inns gw curl -sf -c "$WORK/gui.cookies" -H 'content-type: application/json' \
+        -d '{"password":"initial-gui-password"}' http://127.0.0.1:20568/api/auth/setup >/dev/null \
+        || fail "(af) first-run /api/auth/setup failed"
+    SNAP=$(inns gw curl -sf -b "$WORK/gui.cookies" http://127.0.0.1:20568/api/snapshot)
+    echo "$SNAP" | grep >/dev/null '"peer_count"' || fail "(af) authenticated /api/snapshot missing peer_count"
+    echo "$SNAP" | grep >/dev/null '"topology"' || fail "(af) authenticated /api/snapshot missing topology"
+    printf 'rotated-gui-password\n' | $P gui password --stdin >/dev/null \
+        || fail "(af) parallax gui password --stdin failed"
+    [ "$(inns gw curl -s -b "$WORK/gui.cookies" -o /dev/null -w '%{http_code}' http://127.0.0.1:20568/api/snapshot)" = 401 ] \
+        || fail "(af) CLI password reset did not invalidate existing GUI session"
+    inns gw curl -sf -c "$WORK/gui2.cookies" -H 'content-type: application/json' \
+        -d '{"password":"rotated-gui-password"}' http://127.0.0.1:20568/api/auth/login >/dev/null \
+        || fail "(af) login with CLI-set password failed"
+    [ "$(inns gw curl -s -b "$WORK/gui2.cookies" -o /dev/null -w '%{http_code}' http://127.0.0.1:20568/api/snapshot)" = 200 ] \
+        || fail "(af) /api/snapshot failed after login with rotated password"
+
+    # Bind GUI on 0.0.0.0 to verify tunnel firewall gating.
+    $P config export > "$WORK/before-gui.toml" || fail "(af) config export"
+    python3 - "$WORK/before-gui.toml" "$WORK/gui-open.toml" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+lines = open(src).read().splitlines()
+out, in_gui = [], False
+for line in lines:
+    if line.startswith("["):
+        in_gui = (line.strip() == "[server.gui]")
+    if in_gui and line.startswith("listen ="):
+        out.append('listen = "0.0.0.0"')
+    else:
+        out.append(line)
+open(dst, "w").write("\n".join(out) + "\n")
+PY
+    $P config import "$WORK/gui-open.toml" >/dev/null || fail "(af) importing gui listen=0.0.0.0"
+    for _ in $(seq 30); do
+        [ "$(inns gw curl -sf http://10.8.0.1:20568/healthz || true)" = ok ] && break
+        sleep 0.1
+    done
+    [ "$(inns gw curl -sf http://10.8.0.1:20568/healthz || true)" = ok ] \
+        || fail "(af) GUI did not rebind onto 10.8.0.1:20568"
+    # Even `laptop` (`personal` with `all_networks` over gateway_address) is blocked without `gui`.
+    [ "$(curl_as $LAPTOP http://10.8.0.1:20568/healthz)" = BLOCKED ] \
+        || fail "(af) laptop reached GUI on wg0 gateway IP without gui rule"
+    [ "$(curl_as $LAPTOP http://198.18.1.1:20568/healthz)" = BLOCKED ] \
+        || fail "(af) laptop reached GUI on mapped gateway_address without gui rule"
+    [ "$(curl_as $GUEST http://10.8.0.1:20568/healthz)" = BLOCKED ] \
+        || fail "(af) guest reached GUI without gui rule"
+    [ "$(curl_as $GUEST http://198.18.1.1:20568/healthz)" = BLOCKED ] \
+        || fail "(af) guest reached GUI on mapped gateway_address without gui rule"
+
+    g grant rule add personal gui
+    [ "$(curl_as $LAPTOP http://10.8.0.1:20568/healthz)" = ok ] \
+        || fail "(af) laptop with gui rule could not reach GUI on 10.8.0.1:20568"
+    [ "$(curl_as $LAPTOP http://198.18.1.1:20568/healthz)" = ok ] \
+        || fail "(af) laptop with gui rule could not reach GUI on 198.18.1.1:20568"
+    [ "$(curl_as $GUEST http://10.8.0.1:20568/healthz)" = BLOCKED ] \
+        || fail "(af) guest reached GUI after personal got gui rule"
+    [ "$(curl_as $GUEST http://198.18.1.1:20568/healthz)" = BLOCKED ] \
+        || fail "(af) guest reached GUI on mapped gateway_address after personal got gui rule"
+
+    g grant rule remove personal gui
+    [ "$(curl_as $LAPTOP http://10.8.0.1:20568/healthz)" = BLOCKED ] \
+        || fail "(af) laptop kept GUI access after gui rule was removed"
+    $P config import "$WORK/before-gui.toml" >/dev/null || fail "(af) restoring gui listen=127.0.0.1"
+    pass "(af) web GUI serves embedded SSR+WASM, enforces session auth and CLI password reset, and gates tunnel reachability on an explicit gui rule"
 fi
 
 # (u) Tailscale peers are Headscale users: a real Headscale and nodes logged in to

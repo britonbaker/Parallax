@@ -21,6 +21,12 @@ fn reserved(config: &Config) -> BTreeSet<Ipv4Addr> {
     set.insert(config.server.wireguard.gateway_address());
     set.extend(config.server.dns.listen);
     set.extend(config.server.proxy.listen);
+    if config.server.gui.enabled
+        && !config.server.gui.listen.is_loopback()
+        && !config.server.gui.listen.is_unspecified()
+    {
+        set.insert(config.server.gui.listen);
+    }
     set
 }
 

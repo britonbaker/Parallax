@@ -572,6 +572,53 @@ pub fn build(model: &Model<'_>) -> Result<Ruleset> {
     if !log_flows.is_empty() {
         rs.rules.push(mark_flows(Chain::Input));
     }
+    // Web GUI (ADR 0019): when listening on a non-loopback address, only tiers
+    // with an explicit `gui` rule may reach its TCP port from a tunnel. Placed
+    // before `own_tailnet` (for `0.0.0.0`) and before `gateway_address` accepts
+    // so neither Tailscale's own range nor `all_networks` opens the GUI.
+    if server.gui.enabled && !server.gui.listen.is_loopback() {
+        let gui_dst = if server.gui.listen.is_unspecified() {
+            Match::Any
+        } else {
+            Match::Cidr(Ipv4Net::from(server.gui.listen))
+        };
+        for t in tiers {
+            if !t.has(&crate::model::Rule::Gui) {
+                continue;
+            }
+            for tr in &transports {
+                rs.rules.push(
+                    Rule::new(
+                        Chain::Input,
+                        Action::Accept,
+                        format!("{}/{}: web gui", t.label(), tr.kind()),
+                    )
+                    .iif(tr.ingress_interface(server))
+                    .src(tier_src(tr.as_ref(), t))
+                    .dst(gui_dst.clone())
+                    .l4(Some((Proto::Tcp, server.gui.port))),
+                );
+            }
+        }
+        if !log_denied.is_empty() {
+            rs.rules.push(
+                log_denied_rule(Chain::Input, DENIED_GATEWAY)
+                    .iifs(&ingress)
+                    .dst(gui_dst.clone())
+                    .l4(Some((Proto::Tcp, server.gui.port))),
+            );
+        }
+        rs.rules.push(
+            Rule::new(
+                Chain::Input,
+                Action::Drop,
+                "web gui requires an explicit gui rule",
+            )
+            .iifs(&ingress)
+            .dst(gui_dst)
+            .l4(Some((Proto::Tcp, server.gui.port))),
+        );
+    }
     rs.rules.push(own_tailnet(
         Rule::new(
             Chain::Input,
@@ -1758,5 +1805,68 @@ mod tests {
             .collect();
         assert_eq!(sizes, [(Proto::Tcp, 14), (Proto::Tcp, 1), (Proto::Udp, 1)]);
         assert_eq!(port_matches(None), [None]);
+    }
+
+    #[test]
+    fn gui_input_rule_requires_explicit_gui_grant_and_precedes_gateway_and_tailnet() {
+        use crate::testing::{canonical_config, today};
+
+        let mut cfg = canonical_config();
+        cfg.networks[0].gateway_address = Some(Ipv4Addr::new(192, 168, 1, 5));
+        cfg.server.gui.listen = Ipv4Addr::new(192, 168, 1, 5);
+        cfg.server.gui.port = 20568;
+        // `personal` has `all_networks` (which covers gateway_address 192.168.1.5),
+        // but NOT `gui` yet: it must be dropped on 20568 BEFORE the gateway_address accept.
+        let model = Model::resolve(&cfg, today()).unwrap();
+        let rs = build(&model).unwrap();
+        let nft = nft::render(&rs);
+        let drop_pos = nft
+            .find("web gui requires an explicit gui rule")
+            .expect("gui drop rule");
+        let gw_pos = nft
+            .find("(on the gateway host)")
+            .expect("gateway_address accept");
+        assert!(
+            drop_pos < gw_pos,
+            "gui drop must precede gateway_address:\n{nft}"
+        );
+        assert!(
+            !nft.contains(": web gui\""),
+            "no tier has gui rule yet:\n{nft}"
+        );
+
+        // Grant `gui` to `personal`: personal gets accepted before the drop, family stays dropped.
+        cfg.grants[0].rules.push(crate::model::Rule::Gui);
+        let model = Model::resolve(&cfg, today()).unwrap();
+        let rs = build(&model).unwrap();
+        let nft = nft::render(&rs);
+        let accept_pos = nft
+            .find("personal/wireguard: web gui")
+            .expect("personal gui accept");
+        let drop_pos = nft
+            .find("web gui requires an explicit gui rule")
+            .expect("gui drop");
+        assert!(accept_pos < drop_pos, "accept must precede drop:\n{nft}");
+        assert!(!nft.contains("family/wireguard: web gui"));
+
+        // Listening on 0.0.0.0 must drop GUI port before the own_tailnet 100.64.0.0/10 pass.
+        cfg.server.gui.listen = Ipv4Addr::UNSPECIFIED;
+        let model = Model::resolve(&cfg, today()).unwrap();
+        let rs = build(&model).unwrap();
+        let nft = nft::render(&rs);
+        let drop_pos = nft
+            .find("web gui requires an explicit gui rule")
+            .expect("gui drop");
+        let tailnet_pos = nft
+            .find("ip daddr 100.64.0.0/10")
+            .expect("own tailnet pass");
+        assert!(
+            drop_pos < tailnet_pos,
+            "0.0.0.0 gui drop must precede tailnet cgnat pass:\n{nft}"
+        );
+        // iptables-nft backend also renders cleanly.
+        let ipt = iptables::render(&rs);
+        assert!(ipt.contains("--dport 20568"));
+        assert!(ipt.contains("web gui requires an explicit gui rule"));
     }
 }

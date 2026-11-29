@@ -54,6 +54,7 @@ pub fn canonical_config() -> Config {
             backup: BackupServer::default(),
             public_ip: PublicIpServer::default(),
             logs: Default::default(),
+            gui: GuiServer::default(),
             wan_interface: None,
         },
         networks: vec![Network {

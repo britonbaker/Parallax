@@ -62,12 +62,17 @@ fn entries(model: &Model<'_>) -> Vec<Entry> {
         // and ports are the firewall's, which also logs what it drops.
         // A port forward on the home's public IP and the internet are
         // reached over the device's own internet, not the gateway.
-        let reached: Vec<Ipv4Net> = model
+        let mut reached: Vec<Ipv4Net> = model
             .reaches(tier)
             .iter()
             .filter(|r| matches!(r.kind, ReachKind::Lan { .. }))
             .filter_map(|r| r.client_net())
             .collect();
+        if tier.has(&crate::model::Rule::Gui) {
+            if let Some(gui_ip) = model.gui_client_address() {
+                reached.push(Ipv4Net::from(gui_ip));
+            }
+        }
         let mut labels: Vec<String> = Vec::new();
         let dst: Vec<String> = routes
             .iter()
@@ -84,6 +89,8 @@ fn entries(model: &Model<'_>) -> Vec<Entry> {
                     .find(|n| n.client_subnet().trunc() == *route)
                 {
                     labels.push(format!("network {}", n.name));
+                } else if model.gui_client_address().map(Ipv4Net::from) == Some(*route) {
+                    labels.push("web gui".into());
                 }
                 route.to_string()
             })

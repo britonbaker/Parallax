@@ -18,6 +18,7 @@
 pub mod backup;
 mod config;
 mod error;
+pub mod gui_auth;
 pub mod logs;
 mod state;
 mod tempdir;
@@ -40,11 +41,16 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0007_logs.sql"),
     include_str!("../migrations/0008_log_dns.sql"),
     include_str!("../migrations/0009_tailscale_users.sql"),
+    include_str!("../migrations/0010_gui.sql"),
 ];
 
 /// Tables holding what the daemon learned on this machine, not
 /// configuration: a restore keeps the current rows.
 const RUNTIME_TABLES: &[&str] = &["daemon_state"];
+
+/// Ephemeral session tables: cleared on restore and excluded from backup
+/// snapshots so logins never churn backup checksums or leak active tokens.
+const CLEARED_ON_RESTORE: &[&str] = &["gui_sessions"];
 
 /// The journal mode every database runs in (docs/adr/0011-mvcc.md).
 pub(crate) const MVCC: &str = "mvcc";

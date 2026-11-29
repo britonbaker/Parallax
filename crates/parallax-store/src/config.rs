@@ -164,7 +164,8 @@ impl Store {
                     public_ip_address, public_ip_encrypted_dns,
                     wireguard_peer_dns, wireguard_peer_allowed_ips, wireguard_peer_mtu,
                     wireguard_peer_persistent_keepalive, headscale_dns,
-                    logs_level, logs_path, logs_keep, logs_max_size, logs_dns
+                    logs_level, logs_path, logs_keep, logs_max_size, logs_dns,
+                    gui_enabled, gui_listen, gui_port
                  FROM server WHERE id = 1",
                 Vec::new(),
             )
@@ -243,6 +244,11 @@ impl Store {
                 keep: parse(at, "logs keep", &r.get::<String>(36)?)?,
                 max_size: parse(at, "logs max_size", &r.get::<String>(37)?)?,
                 dns: r.get(38)?,
+            },
+            gui: GuiServer {
+                enabled: r.get(39)?,
+                listen: parse(at, "gui listen", &r.get::<String>(40)?)?,
+                port: port(at, r.get(41)?)?,
             },
             wan_interface: r.get(20)?,
         }))
@@ -335,6 +341,9 @@ impl Store {
                 ("logs_keep", text(s.logs.keep)),
                 ("logs_max_size", text(s.logs.max_size)),
                 ("logs_dns", s.logs.dns.into()),
+                ("gui_enabled", s.gui.enabled.into()),
+                ("gui_listen", text(s.gui.listen)),
+                ("gui_port", s.gui.port.into()),
             ],
         )
         .await?;
@@ -534,6 +543,7 @@ impl Store {
                 "all_networks" => Rule::AllNetworks,
                 "internet" => Rule::Internet,
                 "public_dns" => Rule::PublicDns,
+                "gui" => Rule::Gui,
                 "network" => Rule::Network {
                     name: r.get::<Option<String>>(1)?.ok_or_else(missing)?,
                 },
@@ -591,6 +601,7 @@ impl Store {
                     Rule::AllNetworks => ("all_networks", null(), null(), null()),
                     Rule::Internet => ("internet", null(), null(), null()),
                     Rule::PublicDns => ("public_dns", null(), null(), null()),
+                    Rule::Gui => ("gui", null(), null(), null()),
                     Rule::Network { name } => (
                         "network",
                         lookup(networks, &at, "rule refers to unknown network", name)?.into(),
