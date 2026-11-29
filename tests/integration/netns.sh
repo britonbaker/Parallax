@@ -24,7 +24,8 @@
 #           10.99.0.5 (a private subnet the router knows but Parallax doesn't, like
 #           another VLAN)
 #   ctr     172.17.0.2, a "container" behind the gateway's Docker bridge
-#   tsc     wan0 203.0.114.2 -> gw wan1 203.0.114.1; a phone on Tailscale, for (w)
+#   tsc     wan0 203.0.114.2 -> gw wan1 203.0.114.1 (10.114.0.2 -> 10.114.0.1 to Headscale); a
+#           phone on Tailscale, for (w)
 #
 # Grants: personal (all_networks + internet, public DNS), family (the proxied
 # Immich, a service on the gateway host, two echo ports), friend (internet only),
@@ -177,6 +178,12 @@ inns net ip addr add 1.2.3.4/32 dev lo
 inns ctr ip addr add 172.17.0.2/16 dev eth0; inns ctr ip link set eth0 up
 inns ctr ip route add default via 172.17.0.1
 inns tsc ip addr add 203.0.114.2/24 dev wan0; inns tsc ip link set wan0 up
+# The phone's way to Headscale. A private address: for a public one, Tailscale
+# redials control only on port 443 within 2 minutes of its last dial, so two
+# map streams ending close together (as Parallax's router changes its routes)
+# would cut the phone off for good.
+inns gw ip addr add 10.114.0.1/24 dev wan1
+inns tsc ip addr add 10.114.0.2/24 dev wan0
 inns gw sysctl -qw net.ipv4.ip_forward=1
 
 # ---------------------------------------------------------------- certificates
@@ -1419,7 +1426,7 @@ PY
     for _ in $(seq 50); do [ -S "$HS/phone/sock" ] && break; sleep 0.1; done
     # --accept-dns=false too: the phone has no DNS of its own to set.
     printf '%s' "$PHONE_AUTH" | inns tsc timeout 30 "$TAILSCALE" --socket="$HS/phone/sock" up \
-        --login-server=http://203.0.114.1:18080 --auth-key=file:/dev/stdin --hostname=phone --accept-routes \
+        --login-server=http://10.114.0.1:18080 --auth-key=file:/dev/stdin --hostname=phone --accept-routes \
         --accept-dns=false >/dev/null 2>&1 \
         || { tail -20 "$HS/phone.log"; fail "(w) the phone did not log in"; }
     read -r PHONE PHONE_IP < <(hs_api GET /api/v1/node | python3 -c '
@@ -1507,10 +1514,6 @@ assert not json.load(sys.stdin)["AdvertiseRoutes"]' || fail "(x) the router stil
         || { hs_api GET /api/v1/node; fail "(x) the restarted daemon did not advertise the router's routes again"; }
     pass "(x) a stopping daemon withdraws its router's routes (the phone loses them); a restart advertises them again"
 
-    # (z) A stopping daemon that can't confirm its router stopped routing
-    # keeps the firewall (#119): with the router's socket hidden (a stale bind
-    # mount), and with the configuration moved to a Headscale that doesn't
-    # know the router, which still routes for the first one.
     wait_router_back() { # what for
         for _ in $(seq 120); do
             [ "$(router_routes)" = "10.8.0.1/32,198.18.1.0/24 10.8.0.1/32,198.18.1.0/24" ] \
@@ -1519,6 +1522,130 @@ assert not json.load(sys.stdin)["AdvertiseRoutes"]' || fail "(x) the router stil
         done
         hs_api GET /api/v1/node; fail "$1: the router's routes did not come back"
     }
+
+    # (aa) After an unclean stop (SIGKILL, a crash, power loss) nothing took
+    # the router's routes away (#120). A daemon whose first apply then fails
+    # withdraws them before it removes what it added; a router restarted (as
+    # at boot) comes up stopped and advertising nothing until a daemon brings
+    # it up. A host at 198.18.1.77 on the gateway stands in for an unmapped
+    # LAN's: without Parallax's firewall nothing stops the phone reaching it.
+    mkdir -p "$WORK/probe"
+    echo unfiltered > "$WORK/probe/index.html"
+    chmod -R a+rX "$WORK/probe"
+    inns gw ip link add probe0 type dummy
+    inns gw ip addr add 198.18.1.77/32 dev probe0
+    inns gw ip link set probe0 up
+    ip netns exec "${PREFIX}gw" python3 -I -m http.server --bind 198.18.1.77 9077 --directory "$WORK/probe" >/dev/null 2>&1 &
+    PROBE=$!
+    PIDS+=($PROBE)
+    for _ in $(seq 30); do inns gw curl -s -m 1 http://198.18.1.77:9077/ | grep >/dev/null unfiltered && break; sleep 0.2; done
+    probe_reached() {
+        for _ in $(seq 20); do
+            [ "$(phone http://198.18.1.77:9077/)" = unfiltered ] && return 0
+            sleep 0.5
+        done
+        return 1
+    }
+    # Every try: one timing out by chance doesn't count.
+    probe_blocked() {
+        for _ in 1 2 3; do
+            [ "$(phone http://198.18.1.77:9077/)" = BLOCKED ] || return 1
+        done
+    }
+    phone_back() { # what for
+        for _ in $(seq 60); do
+            inns tsc ip route show table 52 | grep >/dev/null '^198.18.1.0/24 dev tailscale0' && break
+            sleep 0.5
+        done
+        for _ in $(seq 20); do [ "$(phone http://198.18.1.1:9090/)" = gw-self ] && return 0; sleep 0.5; done
+        inns tsc ip route show table 52
+        inns tsc tailscale --socket="$HS/phone/sock" status || true
+        inns gw tailscale --socket="$TS_SOCK" status || true
+        hs_api GET /api/v1/node
+        tail -20 "$WORK/daemon.log"
+        echo "--- phone"; tail -40 "$HS/phone.log"; echo "--- headscale"; tail -30 "$HS/headscale.log"
+        fail "$1: phone -> the granted service with the daemon up"
+    }
+    advertises() {
+        inns gw tailscale --socket="$TS_SOCK" debug prefs | python3 -c '
+import json, sys
+print(",".join(sorted(json.load(sys.stdin)["AdvertiseRoutes"] or [])))'
+    }
+    unclean_stop() { # what for
+        local pid
+        pid=$(cat "$WORK/daemon.pid")
+        kill -KILL "$pid"
+        for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -0 "$pid" 2>/dev/null && fail "$1: the daemon did not die on SIGKILL"
+        # As after a reboot: the kernel's state is gone.
+        inns gw nft delete table inet parallax
+        inns gw ip link del wg0
+    }
+    phone_back "(aa)"
+    unclean_stop "(aa)"
+    [ "$(advertises)" = "10.8.0.1/32,198.18.1.0/24" ] || fail "(aa) the router lost its routes in an unclean stop (not the case under test)"
+    probe_reached || fail "(aa) the phone can't reach the probe through the router with no firewall (the probe is broken)"
+    # A first apply that fails partway, as in (n).
+    ip netns exec "${PREFIX}gw" python3 -c 'import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 51820)); time.sleep(60)' &
+    HOLDER=$!
+    PIDS+=($HOLDER)
+    for _ in $(seq 50); do inns gw ss -Hlun 'sport = :51820' | grep >/dev/null . && break; sleep 0.1; done
+    inns gw ss -Hlun 'sport = :51820' | grep >/dev/null . || fail "(aa) could not hold WireGuard's port"
+    if [ "$MODE" = unit ]; then
+        UNITS+=("${PREFIX}held-router")
+        held=(timeout 90 "${AS_UNIT[@]}" --unit="${PREFIX}held-router" --wait --pipe "$WORK/parallax"
+            --db "$WORK/parallax.db" --socket "$SOCK" --tailscale-socket "$TS_SOCK" daemon -o "$WORK/out")
+    else
+        held=(inns gw timeout 90 $P daemon -o "$WORK/out")
+    fi
+    status=0
+    "${held[@]}" > "$WORK/held-router.log" 2>&1 || status=$?
+    case $status in 0|124) cat "$WORK/held-router.log"; fail "(aa) the daemon started with WireGuard's port taken" ;; esac
+    kill "$HOLDER" 2>/dev/null || true
+    wait "$HOLDER" 2>/dev/null || true
+    grep -q "the first apply failed" "$WORK/held-router.log" && grep -q "subnet router: withdrew its routes" "$WORK/held-router.log" \
+        || { cat "$WORK/held-router.log"; fail "(aa) a failed first apply did not withdraw the router's routes"; }
+    # Withdrawn first, then the table it added removed.
+    withdrew=$(grep -n "subnet router: withdrew its routes" "$WORK/held-router.log" | head -n1 | cut -d: -f1)
+    removed=$(grep -n "removed table inet parallax" "$WORK/held-router.log" | head -n1 | cut -d: -f1)
+    [ -n "$removed" ] && [ "$withdrew" -lt "$removed" ] \
+        || { cat "$WORK/held-router.log"; fail "(aa) a failed first apply removed the table before it withdrew the router's routes"; }
+    [ -z "$(advertises)" ] || fail "(aa) the router still advertises routes after a failed first apply"
+    inns gw nft list table inet parallax >/dev/null 2>&1 && { cat "$WORK/held-router.log"; fail "(aa) a failed first apply left the table"; }
+    probe_blocked || fail "(aa) the phone reaches the probe after a failed first apply"
+    start_daemon 3600
+    wait_router_back "(aa)"
+    phone_back "(aa)"
+    # The reboot: the router starts again on the routes it saved.
+    unclean_stop "(aa)"
+    stop_router
+    start_router
+    for _ in $(seq 50); do
+        inns gw tailscale --socket="$TS_SOCK" status --json 2>/dev/null | grep >/dev/null '"BackendState": *"Stopped"' && break
+        sleep 0.2
+    done
+    inns gw tailscale --socket="$TS_SOCK" debug prefs | python3 -c '
+import json, sys
+p = json.load(sys.stdin)
+assert not p["WantRunning"] and not p["AdvertiseRoutes"], p' \
+        || fail "(aa) the restarted router is not stopped with no routes"
+    inns gw tailscale --socket="$TS_SOCK" status --json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+assert s["BackendState"] == "Stopped", s["BackendState"]' || fail "(aa) the restarted router is not stopped"
+    probe_blocked || fail "(aa) the phone reaches the probe through a router restarted with Parallax down"
+    start_daemon 3600
+    wait_router_back "(aa)"
+    phone_back "(aa)"
+    kill "$PROBE" 2>/dev/null || true
+    inns gw ip link del probe0
+    pass "(aa) after an unclean stop, a failed first apply withdraws the router's routes first, and a restarted router routes nothing until the daemon is back"
+
+    # (z) A stopping daemon that can't confirm its router stopped routing
+    # keeps the firewall (#119): with the router's socket hidden (a stale bind
+    # mount), and with the configuration moved to a Headscale that doesn't
+    # know the router, which still routes for the first one.
     mv "$TS_SOCK" "$TS_SOCK.hidden"
     stop_daemon "(z)"
     inns gw nft list table inet parallax >/dev/null 2>&1 && inns gw ip link show wg0 >/dev/null 2>&1 \
@@ -1566,97 +1693,6 @@ assert not json.load(sys.stdin)["AdvertiseRoutes"]' || fail "(z) the router stil
     apply "$WORK/current.toml"
     wait_router_back "(z)"
     pass "(z) a stopping daemon keeps the firewall when its router's socket is hidden, and withdraws its router after Headscale moved"
-
-    # (aa) After an unclean stop (SIGKILL, a crash, power loss) nothing took
-    # the router's routes away (#120). A daemon whose first apply then fails
-    # withdraws them before it removes what it added; a router restarted (as
-    # at boot) comes up stopped and advertising nothing until a daemon brings
-    # it up. A host at 198.18.1.77 on the gateway stands in for an unmapped
-    # LAN's: without Parallax's firewall nothing stops the phone reaching it.
-    mkdir -p "$WORK/probe"
-    echo unfiltered > "$WORK/probe/index.html"
-    chmod -R a+rX "$WORK/probe"
-    inns gw ip link add probe0 type dummy
-    inns gw ip addr add 198.18.1.77/32 dev probe0
-    inns gw ip link set probe0 up
-    ip netns exec "${PREFIX}gw" python3 -I -m http.server --bind 198.18.1.77 9077 --directory "$WORK/probe" >/dev/null 2>&1 &
-    PROBE=$!
-    PIDS+=($PROBE)
-    for _ in $(seq 30); do inns gw curl -s -m 1 http://198.18.1.77:9077/ | grep >/dev/null unfiltered && break; sleep 0.2; done
-    probe() { # what it should answer
-        local r
-        for _ in $(seq 8); do
-            r=$(phone http://198.18.1.77:9077/)
-            [ "$r" = "$1" ] && return 0
-            sleep 0.5
-        done
-        return 1
-    }
-    advertises() {
-        inns gw tailscale --socket="$TS_SOCK" debug prefs | python3 -c '
-import json, sys
-print(",".join(sorted(json.load(sys.stdin)["AdvertiseRoutes"] or [])))'
-    }
-    unclean_stop() { # what for
-        local pid
-        pid=$(cat "$WORK/daemon.pid")
-        kill -KILL "$pid"
-        for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-        kill -0 "$pid" 2>/dev/null && fail "$1: the daemon did not die on SIGKILL"
-        # As after a reboot: the kernel's state is gone.
-        inns gw nft delete table inet parallax
-        inns gw ip link del wg0
-    }
-    unclean_stop "(aa)"
-    [ "$(advertises)" = "10.8.0.1/32,198.18.1.0/24" ] || fail "(aa) the router lost its routes in an unclean stop (not the case under test)"
-    probe unfiltered || fail "(aa) the phone can't reach the probe through the router with no firewall (the probe is broken)"
-    # A first apply that fails partway, as in (n).
-    ip netns exec "${PREFIX}gw" python3 -c 'import socket, time
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 51820)); time.sleep(60)' &
-    HOLDER=$!
-    PIDS+=($HOLDER)
-    for _ in $(seq 50); do inns gw ss -Hlun 'sport = :51820' | grep >/dev/null . && break; sleep 0.1; done
-    inns gw ss -Hlun 'sport = :51820' | grep >/dev/null . || fail "(aa) could not hold WireGuard's port"
-    if [ "$MODE" = unit ]; then
-        UNITS+=("${PREFIX}held-router")
-        held=(timeout 90 "${AS_UNIT[@]}" --unit="${PREFIX}held-router" --wait --pipe "$WORK/parallax"
-            --db "$WORK/parallax.db" --socket "$SOCK" --tailscale-socket "$TS_SOCK" daemon -o "$WORK/out")
-    else
-        held=(inns gw timeout 90 $P daemon -o "$WORK/out")
-    fi
-    status=0
-    "${held[@]}" > "$WORK/held-router.log" 2>&1 || status=$?
-    case $status in 0|124) cat "$WORK/held-router.log"; fail "(aa) the daemon started with WireGuard's port taken" ;; esac
-    kill "$HOLDER" 2>/dev/null || true
-    wait "$HOLDER" 2>/dev/null || true
-    grep -q "the first apply failed" "$WORK/held-router.log" && grep -q "subnet router: withdrew its routes" "$WORK/held-router.log" \
-        || { cat "$WORK/held-router.log"; fail "(aa) a failed first apply did not withdraw the router's routes"; }
-    [ -z "$(advertises)" ] || fail "(aa) the router still advertises routes after a failed first apply"
-    inns gw nft list table inet parallax >/dev/null 2>&1 && { cat "$WORK/held-router.log"; fail "(aa) a failed first apply left the table"; }
-    probe BLOCKED || fail "(aa) the phone reaches the probe after a failed first apply"
-    start_daemon 3600
-    wait_router_back "(aa)"
-    # The reboot: the router starts again on the routes it saved.
-    unclean_stop "(aa)"
-    stop_router
-    start_router
-    for _ in $(seq 50); do
-        inns gw tailscale --socket="$TS_SOCK" status --json 2>/dev/null | grep >/dev/null '"BackendState": *"Stopped"' && break
-        sleep 0.2
-    done
-    inns gw tailscale --socket="$TS_SOCK" debug prefs | python3 -c '
-import json, sys
-p = json.load(sys.stdin)
-assert not p["WantRunning"] and not p["AdvertiseRoutes"], p' \
-        || fail "(aa) the restarted router is not stopped with no routes"
-    probe BLOCKED || fail "(aa) the phone reaches the probe through a router restarted with Parallax down"
-    start_daemon 3600
-    wait_router_back "(aa)"
-    for _ in $(seq 20); do [ "$(phone http://198.18.1.1:9090/)" = gw-self ] && break; sleep 0.5; done
-    [ "$(phone http://198.18.1.1:9090/)" = gw-self ] || fail "(aa) phone -> the granted service once the daemon is back"
-    kill "$PROBE" 2>/dev/null || true
-    inns gw ip link del probe0
-    pass "(aa) after an unclean stop, a failed first apply withdraws the router's routes first, and a restarted router routes nothing until the daemon is back"
 
     # (y) An operator's own node whose key expired, its tailscaled restarted, is
     # still theirs: no node key, but not logged out (#76). Parallax mints no key

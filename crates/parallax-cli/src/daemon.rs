@@ -1097,7 +1097,10 @@ fn engine_thread(
     // does it, once the router routes nothing (#120).
     let before = reconcile::parts_present(&engine.view.config.server, sys());
     if let Err(error) = engine.first_apply() {
-        let added = Some((Arc::clone(&engine.view.config), before));
+        // Nothing added (it failed before touching the host): nothing to
+        // take down, and the router stays as it is.
+        let now = reconcile::parts_present(&engine.view.config.server, sys());
+        let added = (now != before).then(|| (Arc::clone(&engine.view.config), before));
         let _ = ready.send(Err(FailedStart { error, added }));
         return;
     }
@@ -1127,9 +1130,10 @@ fn engine_thread(
     let _ = writer.join();
 }
 
-/// Why the engine didn't start. After a first apply that failed partway,
-/// also the configuration and what was on the host before it: what the
-/// apply added comes down once the subnet router routes nothing (#120).
+/// Why the engine didn't start. After a first apply that failed partway
+/// and added something, also the configuration and what was on the host
+/// before it: what it added comes down once the subnet router routes
+/// nothing (#120).
 struct FailedStart {
     error: anyhow::Error,
     added: Option<(Arc<Config>, reconcile::Parts)>,

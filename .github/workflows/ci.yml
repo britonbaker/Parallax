@@ -57,6 +57,16 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build -f docker/Dockerfile -t parallax:ci .
       - run: docker run --rm --entrypoint parallax parallax:ci --version
+      # The image's own tailscaled must take the start-up settings it ships
+      # with (#120): stopped and advertising nothing, still open to changes.
+      # `[]`, not the `null` of a fresh state: the setting took.
+      - run: |
+          docker run --rm --entrypoint sh parallax:ci -c '
+            tailscaled --config=/usr/share/parallax/tailscaled.json --state=mem: --tun=userspace-networking \
+              --socket=/tmp/ts.sock --port=0 >/tmp/ts.log 2>&1 &
+            for i in $(seq 50); do tailscale --socket=/tmp/ts.sock debug prefs >/tmp/prefs 2>/dev/null && break; sleep 0.2; done
+            grep -q "\"WantRunning\": false" /tmp/prefs && grep -q "\"AdvertiseRoutes\": \[\]" /tmp/prefs \
+              && tailscale --socket=/tmp/ts.sock set --operator=nobody || { cat /tmp/prefs /tmp/ts.log; exit 1; }'
       # The Headscale image, and the configuration we ship, which it must accept.
       - run: docker build -f docker/headscale.Dockerfile -t parallax-headscale:ci docker
       - run: docker run --rm -v "$PWD/docker/headscale:/etc/headscale:ro" parallax-headscale:ci check config -f /etc/headscale/config.yaml

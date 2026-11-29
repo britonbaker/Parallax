@@ -76,12 +76,13 @@ operator's own Tailscale or Headscale objects (step 10, external mode).
   two nodes with one key.
   `parallax-tailscaled.service` is `PartOf=parallax.service` and wanted by
   it, so it stops, restarts and starts with Parallax.
-- **After an unclean stop it routes nothing until Parallax is back** (#120).
-  A crash, `SIGKILL` or power cut skips the withdraw, and at boot the router
+- **Started again, it routes nothing until Parallax is back** (#120). A
+  crash, `SIGKILL` or power cut skips the withdraw, and at boot the router
   starts before Parallax. So Parallax's own `tailscaled` (the unit's, the
   image's) starts with `--config` set to stopped and no routes, unlocked so
   the daemon can still change it: whatever it saved, only a running
-  daemon brings it up, after its firewall. A daemon whose first apply
+  daemon brings it up, after its firewall. If only the daemon dies, the
+  router keeps routing, but the firewall stays in place with it. A daemon whose first apply
   fails withdraws the router's routes before it removes what the apply
   added, as at shutdown, and keeps it all if it can't. A host's own
   `tailscaled` that Parallax logged in isn't started by Parallax, so it

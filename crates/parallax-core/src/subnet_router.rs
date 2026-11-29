@@ -639,6 +639,19 @@ pub fn withdraw(
     let client = client(ts)?;
     let ours = match client.node_key.as_deref() {
         Some(key) if known == Some(key) => true,
+        // Stopped, it forwards nothing, and once started only what its
+        // prefs keep: with none (Parallax's own starts so, #120) there's
+        // nothing to withdraw, whoever's it is, Headscale or not.
+        Some(_)
+            if client.state == "Stopped"
+                && prefs(ts)?
+                    .advertise_routes
+                    .as_deref()
+                    .unwrap_or_default()
+                    .is_empty() =>
+        {
+            return Ok(false)
+        }
         // No node key yet (starting, stopped, or expired, after a restart):
         // it routes what its prefs keep once it connects, so whose its
         // profile is decides. One Headscale doesn't know (it moved, or
@@ -1668,6 +1681,37 @@ mod tests {
         };
         assert!(withdraw(server, &ts, &down(), Some("nodekey:other")).is_err());
         assert_eq!(runner.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn withdraw_leaves_a_stopped_router_with_no_routes_without_asking_headscale() {
+        // #120: Parallax's own router starts stopped with no routes. A start
+        // that fails before the daemon brings it up has nothing to withdraw,
+        // even with Headscale down.
+        let config = config();
+        let server = &config.server.headscale;
+        let stopped = running().replace(r#""Running""#, r#""Stopped""#);
+        let down = || FakeHeadscale::new().reply("/api/v1/node", 502, "bad gateway");
+        let runner = RecordingRunner::new();
+        runner.respond("tailscale", ok(&stopped));
+        runner.respond("tailscale", ok(&prefs_json("")));
+        let ts = Tailscaled {
+            socket: SOCKET,
+            operator: None,
+            runner: &runner,
+        };
+        assert!(!withdraw(server, &ts, &down(), None).unwrap());
+        assert_eq!(runner.calls.borrow().len(), 2);
+        // Stopped with routes saved: whose it is still decides.
+        let runner = RecordingRunner::new();
+        runner.respond("tailscale", ok(&stopped));
+        runner.respond("tailscale", ok(&prefs_json(ROUTES)));
+        let ts = Tailscaled {
+            socket: SOCKET,
+            operator: None,
+            runner: &runner,
+        };
+        assert!(withdraw(server, &ts, &down(), None).is_err());
     }
 
     #[test]
