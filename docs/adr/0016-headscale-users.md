@@ -58,7 +58,11 @@ the node id copied from Headscale.
   working apply used beside that apply's configuration, and the collector
   logs a node's address only while that answer and the latest agree it's
   the same node of the same user at the same Headscale, as it does for a
-  WireGuard key (issue #37).
+  WireGuard key (issue #37). Each record keeps the node's id and the name
+  Headscale showed for it (logs.db migration 0003, protocol 10), so a
+  device nobody expected on a user stands out by its id. Devices joining or
+  leaving aren't records yet: that would need Headscale's answer kept
+  across restarts, which ADR 0014 doesn't do.
 - What Tailscale devices reach of each other directly is still Headscale's
   own policy; step 12 generates it from the grants.
 
