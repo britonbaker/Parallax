@@ -86,6 +86,9 @@ jobs:
       - run: ip link show eth0 || sudo ip link add eth0 type dummy
       # Import the example the way the first start does, then check the host.
       - run: docker run --rm --network host --cap-add NET_ADMIN -v "$PWD/example/parallax.toml:/etc/parallax/parallax.toml:ro" --entrypoint sh parallax:ci -c 'parallax config import --if-empty /etc/parallax/parallax.toml && parallax doctor'
+      # Both images together, as docker/compose.yml runs them: Parallax logs its
+      # router in to Headscale, which loads the policy and split DNS it's given.
+      - run: sudo ./tests/integration/compose-smoke.sh
 
   package:
     # Static (musl) binaries, and the .deb and Arch package built from them
