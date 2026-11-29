@@ -170,6 +170,7 @@ fn logging_rules_match_golden() {
         user: user.into(),
         address: address.parse().unwrap(),
         name: format!("{user}-{address}"),
+        routes: Vec::new(),
     };
     let tailnet = Tailnet::from([
         (1, member(4, "grandma", "100.64.0.1")),
@@ -547,6 +548,7 @@ fn every_device_of_a_headscale_user_gets_its_peers_grants() {
         user: user.into(),
         address: address.parse().unwrap(),
         name: format!("{user}-{address}"),
+        routes: Vec::new(),
     };
     let tailnet = Tailnet::from([
         (1, member(4, "grandma", "100.64.0.1")),

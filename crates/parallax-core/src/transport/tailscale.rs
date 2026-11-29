@@ -153,6 +153,7 @@ mod tests {
             user: user.into(),
             address,
             name: format!("{user}-device"),
+            routes: Vec::new(),
         }
     }
 

@@ -1765,6 +1765,9 @@ fn run() -> anyhow::Result<()> {
             let (config, learned) = ctx.load_for_generation()?;
             let model = model_for(&config, today(), &learned)?;
             print_warnings(&model.name_problems());
+            for p in generate::headscale::own_routes(&model).1 {
+                eoutln!("warning: left out of the policy: {p}");
+            }
             let wanted = generate::headscale::policy(&model);
             out!("{wanted}")?;
             let api = headscale::Api::new(&config.server, ctx.config_files());

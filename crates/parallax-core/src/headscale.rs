@@ -72,6 +72,10 @@ pub struct Member {
     /// this, says which device it is: a new device may pick a familiar
     /// name.
     pub name: String,
+    /// The subnet routes it serves: advertised and approved, sorted. Its
+    /// user's devices may reach them (ADR 0018), the operator approves
+    /// them, Parallax never does.
+    pub routes: Vec<ipnet::IpNet>,
 }
 
 /// The nodes that can be peers, by node id: what generation needs.
@@ -513,19 +517,40 @@ pub fn tailnet(nodes: &[Node], users: &[User]) -> Tailnet {
                 user: n.user.clone(),
                 address: n.address?,
                 name: n.name.clone(),
+                routes: served_routes(n),
             };
             Some((n.id, member))
         })
         .collect()
 }
 
+/// The routes `node` serves: advertised and approved, parsed, sorted. An
+/// approval alone serves nothing (Headscale keeps it for a route the node
+/// stopped advertising).
+fn served_routes(node: &Node) -> Vec<ipnet::IpNet> {
+    let mut out: Vec<ipnet::IpNet> = node
+        .approved_routes
+        .iter()
+        .filter(|r| node.available_routes.contains(r))
+        .filter_map(|r| r.parse::<ipnet::IpNet>().ok())
+        .map(|r| r.trunc())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Whether `a` and `b` give the same access: the same nodes, of the same
-/// users, at the same addresses. Names aside: a device renamed changes no
+/// users, at the same addresses, serving the same routes. Names aside: a device renamed changes no
 /// firewall, DNS or proxy rule, only what activity records call it.
 pub fn same_access(a: &Tailnet, b: &Tailnet) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|((i, m), (j, n))| {
-            i == j && m.user_id == n.user_id && m.user == n.user && m.address == n.address
+            i == j
+                && m.user_id == n.user_id
+                && m.user == n.user
+                && m.address == n.address
+                && m.routes == n.routes
         })
 }
 
@@ -559,10 +584,39 @@ pub fn changes(before: Option<&Tailnet>, after: &Tailnet) -> Vec<String> {
                 old.address
             )),
             Some(_) => {}
-            None => lines.push(format!(
+            None if m.routes.is_empty() => lines.push(format!(
                 "Headscale node {id} {:?} of user {user} is {address}",
                 m.name
             )),
+            None => lines.push(format!(
+                "Headscale node {id} {:?} of user {user} is {address}, serving routes {}",
+                m.name,
+                m.routes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+        if let Some(old) = before
+            .get(id)
+            .filter(|old| old.user_id == m.user_id && old.routes != m.routes)
+        {
+            let list = |r: &[ipnet::IpNet]| {
+                if r.is_empty() {
+                    "none".to_string()
+                } else {
+                    r.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            };
+            lines.push(format!(
+                "Headscale node {id} of user {user} serves routes {} (was {})",
+                list(&m.routes),
+                list(&old.routes)
+            ));
         }
         if let Some(old) = before
             .get(id)
@@ -733,6 +787,12 @@ pub fn check_policy(model: &crate::Model<'_>, api: &dyn HeadscaleApi) -> Check {
                     })
                     .map(|n| n.name.as_str())
                     .collect();
+                problems.extend(
+                    crate::generate::headscale::own_routes(model)
+                        .1
+                        .into_iter()
+                        .map(|p| format!("has a route Parallax leaves out of the policy: {p}")),
+                );
                 if serving.len() > 1 {
                     problems.push(format!(
                         "has nodes {} all with approved routes into Parallax's ({}): it may send Tailscale devices through one that isn't Parallax's router, where its firewall checks nothing. Leave those routes to Parallax's router",
@@ -1182,6 +1242,7 @@ mod tests {
             user: user.into(),
             address,
             name: "device".into(),
+            routes: Vec::new(),
         }
     }
 

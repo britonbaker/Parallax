@@ -10,12 +10,14 @@
 //! policy is the only one. Tailscale SSH works between a user's own devices
 //! (ADR 0018).
 
-use ipnet::Ipv4Net;
+use std::collections::BTreeMap;
+
+use ipnet::{IpNet, Ipv4Net};
 
 use super::{Artifact, ArtifactKind};
 use crate::model::{DnsMode, TransportKind};
 use crate::validate::{Model, ReachKind};
-use crate::Result;
+use crate::{Result, TAILSCALE_CGNAT, TAILSCALE_ULA};
 
 pub const PATH: &str = "headscale/policy.hujson";
 
@@ -121,7 +123,84 @@ fn entries(model: &Model<'_>) -> Vec<Entry> {
             ip: vec!["*".into()],
         });
     }
+    for (user, routes) in own_routes(model).0 {
+        out.push(Entry {
+            comment: format!("{user}'s own subnet routers, for {user}'s devices only"),
+            src: vec![format!("{user}@")],
+            dst: routes.iter().map(ToString::to_string).collect(),
+            ip: vec!["*".into()],
+        });
+    }
     out
+}
+
+/// The subnet routes each active Tailscale peer's own nodes serve, which
+/// its devices may reach (ADR 0018), by user, and the routes left out, each
+/// with why.
+/// `autogroup:self` covers the nodes' own addresses, not their routes.
+///
+/// A route goes in only if it's safe to give that user: no exit route
+/// (Parallax is never an exit node, and Headscale can't keep a user to
+/// their own exit nodes without tags), nothing inside the tailnet's own
+/// ranges, nothing overlapping Parallax's routes (the gateway's own
+/// tailscaled serves those in host mode, and only Parallax's firewall may
+/// decide them), and nothing another user's node serves too: Headscale
+/// picks one node per route for everyone, so that user's devices could
+/// land on the other's network.
+pub fn own_routes(model: &Model<'_>) -> (BTreeMap<String, Vec<IpNet>>, Vec<String>) {
+    let mut out: BTreeMap<String, Vec<IpNet>> = BTreeMap::new();
+    let mut problems = Vec::new();
+    let Some(tailnet) = model.tailnet() else {
+        return (out, problems);
+    };
+    let parallax: Vec<IpNet> = crate::subnet_router::routes(model)
+        .into_iter()
+        .map(IpNet::V4)
+        .collect();
+    let tailnet_ranges = [IpNet::V4(TAILSCALE_CGNAT), IpNet::V6(TAILSCALE_ULA)];
+    let overlaps = |a: &IpNet, b: &IpNet| a.contains(b) || b.contains(a);
+    for user in users(model.active_peers()) {
+        let user = user.trim_end_matches('@');
+        let mut mine: Vec<IpNet> = Vec::new();
+        for (_, node) in crate::headscale::nodes_of(tailnet, user) {
+            for route in &node.routes {
+                let why = if route.prefix_len() == 0 {
+                    // An exit node: not a problem, just not given.
+                    continue;
+                } else if parallax.contains(route) {
+                    // Parallax's own, served by the gateway's tailscaled.
+                    continue;
+                } else if parallax.iter().any(|p| overlaps(p, route)) {
+                    "overlaps Parallax's own routes".to_string()
+                } else if tailnet_ranges.iter().any(|t| overlaps(t, route)) {
+                    "overlaps the tailnet's own addresses".to_string()
+                } else if let Some(other) = tailnet.values().find(|m| {
+                    m.user_id != node.user_id
+                        && m.routes
+                            .iter()
+                            .any(|r| r.prefix_len() > 0 && overlaps(r, route))
+                }) {
+                    format!(
+                        "overlaps a route of user {}'s node {:?}, and Headscale sends a route to one node for everyone",
+                        other.user, other.name
+                    )
+                } else {
+                    mine.push(*route);
+                    continue;
+                };
+                problems.push(format!(
+                    "user {user}'s node {:?} serves {route}, which {why}",
+                    node.name
+                ));
+            }
+        }
+        mine.sort();
+        mine.dedup();
+        if !mine.is_empty() {
+            out.insert(user.to_string(), mine);
+        }
+    }
+    (out, problems)
 }
 
 fn list(items: &[String]) -> String {
@@ -233,6 +312,7 @@ mod tests {
     use super::*;
     use crate::model::{Peer, TailscalePeer};
     use crate::testing::{canonical_config, today};
+    use std::net::Ipv4Addr;
 
     fn tailscale(name: &str, grants: &[&str]) -> Peer {
         Peer {
@@ -284,6 +364,76 @@ mod tests {
                 "{dst} in {routes:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_users_devices_reach_only_the_safe_routes_of_its_own_nodes() {
+        use crate::headscale::{Member, Tailnet};
+        let node = |user_id, user: &str, last, routes: &[&str]| Member {
+            user_id,
+            user: user.into(),
+            address: Ipv4Addr::new(100, 64, 0, last),
+            name: format!("{user}-{last}"),
+            routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
+        };
+        let mut config = canonical_config();
+        config.peers.push(tailscale("grandma", &["family"]));
+        config.peers.push(tailscale("sister", &["personal"]));
+        let tailnet = Tailnet::from([
+            (
+                1,
+                node(
+                    1,
+                    "grandma",
+                    1,
+                    &[
+                        "0.0.0.0/0",
+                        "::/0",
+                        "100.64.5.0/24",
+                        "192.168.50.0/24",
+                        "198.18.0.0/16",
+                        "198.18.1.0/24",
+                        "2001:db8::/48",
+                    ],
+                ),
+            ),
+            (2, node(1, "grandma", 2, &["192.168.50.0/24"])),
+            (3, node(2, "sister", 3, &["192.168.60.0/24"])),
+            // Not a peer: an exit node, and half of sister's network.
+            (4, node(3, "stranger", 4, &["0.0.0.0/0", "192.168.60.0/25"])),
+        ]);
+        let model = Model::resolve(&config, today())
+            .unwrap()
+            .with_tailnet(Some(tailnet));
+        let (routes, problems) = own_routes(&model);
+        let shown: Vec<(String, Vec<String>)> = routes
+            .iter()
+            .map(|(u, r)| (u.clone(), r.iter().map(ToString::to_string).collect()))
+            .collect();
+        assert_eq!(
+            shown,
+            [(
+                "grandma".to_string(),
+                vec!["192.168.50.0/24".to_string(), "2001:db8::/48".to_string()]
+            )]
+        );
+        assert_eq!(
+            problems,
+            [
+                "user grandma's node \"grandma-1\" serves 100.64.5.0/24, which overlaps the tailnet's own addresses",
+                "user grandma's node \"grandma-1\" serves 198.18.0.0/16, which overlaps Parallax's own routes",
+                "user sister's node \"sister-3\" serves 192.168.60.0/24, which overlaps a route of user stranger's node \"stranger-4\", and Headscale sends a route to one node for everyone",
+            ]
+        );
+        let text = policy(&model);
+        assert!(
+            text.contains(
+                r#"{"src": ["grandma@"], "dst": ["192.168.50.0/24", "2001:db8::/48"], "ip": ["*"]}"#
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("192.168.60."), "{text}");
+        assert!(!text.contains("0.0.0.0/0"), "{text}");
     }
 
     #[test]
