@@ -1,0 +1,18 @@
+post_install() {
+  echo "parallax: put your configuration in /etc/parallax/parallax.toml, then: sudo systemctl enable --now parallax (docs/native.md)"
+  echo "parallax: for Tailscale peers, install tailscale and: sudo systemctl enable --now parallax-tailscaled (not if this machine already runs Tailscale; docs/native.md)"
+}
+
+post_upgrade() {
+  echo "parallax: upgraded; restart the service if running: sudo systemctl restart parallax"
+}
+
+pre_remove() {
+  if [ -d /run/systemd/system ] && ! systemd-detect-virt -q --chroot; then
+    systemctl disable parallax.service parallax-tailscaled.service >/dev/null 2>&1 || true
+    systemctl stop parallax.service ||
+      echo "parallax: warning: stopping the service failed; check for wg0 and 'nft list table inet parallax'" >&2
+    systemctl stop parallax-tailscaled.service ||
+      echo "parallax: warning: stopping parallax-tailscaled failed" >&2
+  fi
+}

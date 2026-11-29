@@ -33,10 +33,21 @@ gh attestation verify parallax_<version>-1_amd64.deb --repo ninbura/Parallax
 sudo apt install ./parallax_<version>-1_amd64.deb
 ```
 
-**Arch:**
+**Arch (prebuilt package from GitHub Releases):**
 
 ```sh
 sudo pacman -U parallax-<version>-1-x86_64.pkg.tar.zst
+```
+
+**Arch (AUR `PKGBUILD`, `parallax-bin`):**
+
+`packaging/aur/parallax-bin/` ships a `PKGBUILD` that installs the same static
+release binary, systemd units, sysusers/tmpfiles/sysctl configs and license
+files. Build and install it with `makepkg` (or your AUR helper once published):
+
+```sh
+cd packaging/aur/parallax-bin
+makepkg -si
 ```
 
 Either one installs:
@@ -247,9 +258,48 @@ suggests.
 
 ## Upgrading and removing
 
-Install the new package the same way. On Debian and Ubuntu a running
-service restarts onto the new binary. On Arch, restart it yourself:
-`sudo systemctl restart parallax` (which restarts `parallax-tailscaled` too).
+Semantic versioning (`0.x` for now): a minor bump (`0.1.x` → `0.2.0`) can
+change the database schema or configuration; a patch bump does not. Migrations
+run automatically when the daemon starts and are one-way: an older binary
+refuses a database migrated by a newer one.
+
+Before upgrading across a minor version, take a manual backup
+([backup.md](backup.md)):
+
+```sh
+sudo parallax backup create
+```
+
+Verify the new package with `gh attestation verify` or `SHA256SUMS`
+([releasing.md](releasing.md)), then install it:
+
+- **Debian, Ubuntu:** `sudo apt install ./parallax_<version>-1_<arch>.deb`. A
+  running `parallax` (and `parallax-tailscaled`) restarts onto the new binary
+  automatically.
+- **Arch (`.pkg.tar.zst` or AUR):** install the new package with
+  `sudo pacman -U ...` or rebuild `packaging/aur/parallax-bin` (`makepkg -si`),
+  then restart the service yourself:
+
+  ```sh
+  sudo systemctl restart parallax
+  ```
+
+  Restarting `parallax` restarts `parallax-tailscaled` too.
+- **Static binary:** replace `/usr/bin/parallax` and any updated files under
+  `packaging/`, then run `sudo systemctl daemon-reload && sudo systemctl restart parallax`.
+
+If you run `parallax-headscale` alongside a native install, update
+`PARALLAX_VERSION` in `docker/.env` and pull/recreate the Headscale container
+at the same time so both stay on the same release. Check the upgraded gateway:
+
+```sh
+sudo parallax doctor
+sudo parallax status
+```
+
+To roll back a minor upgrade, stop the service, reinstall the previous version,
+restore the pre-upgrade backup (`sudo parallax backup restore ...`,
+[Backups and restores](#backups-and-restores)), and start `parallax` again.
 
 Removing the package (`apt remove`, `pacman -R`) stops the service, which
 takes `wg0` and the firewall table down with it. Even `apt purge` keeps

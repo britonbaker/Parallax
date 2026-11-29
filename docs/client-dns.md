@@ -27,7 +27,7 @@ Names need two pieces:
 | WireGuard, macOS                | via OS    | comment recipe: `/etc/resolver/<zone>` with `nameserver <shim>` |
 | WireGuard, Windows              | via OS    | comment recipe: `Add-DnsClientNrptRule -Namespace ".zone" -NameServers "<shim>"` |
 | WireGuard, iOS/Android official app | **no** | `DNS = <shim>` tunnel-wide; the shim answers other names only with `dns.public` |
-| Tailscale (M2)                  | native    | Headscale pushes per-zone restricted nameservers; the client resolver does the split on every OS (Android through its on-device resolver) |
+| Tailscale                       | native    | Headscale pushes per-zone restricted nameservers; the client resolver does the split on every OS, including phones and Apple TV (Android through its on-device resolver) |
 
 The macOS and Windows recipes change system-wide settings that outlive the
 tunnel: while it is down, home names go to an unreachable shim and fail, even

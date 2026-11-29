@@ -30,8 +30,9 @@ adds it.
 
 ## Cutting a release
 
-1. On a branch, set `version` under `[workspace.package]` in `Cargo.toml`,
-   run `cargo check` (it updates `Cargo.lock`), and merge the PR.
+1. On a branch, set `version` under `[workspace.package]` in `Cargo.toml` and
+   `pkgver` in `packaging/aur/parallax-bin/PKGBUILD`, run `cargo check` (it
+   updates `Cargo.lock`), and merge the PR.
 2. Tag the merge commit on `main` and push the tag:
 
    ```sh
@@ -39,6 +40,12 @@ adds it.
    git tag -a vX.Y.Z -m "Parallax X.Y.Z"
    git push origin vX.Y.Z
    ```
+
+3. Once the GitHub Release is published, update the `sha256sums*` arrays in
+   `packaging/aur/parallax-bin/PKGBUILD` from `SHA256SUMS` and the
+   `vX.Y.Z.tar.gz` source archive, regenerate `.SRCINFO` if publishing to the
+   AUR (`makepkg --printsrcinfo > .SRCINFO`), and verify the build with
+   `makepkg`.
 
 The workflow fails before publishing anything if the tag isn't
 `v<Cargo.toml version>` or the commit isn't on `main`. If a later job fails

@@ -1,0 +1,62 @@
+# Maintainer: Parallax maintainers <https://github.com/ninbura/Parallax/issues>
+pkgname=parallax-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='WireGuard and Tailscale (Headscale) VPN gateway with subnet remapping, DNS rewriting and named grants'
+arch=('x86_64' 'aarch64')
+url='https://github.com/ninbura/Parallax'
+license=('MIT OR Apache-2.0')
+depends=('systemd' 'nftables' 'wireguard-tools' 'iproute2')
+optdepends=(
+  'iptables: for the iptables-nft firewall backend'
+  'ipset: for the iptables-nft firewall backend'
+  'tailscale: for Tailscale peers via parallax-tailscaled'
+)
+provides=('parallax')
+conflicts=('parallax')
+options=('!strip' '!debug')
+install=parallax-bin.install
+
+source=(
+  "Parallax-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz"
+  "parallax-${pkgver}-THIRD-PARTY-LICENSES::${url}/releases/download/v${pkgver}/THIRD-PARTY-LICENSES"
+)
+source_x86_64=(
+  "parallax-${pkgver}-linux-amd64::${url}/releases/download/v${pkgver}/parallax-${pkgver}-linux-amd64"
+)
+source_aarch64=(
+  "parallax-${pkgver}-linux-arm64::${url}/releases/download/v${pkgver}/parallax-${pkgver}-linux-arm64"
+)
+noextract=(
+  "parallax-${pkgver}-THIRD-PARTY-LICENSES"
+  "parallax-${pkgver}-linux-amd64"
+  "parallax-${pkgver}-linux-arm64"
+)
+# Update with real hashes from SHA256SUMS and v${pkgver}.tar.gz after cutting v${pkgver} (docs/releasing.md).
+sha256sums=('SKIP' 'SKIP')
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  local bin_arch
+  case "$CARCH" in
+    x86_64)  bin_arch=amd64 ;;
+    aarch64) bin_arch=arm64 ;;
+    *) echo "unsupported arch: $CARCH" >&2; return 1 ;;
+  esac
+
+  install -Dm755 "${srcdir}/parallax-${pkgver}-linux-${bin_arch}" "${pkgdir}/usr/bin/parallax"
+
+  local src="${srcdir}/Parallax-${pkgver}"
+  install -Dm644 "${src}/packaging/systemd/parallax.service" "${pkgdir}/usr/lib/systemd/system/parallax.service"
+  install -Dm644 "${src}/packaging/systemd/parallax-tailscaled.service" "${pkgdir}/usr/lib/systemd/system/parallax-tailscaled.service"
+  install -Dm644 "${src}/packaging/tailscale/tailscaled.json" "${pkgdir}/usr/share/parallax/tailscaled.json"
+  install -Dm644 "${src}/packaging/sysusers.d/parallax.conf" "${pkgdir}/usr/lib/sysusers.d/parallax.conf"
+  install -Dm644 "${src}/packaging/tmpfiles.d/parallax.conf" "${pkgdir}/usr/lib/tmpfiles.d/parallax.conf"
+  install -Dm644 "${src}/packaging/modules-load.d/parallax.conf" "${pkgdir}/usr/lib/modules-load.d/parallax.conf"
+  install -Dm644 "${src}/packaging/sysctl.d/90-parallax.conf" "${pkgdir}/usr/lib/sysctl.d/90-parallax.conf"
+  install -Dm644 "${src}/example/parallax.toml" "${pkgdir}/usr/share/doc/parallax/parallax.toml.example"
+  install -Dm644 "${src}/LICENSE-MIT" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+  install -Dm644 "${src}/LICENSE-APACHE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
+  install -Dm644 "${srcdir}/parallax-${pkgver}-THIRD-PARTY-LICENSES" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD-PARTY-LICENSES"
+}

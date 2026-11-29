@@ -27,9 +27,10 @@ from any network.
 
 ## Status
 
-WireGuard works end to end, and most of the Headscale/Tailscale transport has
-landed. Both transports are always part of the same gateway, with no
-WireGuard-only mode or transport toggles.
+Both WireGuard and Tailscale (via Headscale) work end to end under the same
+grants, firewall, HTTPS proxy, DNS server and activity logs. Both transports
+are always part of the same gateway, with no WireGuard-only mode or transport
+toggles.
 
 What works today:
 
@@ -41,22 +42,23 @@ What works today:
 - **WireGuard transport:** server key generation, address allocation from one
   supernet, live `wg` sync, and per-platform client exports (`linux`, `macos`,
   `windows`, `mobile`).
-- **Headscale / Tailscale transport (in progress):** Parallax reads and drives
-  Headscale through its admin API (`/api/v1`) and manages a `tailscaled`
-  subnet router that advertises and approves the mapped subnets and DNS/proxy
-  address (or leaves an existing host `tailscaled` untouched and tells you
-  what to run). A Tailscale peer is a Headscale user: `peer add --transport
-  tailscale`, `export` (pre-auth keys) and `peer register` (phone/TV logins)
-  handle onboarding, and every device that user logs in inherits its grants.
-  Headscale ACL policy and split-DNS generation are not implemented yet, so
-  direct tailnet peer-to-peer traffic still uses Headscale's own policy and
-  split DNS is set in `docker/headscale/config.yaml`.
-- **Operations:** `parallax doctor` host checks, automatic `age`-encrypted
-  backups with one-command restore (`docs/backup.md`), per-peer activity
-  logging into a separate `logs.db` covering WireGuard, Tailscale devices,
-  the proxy and DNS (`docs/logging.md`), rootful Docker images
+- **Headscale / Tailscale transport:** Parallax drives Headscale through its
+  admin API (`/api/v1`), manages a `tailscaled` subnet router that advertises
+  and approves the mapped subnets and DNS/proxy address (or leaves an existing
+  host `tailscaled` untouched and tells you what to run), generates Headscale's
+  ACL policy from grants (default-deny between guests and other users'
+  devices), and writes Headscale's split-DNS settings. A Tailscale peer is a
+  Headscale user: `peer add --transport tailscale`, `export` (pre-auth keys,
+  including for Apple TV / tvOS) and `peer register` (phone logins) handle
+  onboarding, and every device that user logs in inherits its grants.
+  Tailscale's own features (MagicDNS, Taildrop, Tailscale SSH, `tailscale cert`
+  and user-owned subnet routes) keep working alongside Parallax.
+- **Operations:** `parallax doctor` host and Headscale checks, automatic
+  `age`-encrypted backups with one-command restore (`docs/backup.md`), per-peer
+  activity logging into a separate `logs.db` covering WireGuard, Tailscale
+  devices, the proxy and DNS (`docs/logging.md`), rootful Docker images
   (`docs/setup.md`), and native unprivileged systemd packages for
-  Debian/Ubuntu and Arch (`docs/native.md`).
+  Debian/Ubuntu, Arch and the AUR (`docs/native.md`).
 
 ## Where it's going
 
@@ -69,11 +71,6 @@ TV), and stock WireGuard and Tailscale apps stay supported everywhere.
 
 What is left to build:
 
-- **Finish the Headscale transport:** generate Headscale's ACL policy and
-  split-DNS config from Parallax's grants (default-deny between guests and
-  other tailnet devices), support managed Headscale out of the box alongside
-  external Headscale (including Headscale state in backups), and verify across
-  phones and TVs.
 - **Built-in web GUI:** a Dioxus app served by `parallax daemon` to manage
   networks, services, grants and peers across both transports, with a diff
   before apply, an add-device flow that recommends a transport and outputs a
@@ -84,9 +81,10 @@ What is left to build:
   Parallax gateways at once next to an existing Tailscale network, and falls
   back from WireGuard UDP to WireGuard over TLS on TCP 443 on UDP-hostile
   networks.
-- **Later:** client stats, IPv6 mapping (NPTv6), multiple WireGuard
-  interfaces, cross-transport bridging, and client-side prefix remapping if
-  two Parallax gateways pick overlapping ranges.
+- **Later:** including Headscale's database and keys in Parallax backups,
+  client stats, IPv6 mapping (NPTv6), multiple WireGuard interfaces,
+  cross-transport bridging, and client-side prefix remapping if two Parallax
+  gateways pick overlapping ranges.
 
 ## Try it
 
@@ -151,7 +149,8 @@ systemd service from a `.deb`, an Arch package or a static binary
   (pulls released images from GHCR; `compose.build.yml` builds them).
 - `packaging/`: the native install: systemd units (`parallax.service` and
   `parallax-tailscaled.service`), sysusers.d, tmpfiles.d, modules-load.d,
-  sysctl.d, and the nfpm config for the `.deb` and Arch package.
+  sysctl.d, the nfpm config for the `.deb` and Arch package, and the AUR
+  `PKGBUILD` (`packaging/aur/parallax-bin/`).
 - `example/parallax.toml`: the canonical scenario, fully commented.
 - `tests/integration/`: `netns.sh` (Linux namespace test covering mapping,
   DNS, grants, the HTTPS proxy, activity logging, the bypass matrix, and
