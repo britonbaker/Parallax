@@ -52,7 +52,7 @@
 # requests and (when asked) DNS queries, and nobody else's, (u) with HEADSCALE, TAILSCALED and TAILSCALE set, a Tailscale peer (a Headscale user) gets its
 # devices' addresses from Headscale, and nobody else's, (w) the subnet router: the daemon logs Parallax's
 # tailscaled in to Headscale, advertises and approves the mapped routes, and a phone
-# on Tailscale reaches what its grant allows, DNS included, (x) a stopping daemon
+# on Tailscale reaches what its grant allows, DNS included, and is logged under its peer, (x) a stopping daemon
 # withdraws the router's routes, (z) and keeps the firewall when it can't
 # tell they're gone, (aa) after an unclean stop the router routes nothing until
 # the daemon is back, (ac) a host's own tailscaled is never logged in, and one
@@ -1585,10 +1585,39 @@ assert p["NetfilterMode"] == 0 and p["NoSNAT"] and not p["CorpDNS"] and not p["R
         || fail "(w) the phone did not reach Immich through the proxy"
     [ "$(inns tsc dig +time=2 +tries=1 @10.8.0.1 other.mydomain.com | sed -n 's/.*status: \([A-Z]*\).*/\1/p')" = REFUSED ] \
         || fail "(w) the phone looked up a name its grant lacks"
+    # Activity logging, as (t) for the guest: the phone's connections, blocked
+    # attempts, proxied requests and DNS queries, under its peer.
+    g log level connections --peer phone
+    g log dns on --peer phone
+    # The collector starts reading within a moment of the apply; until then
+    # the phone's first connections go unrecorded.
+    for _ in $(seq 20); do
+        phone http://198.18.1.1:9090/ >/dev/null
+        $P log show --peer phone --kind opened | grep >/dev/null 'opened  tcp 198.18.1.1:9090 ' && break
+        sleep 0.5
+    done
+    phone http://198.18.1.5:8080/ >/dev/null
+    inns tsc curl -s -m 3 --cacert "$CA" --resolve "immich.mydomain.com:443:$ANS" https://immich.mydomain.com/ >/dev/null || true
+    inns tsc dig +short +time=2 +tries=1 @10.8.0.1 immich.mydomain.com >/dev/null || true
+    for _ in $(seq 20); do
+        [ "$($P log show --peer phone --kind blocked,request,query | wc -l)" -ge 3 ] && break
+        sleep 0.5
+    done
+    LOGS=$($P log show --peer phone --limit 1000)
+    echo "$LOGS" | grep >/dev/null 'opened  tcp 198.18.1.1:9090 .*  grants family$' \
+        || { echo "$LOGS"; fail "(w) the phone's connection was not logged under its peer"; }
+    echo "$LOGS" | grep >/dev/null 'blocked  tcp 198.18.1.5:8080 (192.168.1.5, home)  grants family$' \
+        || { echo "$LOGS"; fail "(w) the phone's blocked attempt"; }
+    echo "$LOGS" | grep >/dev/null 'request  tcp 198.18.1.5:443 (192.168.1.5, home)  GET immich.mydomain.com 200  grants family$' \
+        || { echo "$LOGS"; fail "(w) the phone's proxied request"; }
+    echo "$LOGS" | grep >/dev/null 'query  udp 10.8.0.1:53  immich.mydomain.com. A answered  grants family$' \
+        || { echo "$LOGS"; fail "(w) the phone's DNS query"; }
+    g log dns inherit --peer phone
+    g log level inherit --peer phone
     inns gw $P doctor > "$WORK/doctor-router" 2>&1 || true
     grep -q "^ok    tailscale router: Parallax's router is node" "$WORK/doctor-router" \
         || { cat "$WORK/doctor-router"; fail "(w) doctor does not see the router in place"; }
-    pass "(w) the daemon logs the subnet router in and approves its routes; a Tailscale phone reaches what its grant allows, DNS and the proxy included"
+    pass "(w) the daemon logs the subnet router in and approves its routes; a Tailscale phone reaches what its grant allows, DNS and the proxy included, and is logged under its peer"
 
     # (x) Stopping Parallax takes its router's routes away before the firewall
     # goes, so a Tailscale peer never reaches a network unfiltered (#75); the
