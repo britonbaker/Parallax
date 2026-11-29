@@ -17,9 +17,9 @@
 //! it up before saving, and refuses the change if it doesn't resolve
 //! ([`parallax_core::names`]).
 //!
-//! When a Tailscale peer names a Headscale node, it asks Headscale for its
-//! nodes' addresses before the first apply and every 10 seconds, and
-//! re-applies when one changes ([`parallax_core::headscale`]). When
+//! While a peer is on Tailscale (a Headscale user), it asks Headscale for its
+//! nodes before the first apply and every 10 seconds, and re-applies when a
+//! user's nodes or their addresses change ([`parallax_core::headscale`]). When
 //! Headscale doesn't answer, the last answer stays in effect.
 //!
 //! While a peer is on Tailscale, it keeps the subnet router (the
@@ -1102,8 +1102,8 @@ fn engine_thread(
         let from = public_ip_source(&engine.view.config);
         engine.note_public_ip(found, from);
     }
-    // Before the first apply: a peer that names a node has no address
-    // until Headscale answers, so a restart mustn't wait a poll for it.
+    // Before the first apply: a Tailscale peer has no address until
+    // Headscale answers, so a restart mustn't wait a poll for it.
     let found = crate::find_tailnet(&engine.view.config);
     engine.note_tailnet(found);
     // A failed first apply takes down what it set up before failing: the
@@ -1606,7 +1606,7 @@ impl Engine {
                 Msg::Tailnet(asked, _) if asked != tailnet_inputs(&self.view.config) => {}
                 Msg::Tailnet(_, found) => {
                     if self.note_tailnet(found) {
-                        why.get_or_insert("Headscale gave a Tailscale node another address");
+                        why.get_or_insert("Headscale's users' nodes changed");
                     }
                 }
                 Msg::Shutdown { .. } => {}
@@ -1872,7 +1872,7 @@ impl Engine {
                 if self.tailnet_problem.as_ref() != Some(&problem) {
                     let keeping = match self.view.tailnet {
                         Some(_) => "keeping the addresses it gave last",
-                        None => "Tailscale peers that name a node get no access until it answers",
+                        None => "Tailscale peers get no access until it answers",
                     };
                     warn(format!("warning: {problem}; {keeping}"));
                     self.tailnet_problem = Some(problem);
@@ -1896,9 +1896,10 @@ impl Engine {
         true
     }
 
-    /// What Headscale said, if `config` names the same Headscale (node ids
-    /// mean nothing on another one) and still asks it (an answer nobody
-    /// refreshes would come back stale with the next node peer).
+    /// What Headscale said, if `config` names the same Headscale (its
+    /// users and nodes mean nothing on another one) and still asks it (an
+    /// answer nobody refreshes would come back stale with the next
+    /// Tailscale peer).
     fn tailnet_for(&self, config: &Config) -> Option<Tailnet> {
         let same =
             config.server.headscale.server_url == self.view.config.server.headscale.server_url;

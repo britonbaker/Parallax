@@ -228,11 +228,12 @@ persistent_keepalive = 25
 # Routes and routing domains only for these networks (default: all of them).
 # visible_networks = ["home"]
 
-# A Tailscale peer names its Headscale node (`parallax headscale status` lists
-# them); its access follows the address Headscale gives that node.
+# A Tailscale peer is a Headscale user: every device it logs in gets its
+# grants. `parallax peer add grandma --transport tailscale --grant family`
+# creates the user and prints a login key.
 # [[peer]]
-# name = "apple-tv"
-# grants = ["personal"]
+# name = "grandma"
+# grants = ["family"]
 # transport = "tailscale"
 # [peer.tailscale]
-# node_id = 3
+# user = "grandma"

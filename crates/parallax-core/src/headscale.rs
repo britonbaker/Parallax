@@ -3,12 +3,13 @@
 //! `server.headscale.server_url`, with the API key in
 //! `server.headscale.api_key_file` (ADR 0014).
 //!
-//! A Tailscale peer names its Headscale node by id. Headscale decides the
-//! node's address, so the address it reports is the one the firewall, DNS
-//! and the proxy use for that peer: the daemon asks every
-//! [`POLL_SECONDS`] and applies again when an address changes. Only the
-//! latest answer counts; when Headscale can't be reached, the last one
-//! stays in effect (the nodes keep the tunnels they have meanwhile).
+//! A Tailscale peer is a Headscale user (ADR 0016): every node that user
+//! logs in is the peer. Headscale decides each node's address, so the
+//! addresses it reports for the user's nodes are the ones the firewall, DNS
+//! and the proxy use for that peer: the daemon asks every [`POLL_SECONDS`]
+//! and applies again when one changes. Only the latest answer counts; when
+//! Headscale can't be reached, the last one stays in effect (the nodes keep
+//! the tunnels they have meanwhile).
 //!
 //! The requests go through [`HeadscaleApi`], so everything here is tested
 //! against recorded replies.
@@ -17,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::Ipv4Addr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::doctor::{Check, Outcome};
 use crate::io::{HeadscaleApi, HttpReply};
@@ -26,7 +27,7 @@ use crate::secret::Secret;
 use crate::{Error, Result, TAILSCALE_CGNAT};
 
 /// How often the daemon asks Headscale for its nodes. A new node gets its
-/// access within this long of registering.
+/// access within this long of logging in.
 pub const POLL_SECONDS: u64 = 10;
 
 /// A Headscale user.
@@ -42,8 +43,13 @@ pub struct Node {
     pub id: u64,
     /// The name it registered with (its hostname).
     pub name: String,
-    /// The user it belongs to.
+    /// The user it belongs to; empty for a node without one.
     pub user: String,
+    /// That user's id.
+    pub user_id: Option<u64>,
+    /// Its tags. A tagged node belongs to its tags, not to a user, so it is
+    /// never a peer, whatever user it logged in as.
+    pub tags: Vec<String>,
     /// Its tailnet IPv4 address; `None` when Headscale gave it only IPv6.
     pub address: Option<Ipv4Addr>,
     pub online: bool,
@@ -54,16 +60,72 @@ pub struct Node {
     pub approved_routes: Vec<String>,
 }
 
-/// Each node's IPv4 address, by node id: what generation needs.
-pub type Tailnet = BTreeMap<u64, Ipv4Addr>;
+/// A node that can be a peer: it has a user, no tags and an IPv4 address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub user_id: u64,
+    pub user: String,
+    pub address: Ipv4Addr,
+}
 
-/// Whether any peer is on Tailscale with a known node, so the gateway has
-/// to ask Headscale for addresses.
+/// The nodes that can be peers, by node id: what generation needs.
+pub type Tailnet = BTreeMap<u64, Member>;
+
+/// The nodes of `user`, by id. None when two Headscale users share the
+/// name (possible with OIDC logins): the grants can't tell them apart, so
+/// neither gets them.
+pub fn nodes_of<'t>(tailnet: &'t Tailnet, user: &str) -> Vec<(u64, &'t Member)> {
+    let nodes: Vec<(u64, &Member)> = tailnet
+        .iter()
+        .filter(|(_, m)| m.user == user)
+        .map(|(id, m)| (*id, m))
+        .collect();
+    if nodes.windows(2).any(|w| w[0].1.user_id != w[1].1.user_id) {
+        return Vec::new();
+    }
+    nodes
+}
+
+/// The addresses of `user`'s nodes, sorted ([`nodes_of`]).
+pub fn addresses_of(tailnet: &Tailnet, user: &str) -> Vec<Ipv4Addr> {
+    let mut out: Vec<Ipv4Addr> = nodes_of(tailnet, user)
+        .into_iter()
+        .map(|(_, m)| m.address)
+        .collect();
+    out.sort();
+    out
+}
+
+/// Whether a Headscale user can be named `name`: Headscale's own rule
+/// (at least two characters, a letter first, then letters, digits, `-`,
+/// `.`, `_` and at most one `@`), in ASCII only, so the name goes into a
+/// request as it is.
+pub fn check_user_name(name: &str) -> std::result::Result<(), &'static str> {
+    if name.len() < 2 {
+        return Err("is too short: at least two characters");
+    }
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return Err("must start with a letter");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '@'))
+    {
+        return Err("may hold only ASCII letters, digits, '-', '.', '_' and '@'");
+    }
+    if name.matches('@').count() > 1 {
+        return Err("may hold at most one '@'");
+    }
+    Ok(())
+}
+
+/// Whether any peer is on Tailscale, so the gateway has to ask Headscale
+/// for its users' nodes.
 pub fn needed(config: &Config) -> bool {
-    config.peers.iter().any(|p| {
-        p.transport == TransportKind::Tailscale
-            && p.tailscale.as_ref().is_some_and(|t| t.node_id.is_some())
-    })
+    config
+        .peers
+        .iter()
+        .any(|p| p.transport == TransportKind::Tailscale)
 }
 
 /// Headscale's version (`/version`, which needs no key).
@@ -105,26 +167,7 @@ pub fn nodes(server: &HeadscaleServer, api: &dyn HeadscaleApi) -> Result<Vec<Nod
     nodes
         .nodes
         .into_iter()
-        .map(|n| {
-            let id = id(server, PATH, &n.id)?;
-            // Headscale's IPv4 prefix is configurable; the firewall only
-            // takes Tailscale traffic from the Tailscale range.
-            let address = n
-                .ip_addresses
-                .iter()
-                .filter_map(|a| a.parse::<Ipv4Addr>().ok())
-                .find(|a| TAILSCALE_CGNAT.contains(a));
-            Ok(Node {
-                id,
-                name: n.given_name,
-                user: n.user.map(|u| u.name).unwrap_or_default(),
-                address,
-                online: n.online,
-                node_key: n.node_key,
-                available_routes: n.available_routes,
-                approved_routes: n.approved_routes,
-            })
-        })
+        .map(|n| n.into_node(server, PATH))
         .collect()
 }
 
@@ -156,6 +199,89 @@ pub fn create_user(server: &HeadscaleServer, api: &dyn HeadscaleApi, name: &str)
     let body = post(server, api, PATH, &serde_json::json!({ "name": name }))?;
     let created: Created = parse(server, PATH, &body)?;
     created.user.into_user(server, PATH)
+}
+
+/// The one user called `name`, with how many nodes it has; `None` when
+/// Headscale has no such user. An error when several share the name
+/// (possible with OIDC logins): a peer couldn't tell them apart.
+pub fn existing_user(
+    server: &HeadscaleServer,
+    api: &dyn HeadscaleApi,
+    name: &str,
+) -> Result<Option<(User, usize)>> {
+    let Some(user) = unique_user(server, api, name)? else {
+        return Ok(None);
+    };
+    let count = nodes(server, api)?
+        .iter()
+        .filter(|n| n.user_id == Some(user.id) && n.tags.is_empty())
+        .count();
+    Ok(Some((user, count)))
+}
+
+/// The one user called `name`: [`existing_user`] without the nodes.
+fn unique_user(
+    server: &HeadscaleServer,
+    api: &dyn HeadscaleApi,
+    name: &str,
+) -> Result<Option<User>> {
+    let mut found: Vec<User> = users(server, api)?
+        .into_iter()
+        .filter(|u| u.name == name)
+        .collect();
+    match (found.pop(), found.is_empty()) {
+        (None, _) => Ok(None),
+        (Some(user), true) => Ok(Some(user)),
+        (Some(_), false) => Err(Error::Headscale(format!(
+            "Headscale at {} has {} users called '{name}'; a peer can't tell them apart",
+            server.server_url,
+            found.len() + 1
+        ))),
+    }
+}
+
+/// Log a device in as `user`: the login it started from the Tailscale app
+/// (its id, `hskey-authreq-...`, is on the page the app opens) becomes a
+/// node of that user. Returns the node.
+pub fn register(
+    server: &HeadscaleServer,
+    api: &dyn HeadscaleApi,
+    user: &str,
+    auth_id: &str,
+) -> Result<Node> {
+    #[derive(Deserialize)]
+    struct Registered {
+        node: WireNode,
+    }
+    // Headscale picks the user by name: make sure the name is one user's.
+    if unique_user(server, api, user)?.is_none() {
+        return Err(no_user(server, user));
+    }
+    const PATH: &str = "/api/v1/auth/register";
+    let request = serde_json::json!({ "user": user, "authId": auth_id });
+    let body = post(server, api, PATH, &request)?;
+    let registered: Registered = parse(server, PATH, &body)?;
+    registered.node.into_node(server, PATH)
+}
+
+/// The login id in what someone pasted: the id itself, or the address of
+/// the page the Tailscale app opened (`.../register/hskey-authreq-...`).
+pub fn auth_id(pasted: &str) -> std::result::Result<&str, String> {
+    const PREFIX: &str = "hskey-authreq-";
+    let id = pasted
+        .trim()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let random = id.strip_prefix(PREFIX).unwrap_or_default();
+    if random.len() == 24 && random.chars().all(|c| c.is_ascii_hexdigit()) {
+        Ok(id)
+    } else {
+        Err(format!(
+            "'{pasted}' isn't a Headscale login id: it looks like {PREFIX} and 24 hex digits, on the page the Tailscale app opens"
+        ))
+    }
 }
 
 /// A single-use pre-auth key for `user`, void after `expires` (UTC
@@ -193,6 +319,67 @@ pub fn create_pre_auth_key(
     Ok(Secret::new(created.pre_auth_key.key))
 }
 
+/// How a device logs in as a Tailscale peer's Headscale user: a fresh
+/// single-use pre-auth key, void at the start of `expires` (UTC), for a
+/// computer, and the steps for a phone or TV, whose app signs in through
+/// Headscale's page instead (`parallax peer register`).
+#[derive(Debug)]
+pub struct Login {
+    pub key: Secret,
+    pub expires: crate::date::Date,
+}
+
+/// A new [`Login`] for `user`, which must exist. The key works until the
+/// end of the next day (UTC), as the subnet router's does.
+pub fn login(
+    server: &HeadscaleServer,
+    api: &dyn HeadscaleApi,
+    user: &str,
+    today: crate::date::Date,
+) -> Result<Login> {
+    let Some(found) = unique_user(server, api, user)? else {
+        return Err(no_user(server, user));
+    };
+    login_for(server, api, &found, today)
+}
+
+/// [`login`] for a user already looked up.
+pub fn login_for(
+    server: &HeadscaleServer,
+    api: &dyn HeadscaleApi,
+    user: &User,
+    today: crate::date::Date,
+) -> Result<Login> {
+    let expires = crate::date::Date::from_unix_days(today.to_unix_days() + 2);
+    let key = create_pre_auth_key(server, api, user.id, expires)?;
+    Ok(Login { key, expires })
+}
+
+fn no_user(server: &HeadscaleServer, user: &str) -> Error {
+    Error::Headscale(format!(
+        "Headscale at {} has no user '{user}'; create it with `headscale users create {user}`, or remove the peer and add it again",
+        server.server_url
+    ))
+}
+
+impl Login {
+    /// What `parallax export` prints for `peer`, Headscale user `user`.
+    /// It holds the key: shown once, never stored.
+    pub fn instructions(&self, server: &HeadscaleServer, peer: &str, user: &str) -> String {
+        let url = server.server_url.trim_end_matches('/');
+        format!(
+            "# Tailscale login for peer '{peer}' (Headscale user {user}).\n\
+             # On a computer: run this once. The key logs in one device, until {} 00:00 UTC.\n\
+             tailscale up --login-server {url} --auth-key {}\n\
+             # On a phone or TV: in the Tailscale app, use the custom server {url} and\n\
+             # sign in. Then approve the login with the id on the page it opens:\n\
+             #   parallax peer register {peer} <id>\n",
+            self.expires,
+            self.key.expose()
+        )
+    }
+}
+
 /// Approve exactly `routes` for node `id`; any other approved route is
 /// withdrawn.
 pub fn approve_routes(
@@ -206,11 +393,32 @@ pub fn approve_routes(
     post(server, api, &path, &serde_json::json!({ "routes": routes })).map(drop)
 }
 
-/// The address of every node that has an IPv4 one.
-pub fn tailnet(nodes: &[Node]) -> Tailnet {
+/// The nodes that can be peers: those with a user, no tags and an IPv4
+/// address, whose user's name no other user in `users` has. A second user
+/// of the same name (possible with OIDC logins) may have no nodes at all,
+/// so the node list alone can't tell.
+pub fn tailnet(nodes: &[Node], users: &[User]) -> Tailnet {
+    // The one user of the node's name must be the node's own: the users
+    // were listed before the nodes, and another of that name may have come
+    // since.
+    let unique = |n: &Node| {
+        let mut named = users.iter().filter(|u| u.name == n.user);
+        match (named.next(), named.next()) {
+            (Some(only), None) => n.user_id == Some(only.id),
+            _ => false,
+        }
+    };
     nodes
         .iter()
-        .filter_map(|n| Some((n.id, n.address?)))
+        .filter(|n| n.tags.is_empty() && unique(n))
+        .filter_map(|n| {
+            let member = Member {
+                user_id: n.user_id?,
+                user: n.user.clone(),
+                address: n.address?,
+            };
+            Some((n.id, member))
+        })
         .collect()
 }
 
@@ -219,103 +427,142 @@ pub fn changes(before: Option<&Tailnet>, after: &Tailnet) -> Vec<String> {
     let empty = Tailnet::new();
     let before = before.unwrap_or(&empty);
     let mut lines = Vec::new();
-    for (id, address) in after {
+    for (id, m) in after {
+        let (user, address) = (&m.user, m.address);
         match before.get(id) {
-            Some(old) if old == address => {}
-            Some(old) => lines.push(format!("Headscale node {id} moved from {old} to {address}")),
-            None => lines.push(format!("Headscale node {id} is {address}")),
+            Some(old) if old == m => {}
+            Some(old) if old.user_id == m.user_id && old.user != m.user => {
+                lines.push(format!(
+                    "Headscale node {id}: its user {} is now called {user}",
+                    old.user
+                ));
+                if old.address != address {
+                    lines.push(format!(
+                        "Headscale node {id} of user {user} moved from {} to {address}",
+                        old.address
+                    ));
+                }
+            }
+            Some(old) if old.user_id != m.user_id => lines.push(format!(
+                "Headscale node {id} moved from user {} to user {user}, at {address}",
+                old.user
+            )),
+            Some(old) => lines.push(format!(
+                "Headscale node {id} of user {user} moved from {} to {address}",
+                old.address
+            )),
+            None => lines.push(format!("Headscale node {id} of user {user} is {address}")),
         }
     }
-    for id in before.keys().filter(|id| !after.contains_key(id)) {
-        lines.push(format!("Headscale node {id} is gone"));
+    for (id, old) in before.iter().filter(|(id, _)| !after.contains_key(id)) {
+        lines.push(format!("Headscale node {id} of user {} is gone", old.user));
     }
     lines
 }
 
-/// Each Tailscale peer that names a node, with that node if Headscale has it.
-fn peer_nodes<'a>(config: &'a Config, nodes: &'a [Node]) -> Vec<(&'a str, u64, Option<&'a Node>)> {
+/// The peer that is Headscale user `user`, if any.
+fn peer_of<'a>(config: &'a Config, user: &str) -> Option<&'a str> {
+    tailscale_peers(config)
+        .find(|(_, u)| *u == user)
+        .map(|(name, _)| name)
+}
+
+/// Each Tailscale peer's name and Headscale user.
+fn tailscale_peers(config: &Config) -> impl Iterator<Item = (&str, &str)> {
     config
         .peers
         .iter()
         .filter(|p| p.transport == TransportKind::Tailscale)
-        .filter_map(|p| {
-            let id = p.tailscale.as_ref()?.node_id?;
-            Some((p.name.as_str(), id, nodes.iter().find(|n| n.id == id)))
-        })
-        .collect()
+        .filter_map(|p| Some((p.name.as_str(), p.tailscale.as_ref()?.user.as_str())))
+}
+
+/// Why a Tailscale peer's user gets no access, if it doesn't: missing in
+/// Headscale, or its name shared by several users.
+fn user_problem(user: &str, users: &[User]) -> Option<String> {
+    match users.iter().filter(|u| u.name == user).count() {
+        0 => Some(format!("Headscale has no user '{user}'")),
+        1 => None,
+        n => Some(format!(
+            "{n} Headscale users are called '{user}', so none of their nodes get its grants"
+        )),
+    }
 }
 
 /// `parallax headscale status`: Headscale's version, users and nodes, and
-/// which peer each node is.
+/// which peer each user is.
 pub fn status(config: &Config, api: &dyn HeadscaleApi) -> Result<Vec<String>> {
     let server = &config.server.headscale;
     let version = version(server, api)?;
     let users = users(server, api)?;
     let nodes = nodes(server, api)?;
     let mut lines = vec![format!("Headscale {version} at {}", server.server_url)];
-    lines.extend(
-        users
-            .iter()
-            .map(|u| format!("user {} (id {})", u.name, u.id)),
-    );
-    let peers = peer_nodes(config, &nodes);
+    for u in &users {
+        let peer = peer_of(config, &u.name).map_or("no peer".into(), |p| format!("peer {p}"));
+        let count = nodes.iter().filter(|n| n.user_id == Some(u.id)).count();
+        lines.push(format!(
+            "user {} (id {}): {peer}, {count} node{}",
+            u.name,
+            u.id,
+            if count == 1 { "" } else { "s" }
+        ));
+    }
     for n in &nodes {
         let address = n
             .address
             .map_or("no IPv4 address".into(), |a| a.to_string());
         let online = if n.online { "online" } else { "offline" };
-        let peer = peers
-            .iter()
-            .filter(|(_, id, _)| *id == n.id)
-            .map(|(name, _, _)| format!("peer {name}"))
-            .collect::<Vec<_>>();
-        let peer = if peer.is_empty() {
-            "no peer".to_string()
+        let owner = if !n.tags.is_empty() {
+            format!("tags {}, never a peer", n.tags.join(","))
+        } else if n.user_id.is_none() {
+            "no user".into()
         } else {
-            peer.join(", ")
+            format!("user {}", n.user)
         };
         lines.push(format!(
-            "node {} {}: user {}, {address}, {online}; {peer}",
-            n.id, n.name, n.user
+            "node {} {}: {owner}, {address}, {online}",
+            n.id, n.name
         ));
     }
-    for (name, id, _) in peers.iter().filter(|(_, _, node)| node.is_none()) {
-        lines.push(format!("peer {name}: node {id} isn't in Headscale"));
+    for (name, user) in tailscale_peers(config) {
+        if let Some(problem) = user_problem(user, &users) {
+            lines.push(format!("peer {name}: {problem}"));
+        }
     }
     Ok(lines)
 }
 
-/// `parallax doctor`: whether Headscale answers with the nodes the
-/// Tailscale peers name. Not asked while no peer names one.
+/// `parallax doctor`: whether Headscale answers, with a user for every
+/// Tailscale peer. Not asked while no peer is on Tailscale.
 pub fn check(config: &Config, api: &dyn HeadscaleApi) -> Check {
     let server = &config.server.headscale;
     let outcome = if !needed(config) {
-        Outcome::Ok("not asked: no Tailscale peer names a Headscale node".into())
+        Outcome::Ok("not asked: no peer is on Tailscale".into())
     } else {
-        match version(server, api).and_then(|v| Ok((v, nodes(server, api)?))) {
+        let answer =
+            version(server, api).and_then(|v| Ok((v, users(server, api)?, nodes(server, api)?)));
+        match answer {
             // A warning: the gateway runs without Headscale (WireGuard,
             // DNS, the proxy), and doctor gates its start.
             Err(e) => Outcome::Warn(format!(
-                "{e}. The daemon keeps the addresses Headscale last gave; after a restart, Tailscale peers that name a node get no access until it answers"
+                "{e}. The daemon keeps the nodes Headscale last listed; after a restart, Tailscale peers get no access until it answers"
             )),
-            Ok((version, nodes)) => {
-                let peers = peer_nodes(config, &nodes);
-                let missing: Vec<String> = peers
-                    .iter()
-                    .filter(|(_, _, n)| n.is_none_or(|n| n.address.is_none()))
-                    .map(|(name, id, _)| format!("{name} (node {id})"))
+            Ok((version, users, nodes)) => {
+                let problems: Vec<String> = tailscale_peers(config)
+                    .filter_map(|(name, user)| {
+                        user_problem(user, &users).map(|p| format!("peer {name}: {p}"))
+                    })
                     .collect();
-                if missing.is_empty() {
+                if problems.is_empty() {
                     Outcome::Ok(format!(
-                        "{version} at {}: {} nodes, every Tailscale peer's node has an address",
+                        "{version} at {}: {} nodes, a user for every Tailscale peer",
                         server.server_url,
                         nodes.len()
                     ))
                 } else {
                     Outcome::Warn(format!(
-                        "{version} at {}: no address for {}; those peers get no access",
+                        "{version} at {}: {}; those peers get no access",
                         server.server_url,
-                        missing.join(", ")
+                        problems.join("; ")
                     ))
                 }
             }
@@ -347,7 +594,38 @@ struct WireNode {
     #[serde(default)]
     user: Option<WireUser>,
     #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
     online: bool,
+}
+
+impl WireNode {
+    fn into_node(self, server: &HeadscaleServer, path: &str) -> Result<Node> {
+        let user_id = self
+            .user
+            .as_ref()
+            .map(|u| id(server, path, &u.id))
+            .transpose()?;
+        // Headscale's IPv4 prefix is configurable; the firewall only takes
+        // Tailscale traffic from the Tailscale range.
+        let address = self
+            .ip_addresses
+            .iter()
+            .filter_map(|a| a.parse::<Ipv4Addr>().ok())
+            .find(|a| TAILSCALE_CGNAT.contains(a));
+        Ok(Node {
+            id: id(server, path, &self.id)?,
+            name: self.given_name,
+            user: self.user.map(|u| u.name).unwrap_or_default(),
+            user_id,
+            tags: self.tags,
+            address,
+            online: self.online,
+            node_key: self.node_key,
+            available_routes: self.available_routes,
+            approved_routes: self.approved_routes,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -490,6 +768,8 @@ mod tests {
                 id: 1,
                 name: "sister-phone".into(),
                 user: "sister".into(),
+                user_id: Some(1),
+                tags: vec![],
                 address: Some(Ipv4Addr::new(100, 64, 0, 1)),
                 online: true,
                 node_key:
@@ -511,8 +791,8 @@ mod tests {
             "v0.29.1-0.20261125200334-d9bf885c4911"
         );
         assert_eq!(
-            tailnet(&nodes),
-            Tailnet::from([(1, Ipv4Addr::new(100, 64, 0, 1))])
+            tailnet(&nodes, &sister()),
+            Tailnet::from([(1, member(1, "sister", Ipv4Addr::new(100, 64, 0, 1)))])
         );
     }
 
@@ -522,7 +802,7 @@ mod tests {
         let api = FakeHeadscale::new().reply("/api/v1/node", 200, &body);
         let nodes = nodes(&server(), &api).unwrap();
         assert_eq!(nodes[0].address, None);
-        assert!(tailnet(&nodes).is_empty());
+        assert!(tailnet(&nodes, &sister()).is_empty());
     }
 
     #[test]
@@ -531,7 +811,85 @@ mod tests {
         assert!(body.contains(r#""user":null"#));
         let api = FakeHeadscale::new().reply("/api/v1/node", 200, &body);
         let nodes = nodes(&server(), &api).unwrap();
-        assert_eq!((nodes[0].id, nodes[0].user.as_str()), (1, ""));
+        assert_eq!(
+            (nodes[0].id, nodes[0].user.as_str(), nodes[0].user_id),
+            (1, "", None)
+        );
+        assert!(
+            tailnet(&nodes, &sister()).is_empty(),
+            "no user: never a peer"
+        );
+    }
+
+    #[test]
+    fn a_tagged_node_is_never_a_peer() {
+        let body = NODES.replace(r#""tags":[]"#, r#""tags":["tag:server"]"#);
+        let api = FakeHeadscale::new().reply("/api/v1/node", 200, &body);
+        let nodes = nodes(&server(), &api).unwrap();
+        assert_eq!(nodes[0].tags, vec!["tag:server"]);
+        assert!(tailnet(&nodes, &sister()).is_empty());
+    }
+
+    /// The users in [`USERS`].
+    fn sister() -> Vec<User> {
+        vec![User {
+            id: 1,
+            name: "sister".into(),
+        }]
+    }
+
+    #[test]
+    fn a_name_another_user_shares_has_no_nodes_even_if_that_one_has_none() {
+        let api = FakeHeadscale::new().reply("/api/v1/node", 200, NODES);
+        let nodes = nodes(&server(), &api).unwrap();
+        let mut users = sister();
+        users.push(User {
+            id: 2,
+            name: "sister".into(),
+        });
+        assert!(tailnet(&nodes, &users).is_empty());
+    }
+
+    fn member(user_id: u64, user: &str, address: Ipv4Addr) -> Member {
+        Member {
+            user_id,
+            user: user.into(),
+            address,
+        }
+    }
+
+    #[test]
+    fn a_users_nodes_unless_two_users_share_its_name() {
+        let a = Ipv4Addr::new(100, 64, 0, 1);
+        let b = Ipv4Addr::new(100, 64, 0, 2);
+        let c = Ipv4Addr::new(100, 64, 0, 3);
+        let mut tailnet = Tailnet::from([
+            (1, member(4, "grandma", b)),
+            (2, member(4, "grandma", a)),
+            (3, member(5, "stranger", c)),
+        ]);
+        let ids: Vec<(u64, Ipv4Addr)> = nodes_of(&tailnet, "grandma")
+            .into_iter()
+            .map(|(id, m)| (id, m.address))
+            .collect();
+        assert_eq!(ids, vec![(1, b), (2, a)]);
+        assert_eq!(addresses_of(&tailnet, "grandma"), vec![a, b]);
+        assert!(addresses_of(&tailnet, "nobody").is_empty());
+        // An OIDC login can make a second user of the same name.
+        tailnet.insert(7, member(6, "grandma", c));
+        assert!(addresses_of(&tailnet, "grandma").is_empty());
+    }
+
+    #[test]
+    fn user_names_follow_headscales_rule_in_ascii() {
+        for ok in ["grandma", "sister-phone", "a.b_c", "mom@home", "ab"] {
+            assert_eq!(check_user_name(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "a", "1mom", "-mom", "mom dad", "mom@a@b", "måmma", "mom?x=1", "mom&a",
+        ] {
+            assert!(check_user_name(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -568,30 +926,45 @@ mod tests {
     fn changes_name_new_moved_and_gone_nodes() {
         let a = Ipv4Addr::new(100, 64, 0, 1);
         let b = Ipv4Addr::new(100, 64, 0, 2);
-        let before = Tailnet::from([(1, a), (2, b)]);
-        let after = Tailnet::from([(1, b), (3, a)]);
+        let before = Tailnet::from([
+            (1, member(4, "grandma", a)),
+            (2, member(4, "grandma", b)),
+            (4, member(4, "grandma", b)),
+        ]);
+        let after = Tailnet::from([
+            (1, member(4, "grandma", b)),
+            (3, member(5, "stranger", a)),
+            (4, member(5, "stranger", b)),
+        ]);
         assert_eq!(
             changes(Some(&before), &after),
             vec![
-                "Headscale node 1 moved from 100.64.0.1 to 100.64.0.2",
-                "Headscale node 3 is 100.64.0.1",
-                "Headscale node 2 is gone",
+                "Headscale node 1 of user grandma moved from 100.64.0.1 to 100.64.0.2",
+                "Headscale node 3 of user stranger is 100.64.0.1",
+                "Headscale node 4 moved from user grandma to user stranger, at 100.64.0.2",
+                "Headscale node 2 of user grandma is gone",
             ]
         );
         assert!(changes(Some(&after), &after).is_empty());
+        let renamed = Tailnet::from([(1, member(4, "granny", a))]);
+        assert_eq!(
+            changes(
+                Some(&Tailnet::from([(1, member(4, "grandma", a))])),
+                &renamed
+            ),
+            vec!["Headscale node 1: its user grandma is now called granny"]
+        );
     }
 
-    /// The canonical scenario plus a Tailscale peer named after node `id`.
-    fn with_node(id: u64) -> Config {
+    /// The canonical scenario plus a Tailscale peer that is Headscale user
+    /// `user`.
+    fn with_user(user: &str) -> Config {
         let mut config = crate::testing::canonical_config();
         let mut peer = config.peers[0].clone();
         peer.name = "sister-tablet".into();
         peer.transport = TransportKind::Tailscale;
         peer.wireguard = None;
-        peer.tailscale = Some(crate::model::TailscalePeer {
-            node_id: Some(id),
-            address: None,
-        });
+        peer.tailscale = Some(crate::model::TailscalePeer { user: user.into() });
         config.peers.push(peer);
         config.server.headscale = server();
         config
@@ -605,60 +978,149 @@ mod tests {
     }
 
     #[test]
-    fn status_says_which_peer_each_node_is() {
-        let lines = status(&with_node(1), &answering()).unwrap();
+    fn status_says_which_peer_each_user_is() {
+        let lines = status(&with_user("sister"), &answering()).unwrap();
         assert_eq!(
             lines,
             vec![
                 "Headscale v0.29.1-0.20261125200334-d9bf885c4911 at https://headscale.mydomain.com",
-                "user sister (id 1)",
-                "node 1 sister-phone: user sister, 100.64.0.1, online; peer sister-tablet",
+                "user sister (id 1): peer sister-tablet, 1 node",
+                "node 1 sister-phone: user sister, 100.64.0.1, online",
             ]
         );
-        let lines = status(&with_node(7), &answering()).unwrap();
+        let lines = status(&with_user("brother"), &answering()).unwrap();
+        assert_eq!(lines[1], "user sister (id 1): no peer, 1 node");
         assert_eq!(
-            lines[2],
-            "node 1 sister-phone: user sister, 100.64.0.1, online; no peer"
+            lines[3],
+            "peer sister-tablet: Headscale has no user 'brother'"
         );
-        assert_eq!(lines[3], "peer sister-tablet: node 7 isn't in Headscale");
     }
 
     #[test]
-    fn doctor_asks_only_when_a_peer_names_a_node() {
+    fn doctor_asks_only_when_a_peer_is_on_tailscale() {
         let api = FakeHeadscale::new();
         let quiet = check(&crate::testing::canonical_config(), &api);
         assert!(matches!(quiet.outcome, Outcome::Ok(_)), "{quiet:?}");
         assert!(api.asked.borrow().is_empty());
 
         assert!(matches!(
-            check(&with_node(1), &answering()).outcome,
+            check(&with_user("sister"), &answering()).outcome,
             Outcome::Ok(_)
         ));
-        let Outcome::Warn(w) = check(&with_node(7), &answering()).outcome else {
+        let Outcome::Warn(w) = check(&with_user("brother"), &answering()).outcome else {
             panic!("not a warning");
         };
-        assert!(w.contains("sister-tablet (node 7)"), "{w}");
+        assert!(
+            w.contains("peer sister-tablet: Headscale has no user 'brother'"),
+            "{w}"
+        );
         // Never a failure: doctor gates the gateway's start.
-        let Outcome::Warn(f) = check(&with_node(1), &FakeHeadscale::new()).outcome else {
+        let Outcome::Warn(f) = check(&with_user("sister"), &FakeHeadscale::new()).outcome else {
             panic!("not a warning");
         };
         assert!(f.contains("connection refused"), "{f}");
     }
 
     #[test]
-    fn needed_only_with_a_tailscale_peer_that_has_a_node() {
-        let mut config = crate::testing::canonical_config();
-        assert!(!needed(&config));
-        let mut peer = config.peers[0].clone();
-        peer.name = "sister-tablet".into();
-        peer.transport = TransportKind::Tailscale;
-        peer.wireguard = None;
-        peer.tailscale = Some(crate::model::TailscalePeer::default());
-        config.peers.push(peer);
-        assert!(!needed(&config));
-        if let Some(t) = config.peers.last_mut().and_then(|p| p.tailscale.as_mut()) {
-            t.node_id = Some(1);
+    fn doctor_warns_about_a_name_two_users_share() {
+        let users = r#"{"users":[{"id":"1","name":"sister"},{"id":"2","name":"sister","provider":"oidc"}]}"#;
+        let api = answering().reply("/api/v1/user", 200, users);
+        let Outcome::Warn(w) = check(&with_user("sister"), &api).outcome else {
+            panic!("not a warning");
+        };
+        assert!(w.contains("2 Headscale users are called 'sister'"), "{w}");
+    }
+
+    #[test]
+    fn an_existing_user_comes_with_its_device_count() {
+        let api = answering();
+        let (user, nodes) = existing_user(&server(), &api, "sister").unwrap().unwrap();
+        assert_eq!((user.id, nodes), (1, 1));
+        assert!(existing_user(&server(), &api, "brother").unwrap().is_none());
+        let users = r#"{"users":[{"id":"1","name":"sister"},{"id":"2","name":"sister"}]}"#;
+        let api = answering().reply("/api/v1/user", 200, users);
+        let e = existing_user(&server(), &api, "sister")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("has 2 users called 'sister'"), "{e}");
+    }
+
+    /// The node in [`NODES`], as Headscale answers a registration.
+    fn registered() -> String {
+        let node = NODES
+            .strip_prefix(r#"{"nodes":["#)
+            .and_then(|n| n.strip_suffix("]}"))
+            .unwrap();
+        format!(r#"{{"node":{node}}}"#)
+    }
+
+    #[test]
+    fn a_login_from_the_app_becomes_a_node_of_the_user() {
+        let api = answering().reply("POST /api/v1/auth/register", 200, &registered());
+        let id = "hskey-authreq-0123456789abcdef01234567";
+        let node = register(&server(), &api, "sister", id).unwrap();
+        assert_eq!((node.id, node.user_id), (1, Some(1)));
+        let posted = api.posted.borrow();
+        let body: serde_json::Value = serde_json::from_str(&posted[0].1).unwrap();
+        assert_eq!(posted[0].0, "/api/v1/auth/register");
+        assert_eq!(body, serde_json::json!({ "user": "sister", "authId": id }));
+    }
+
+    #[test]
+    fn a_login_id_is_found_in_the_page_address() {
+        let id = "hskey-authreq-0123456789abcdef01234567";
+        assert_eq!(auth_id(id), Ok(id));
+        let page = format!("https://headscale.mydomain.com/register/{id}");
+        assert_eq!(auth_id(&page), Ok(id));
+        assert_eq!(auth_id(&format!(" {page}/ ")), Ok(id));
+        for bad in [
+            "",
+            "hskey-authreq-short",
+            "hskey-auth-0123456789abcdef01234567",
+            "hskey-authreq-0123456789abcdef0123456z",
+        ] {
+            assert!(auth_id(bad).is_err(), "{bad}");
         }
-        assert!(needed(&config));
+    }
+
+    #[test]
+    fn a_login_is_a_fresh_single_use_key_for_the_user() {
+        const KEY: &str = r#"{"preAuthKey":{"id":"9","key":"hskey-auth-test-0123456789"}}"#;
+        let api = answering().reply("POST /api/v1/preauthkey", 200, KEY);
+        let today = crate::testing::today();
+        let login = login(&server(), &api, "sister", today).unwrap();
+        assert_eq!(login.expires.to_unix_days(), today.to_unix_days() + 2);
+        let posted = api.posted.borrow();
+        let body: serde_json::Value = serde_json::from_str(&posted[0].1).unwrap();
+        assert_eq!(body["user"], "1");
+        assert_eq!(body["reusable"], false);
+        let text = login.instructions(&server(), "sister-tablet", "sister");
+        assert!(
+            text.contains("tailscale up --login-server https://headscale.mydomain.com --auth-key hskey-auth-test-0123456789"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("until {} 00:00 UTC", login.expires)),
+            "{text}"
+        );
+        assert!(
+            text.contains("parallax peer register sister-tablet <id>"),
+            "{text}"
+        );
+        assert!(
+            !format!("{login:?}").contains("hskey-auth-test"),
+            "the key is redacted"
+        );
+
+        let e = super::login(&server(), &answering(), "brother", today)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("has no user 'brother'"), "{e}");
+    }
+
+    #[test]
+    fn needed_with_any_tailscale_peer() {
+        assert!(!needed(&crate::testing::canonical_config()));
+        assert!(needed(&with_user("sister")));
     }
 }

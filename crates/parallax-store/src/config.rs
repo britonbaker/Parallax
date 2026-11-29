@@ -643,7 +643,7 @@ impl Store {
             .rows(
                 "SELECT id, name, transport, enabled, expires,
                     wireguard_public_key, wireguard_address, wireguard_private_key,
-                    wireguard_preshared_key, tailscale, tailscale_node_id, tailscale_address,
+                    wireguard_preshared_key, tailscale, tailscale_user,
                     wireguard_dns, wireguard_allowed_ips, wireguard_mtu,
                     wireguard_persistent_keepalive, wireguard_visible_networks_limited,
                     log, log_dns
@@ -660,7 +660,7 @@ impl Store {
                 Some(public_key) => {
                     let missing = |what: &str| Error::Stored(format!("{at}: no wireguard {what}"));
                     let limited: bool = r
-                        .get::<Option<bool>>(16)?
+                        .get::<Option<bool>>(15)?
                         .ok_or_else(|| missing("visible networks"))?;
                     Some(WireGuardPeer {
                         public_key: parse(&at, "wireguard public key", &public_key)?,
@@ -670,19 +670,19 @@ impl Store {
                         dns: variant(
                             &at,
                             "wireguard dns",
-                            &r.get::<Option<String>>(12)?.ok_or_else(|| missing("dns"))?,
+                            &r.get::<Option<String>>(11)?.ok_or_else(|| missing("dns"))?,
                         )?,
                         allowed_ips: variant(
                             &at,
                             "wireguard allowed_ips",
-                            &r.get::<Option<String>>(13)?
+                            &r.get::<Option<String>>(12)?
                                 .ok_or_else(|| missing("allowed_ips"))?,
                         )?,
-                        mtu: small_opt(&at, "wireguard mtu", r.get(14)?)?,
+                        mtu: small_opt(&at, "wireguard mtu", r.get(13)?)?,
                         persistent_keepalive: small_opt(
                             &at,
                             "wireguard persistent_keepalive",
-                            r.get(15)?,
+                            r.get(14)?,
                         )?,
                         visible_networks: if limited {
                             Some(
@@ -702,17 +702,10 @@ impl Store {
                 None => None,
             };
             let tailscale = if r.get::<bool>(9)? {
-                Some(TailscalePeer {
-                    node_id: r
-                        .get::<Option<i64>>(10)?
-                        .map(|id| {
-                            u64::try_from(id).map_err(|_| {
-                                Error::Stored(format!("{at}: tailscale node id {id} is negative"))
-                            })
-                        })
-                        .transpose()?,
-                    address: parse_opt(&at, "tailscale address", r.get(11)?)?,
-                })
+                let user = r
+                    .get::<Option<String>>(10)?
+                    .ok_or_else(|| Error::Stored(format!("{at}: no tailscale user")))?;
+                Some(TailscalePeer { user })
             } else {
                 None
             };
@@ -725,8 +718,8 @@ impl Store {
                         id,
                     )
                     .await?,
-                log: variant_opt(&at, "log", r.get(17)?)?,
-                log_dns: r.get(18)?,
+                log: variant_opt(&at, "log", r.get(16)?)?,
+                log_dns: r.get(17)?,
                 transport: variant(&at, "transport", &r.get::<String>(2)?)?,
                 enabled: r.get(3)?,
                 expires: parse_opt(&at, "expires", r.get(4)?)?,
@@ -748,16 +741,6 @@ impl Store {
             let at = format!("peer '{}'", p.name);
             let wg = p.wireguard.as_ref();
             let ts = p.tailscale.as_ref();
-            let node_id = ts
-                .and_then(|t| t.node_id)
-                .map(|id| {
-                    i64::try_from(id).map_err(|_| {
-                        Error::Invalid(format!(
-                            "{at}: tailscale node id {id} is too large to store"
-                        ))
-                    })
-                })
-                .transpose()?;
             let id = self
                 .upsert(
                     "peers",
@@ -808,11 +791,7 @@ impl Store {
                             wg.map(|w| w.visible_networks.is_some()).into(),
                         ),
                         ("tailscale", ts.is_some().into()),
-                        ("tailscale_node_id", node_id.into()),
-                        (
-                            "tailscale_address",
-                            ts.and_then(|t| t.address).map(|a| a.to_string()).into(),
-                        ),
+                        ("tailscale_user", ts.map(|t| t.user.to_string()).into()),
                     ],
                 )
                 .await?;

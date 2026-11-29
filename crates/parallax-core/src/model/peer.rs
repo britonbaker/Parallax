@@ -132,14 +132,11 @@ impl WireGuardPeer {
     }
 }
 
-/// Tailscale identity of a peer (M2: driven through the Headscale API).
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Tailscale identity of a peer: a Headscale user. Every node that user
+/// logs in gets the peer's grants (ADR 0016).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TailscalePeer {
-    /// Headscale node id once the device has registered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<u64>,
-    /// Tailscale address as assigned by Headscale.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub address: Option<Ipv4Addr>,
+    /// The Headscale user's name.
+    pub user: String,
 }

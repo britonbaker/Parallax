@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Artifact, ArtifactKind};
 use crate::model::{Proto, Rule, TransportKind};
-use crate::transport::{self, TailscaleTransport};
+use crate::transport;
 use crate::validate::Model;
 use crate::{Error, Result};
 
@@ -323,7 +323,7 @@ pub fn overlap(served: &ProxyRoutes, new: &ProxyRoutes, moved: &[Ipv4Addr]) -> P
 }
 
 /// The devices that may hold each tunnel address: a WireGuard key, or a
-/// Tailscale node (a peer that names none yet: the peer). Kept by the
+/// Tailscale node of a user, in one Headscale. Kept by the
 /// daemon so narrowing knows which addresses may still be someone else's
 /// ([`overlap`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -342,14 +342,17 @@ impl Holders {
             }
         }
         for p in model.peers_on(TransportKind::Tailscale) {
-            let Some(addr) = TailscaleTransport::address(model, p) else {
+            let (Some(ts), Some(tailnet)) = (&p.tailscale, model.tailnet()) else {
                 continue;
             };
-            let device = match p.tailscale.as_ref().and_then(|t| t.node_id) {
-                Some(id) => format!("tailscale node {id}"),
-                None => format!("tailscale peer {}", p.name),
-            };
-            held.entry(addr).or_default().insert(device);
+            // The user and the Headscale too: a node that changed hands, or
+            // one of another Headscale, is another device.
+            let at = model.server().headscale.server_url.trim_end_matches('/');
+            for (id, m) in crate::headscale::nodes_of(tailnet, &ts.user) {
+                held.entry(m.address)
+                    .or_default()
+                    .insert(format!("tailscale node {id} of user {} at {at}", m.user_id));
+            }
         }
         Holders(held)
     }
@@ -466,8 +469,7 @@ mod tests {
         peer.transport = crate::model::TransportKind::Tailscale;
         peer.wireguard = None;
         peer.tailscale = Some(crate::model::TailscalePeer {
-            node_id: Some(1),
-            address: None,
+            user: "sister".into(),
         });
         let model = Model::resolve(&cfg, today()).unwrap();
         assert!(build(&model).site("immich.mydomain.com").is_none());

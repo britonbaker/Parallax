@@ -372,9 +372,10 @@ and check a change before restarting it:
 sudo docker compose run --rm headscale check config -f /etc/headscale/config.yaml
 ```
 
-Parallax reads Headscale's nodes through its API at
-`server.headscale.server_url`, with an admin API key. Create one and put it
-where `server.headscale.api_key_file` says (`/etc/parallax/headscale-api.key`,
+Parallax reads Headscale's users and nodes, creates users and pre-auth
+keys, and approves logins through its API at `server.headscale.server_url`,
+with an admin API key. Create one and put it where
+`server.headscale.api_key_file` says (`/etc/parallax/headscale-api.key`,
 which is `docker/config/` on the host):
 
 ```sh
@@ -383,28 +384,49 @@ sudo docker compose exec headscale headscale apikeys create --expiration 365d \
 ```
 
 A key expires (90 days without `--expiration`); Parallax then keeps the
-addresses Headscale gave last, logs the refusal, and `parallax doctor` warns
+devices Headscale listed last, logs the refusal, and `parallax doctor` warns
 until there's a new key in the file. No restart is needed. Don't restart
-meanwhile: the addresses aren't stored, and peers that name a node get no
+meanwhile: what Headscale listed isn't stored, and Tailscale peers get no
 access until Headscale answers again.
 
-A Tailscale peer names its Headscale node by id, which `parallax headscale
-status` lists:
+### Tailscale peers
 
-```toml
-[[peer]]
-name = "apple-tv"
-grants = ["personal"]
-transport = "tailscale"
-[peer.tailscale]
-node_id = 3
+A Tailscale peer is a Headscale user, and every device that user logs in
+gets the peer's grants:
+
+```sh
+parallax peer add grandma --transport tailscale --grant family
 ```
 
-Its access follows the address Headscale gives that node: the daemon asks
-every 10 seconds and applies again when an address changes. Each node can be
-only one peer. `parallax
-headscale status` shows each node and its peer, and `parallax status` the
-addresses in effect.
+That creates the Headscale user `grandma` (`--user` picks another name) and
+prints a single-use pre-auth key, valid until the end of the next day
+(UTC), with the `tailscale up` command that logs a computer in with it.
+`parallax export grandma` prints a fresh one. Phones and TVs sign in from
+the Tailscale app instead: set its custom server to your `server_url` and
+sign in, and approve the login with the id on the page it opens:
+
+```sh
+parallax peer register grandma hskey-authreq-0123456789abcdef01234567
+```
+
+The page's whole address works too. To give grants to a Headscale user that
+exists already (one you made before, or one whose devices are logged in),
+add `--existing`; without it, `peer add` refuses a user that exists, so a
+typo can't give someone else's devices access. The user `parallax` is the
+subnet router's and can't be a peer. Tagged devices belong to their tags,
+not to a user, so they never get a peer's grants.
+
+The daemon asks Headscale for its nodes every 10 seconds and applies again
+when a user's devices or their addresses change, so a new device gets its
+access within that. `parallax headscale status` shows each user with its
+peer and devices, and `parallax status` the devices in effect.
+`parallax peer remove` takes the grants away; the Headscale user and its
+devices stay in Headscale until you remove them there (`headscale nodes
+delete`, `headscale users destroy`).
+
+Until step 12's policy, Headscale's own ACL decides what devices on the
+tailnet reach of each other directly; Parallax decides what they reach
+through the gateway.
 
 ### The subnet router
 

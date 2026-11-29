@@ -25,6 +25,8 @@ pub struct ProvisionOptions {
     /// Also issue a preshared key (WireGuard only).
     pub preshared_key: bool,
     pub expires: Option<crate::date::Date>,
+    /// The Headscale user a Tailscale peer is (default: its name).
+    pub user: Option<String>,
 }
 
 /// Per-transport responsibilities. Everything not listed here is shared.
