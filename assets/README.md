@@ -38,6 +38,7 @@ The gateway uses Bead with grey beams; the desktop client uses red. That is how 
 | `app-macos.svg`, `app-macos-glow-1024.png` | The same icon drawn from `app.svg`, if a vector-only Mac icon is preferred. |
 | `app-windows.ico` | 16, 20, 24, 32, 40, 48, 64 and 256 px. |
 | `app-linux-<size>.png` | `hicolor` sizes 16–512. `app-linux-symbolic.svg` is the one-colour symbolic icon. |
+| `alt-icons/app-<name>-1024.png` | Optional alternate app icons for an icon picker: `glow`, `flat`, `close-up`, `asleep`, `winter`. Full-bleed 1024 squares; the OS adds the corner mask. The default stays `app-macos-1024.png`. |
 | `icon-composer/` | Optional: flat layers for Apple's Icon Composer (Liquid Glass). See its README. |
 
 ### `client/tray/`
