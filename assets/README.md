@@ -70,7 +70,7 @@ The wordmark is set in **Allo** by Josh Puckett, at weight 850 and roundness 45,
 
 ## Building
 
-`build.sh` regenerates every PNG, ICO and ICNS that has an SVG master. It needs `rsvg-convert`, ImageMagick 7 and `oxipng`; the install lines are at the top of the script.
+`build.sh` regenerates every PNG, ICO and ICNS that has an SVG master. It needs `rsvg-convert` and ImageMagick (6 or 7); `oxipng` is optional and only shrinks the files. The install lines are at the top of the script. The committed PNGs were rasterised in Chrome, so a rebuild with librsvg gives the glow app icon slightly sharper beams; the tray icons come out the same.
 
 Eleven files are renders of Bead in 3D rather than drawings, so they have no SVG master: `brand/avatar.png`, `brand/social-preview.png`, `client/app-macos-1024.png`, `client/app-macos.icns` the favicons `gateway/favicon.ico`, `favicon-32.png` and `favicon-180.png`, and the gateway app icons `apple-touch-icon.png`, `icon-192.png`, `icon-512.png` and `icon-maskable-512.png`. They are stored as dithered 256-colour PNGs, because their film grain doesn't compress losslessly.
 
