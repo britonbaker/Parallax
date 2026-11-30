@@ -1,3 +1,5 @@
+<img src="assets/brand/social-preview.png" alt="Parallax: every network, no collisions">
+
 # Parallax
 
 A Linux VPN gateway written in Rust that puts WireGuard and Tailscale (via
