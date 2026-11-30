@@ -8,7 +8,8 @@
 #
 # Not rebuilt here, because they are renders of Bead in 3D rather than drawings:
 #   brand/avatar.png, brand/social-preview.png, client/app-macos-1024.png, client/app-macos.icns,
-#   gateway/favicon.ico, gateway/favicon-32.png, gateway/favicon-180.png.
+#   gateway/favicon.ico, gateway/favicon-32.png, gateway/favicon-180.png, gateway/apple-touch-icon.png,
+#   gateway/icon-192.png, gateway/icon-512.png, gateway/icon-maskable-512.png.
 # They come from the WebGL Bead on the Parallax brand page and are stored as 256-colour PNGs (see README.md).
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -17,10 +18,7 @@ png() { rsvg-convert -w "$3" -h "$3" "$1" -o "$2"; }            # master, output
 ico() { local out=$1 src=$2; shift 2; local t=(); for s in "$@"; do png "$src" "/tmp/px-$s.png" "$s"; t+=("/tmp/px-$s.png"); done; magick "${t[@]}" "$out"; }
 
 # gateway (web GUI)
-png gateway/icon.svg gateway/icon-192.png 192
-png gateway/icon.svg gateway/icon-512.png 512
-png gateway/icon-maskable.svg gateway/icon-maskable-512.png 512
-rsvg-convert -w 180 -h 180 -b '#161517' gateway/icon.svg -o gateway/apple-touch-icon.png
+# gateway/icon.svg and icon-maskable.svg are flat vector fallbacks; the PNG app icons are the 3D render (below)
 
 # desktop client app icon (the glow drawing)
 png client/app-macos.svg client/app-macos-glow-1024.png 1024

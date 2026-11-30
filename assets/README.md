@@ -22,10 +22,10 @@ Parallax's mascot is **Bead**, a chrome sphere whose two eyes are laser beams: o
 | --- | --- |
 | `favicon.ico`, `favicon-32.png`, `favicon-180.png` | The favicon: Bead in 3D facing forward, on a transparent background, with each size drawn on its own (16, 32 and 48 px in the ICO). Link these first. |
 | `favicon.svg` | Vector fallback: the Glow drawing (chrome Bead, red laser beams), the same art as the Mac icon's vector version. |
-| `apple-touch-icon.png` | 180×180, opaque, square corners. |
-| `icon-192.png`, `icon-512.png` | PWA icons. |
-| `icon-maskable-512.png` | Maskable PWA icon, art inside the centred 80% circle. |
-| `icon.svg`, `icon-maskable.svg` | SVG masters for the above. |
+| `apple-touch-icon.png` | iPhone home screen: 180×180, opaque, square corners. The 3D Bead, framed like the avatar. |
+| `icon-192.png`, `icon-512.png` | Installed web app (PWA) icons, the same 3D Bead. |
+| `icon-maskable-512.png` | Maskable PWA icon, full bleed, Bead near the middle so circle and squircle crops keep him whole. |
+| `icon.svg`, `icon-maskable.svg` | Flat vector versions, if a vector app icon is ever needed. |
 
 The gateway uses Bead with grey beams; the desktop client uses red. That is how the two products are told apart.
 
@@ -71,7 +71,7 @@ The wordmark is set in **Allo** by Josh Puckett, at weight 850 and roundness 45,
 
 `build.sh` regenerates every PNG, ICO and ICNS that has an SVG master. It needs `rsvg-convert`, ImageMagick 7 and `oxipng`; the install lines are at the top of the script.
 
-Seven files are renders of Bead in 3D rather than drawings, so they have no SVG master: `brand/avatar.png`, `brand/social-preview.png`, `client/app-macos-1024.png`, `client/app-macos.icns` and the favicons `gateway/favicon.ico`, `favicon-32.png` and `favicon-180.png`. They are stored as dithered 256-colour PNGs, because their film grain doesn't compress losslessly.
+Eleven files are renders of Bead in 3D rather than drawings, so they have no SVG master: `brand/avatar.png`, `brand/social-preview.png`, `client/app-macos-1024.png`, `client/app-macos.icns` the favicons `gateway/favicon.ico`, `favicon-32.png` and `favicon-180.png`, and the gateway app icons `apple-touch-icon.png`, `icon-192.png`, `icon-512.png` and `icon-maskable-512.png`. They are stored as dithered 256-colour PNGs, because their film grain doesn't compress losslessly.
 
 ## Credit
 
