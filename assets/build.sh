@@ -16,7 +16,9 @@ cd "$(dirname "$0")"
 if command -v magick >/dev/null; then IM=magick; else IM=convert; fi   # ImageMagick 7, else 6
 
 png() { rsvg-convert -w "$3" -h "$3" "$1" -o "$2"; }            # master, output, size
-ico() { local out=$1 src=$2; shift 2; local t=(); for s in "$@"; do png "$src" "/tmp/px-$s.png" "$s"; t+=("/tmp/px-$s.png"); done; "$IM" "${t[@]}" "$out"; }
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+ico() { local out=$1 src=$2; shift 2; local t=(); for s in "$@"; do png "$src" "$TMP/px-$s.png" "$s"; t+=("$TMP/px-$s.png"); done; "$IM" "${t[@]}" "$out"; }
 
 # gateway (web GUI)
 # gateway/icon.svg and icon-maskable.svg are flat vector fallbacks; the PNG app icons are the 3D render (below)
