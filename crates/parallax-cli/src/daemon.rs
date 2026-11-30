@@ -344,6 +344,7 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
         opts.out.join("gui-setup.token"),
     )));
     let mut gui = tokio::spawn(supervise_gui(
+        tx.clone(),
         views.clone(),
         gui_auth.clone(),
         Arc::clone(&logs),
@@ -1282,13 +1283,43 @@ impl Pace {
 }
 
 struct DaemonGuiBackend {
+    tx: mpsc::UnboundedSender<Msg>,
     views: Views,
     logs: collector::Slot,
+    events: watch::Sender<parallax_gui::StateEvent>,
 }
 
 impl std::fmt::Debug for DaemonGuiBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DaemonGuiBackend").finish_non_exhaustive()
+    }
+}
+
+fn reply_to_outcome(reply: Reply) -> Result<parallax_gui::ApplyOutcome, parallax_gui::WriteError> {
+    match reply {
+        Reply::Applied {
+            revision,
+            log,
+            error,
+        } => {
+            let warnings = log
+                .iter()
+                .filter_map(|l| l.strip_prefix("warning: ").map(str::to_string))
+                .collect();
+            Ok(parallax_gui::ApplyOutcome {
+                revision,
+                lines: log,
+                warnings,
+                apply_error: error,
+            })
+        }
+        Reply::Conflict { revision } => Err(parallax_gui::WriteError::Conflict {
+            current_revision: revision,
+        }),
+        Reply::Error { message } => Err(parallax_gui::WriteError::Failed(message)),
+        other => Err(parallax_gui::WriteError::Failed(format!(
+            "unexpected daemon reply: {other:?}"
+        ))),
     }
 }
 
@@ -1302,6 +1333,7 @@ impl parallax_gui::server::GuiBackend for DaemonGuiBackend {
             public_ip: view.public_ip,
             names: view.names,
             tailnet: view.tailnet,
+            host_tailnet: view.host_tailnet,
             today: crate::today(),
         })
     }
@@ -1324,6 +1356,139 @@ impl parallax_gui::server::GuiBackend for DaemonGuiBackend {
                 None => Ok(Vec::new()),
             }
         })
+    }
+
+    fn subscribe(&self) -> Option<watch::Receiver<parallax_gui::StateEvent>> {
+        Some(self.events.subscribe())
+    }
+
+    fn plan(
+        &self,
+        candidate: Config,
+        revision: u64,
+        client_ip: Option<Ipv4Addr>,
+    ) -> parallax_gui::server::PlanFuture<'_> {
+        let view = self.views.borrow().clone();
+        Box::pin(async move {
+            let Some(view) = view else {
+                return Err(parallax_gui::WriteError::Failed(
+                    "the daemon is still starting; try again in a moment".into(),
+                ));
+            };
+            if view.revision != revision {
+                return Err(parallax_gui::WriteError::Conflict {
+                    current_revision: view.revision,
+                });
+            }
+            let today = crate::today();
+            tokio::task::spawn_blocking(move || {
+                let current_model = parallax_core::Model::resolve(&view.config, today)
+                    .map_err(|e| {
+                        parallax_gui::WriteError::Failed(format!(
+                            "current configuration failed validation: {e}"
+                        ))
+                    })?
+                    .with_public_ip(parallax_core::public_ip::effective(
+                        &view.config.server,
+                        view.public_ip,
+                    ))
+                    .with_names(view.names.clone())
+                    .with_tailnet(view.tailnet.as_deref().cloned())
+                    .with_host_tailnet(view.host_tailnet.clone());
+                let ctx = parallax_core::gui::PlanContext {
+                    today,
+                    public_ip: view.public_ip,
+                    names: &view.names,
+                    tailnet: view.tailnet.as_deref(),
+                    host_tailnet: &view.host_tailnet,
+                    client_ip,
+                };
+                let plan = parallax_core::gui::plan_change(
+                    &current_model,
+                    &candidate,
+                    &ctx,
+                    &crate::RealFs,
+                );
+                Ok((view.revision, plan))
+            })
+            .await
+            .map_err(|e| parallax_gui::WriteError::Failed(format!("plan task failed: {e}")))?
+        })
+    }
+
+    fn save(&self, candidate: Config, revision: u64) -> parallax_gui::server::SaveFuture<'_> {
+        let tx = self.tx.clone();
+        Box::pin(async move {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(Msg::Request(
+                    Request::Save {
+                        configuration: Box::new(candidate),
+                        revision,
+                    },
+                    reply_tx,
+                ))
+                .is_err()
+            {
+                return Err(parallax_gui::WriteError::Failed(
+                    "the daemon is shutting down; nothing changed".into(),
+                ));
+            }
+            let reply = reply_rx.await.unwrap_or_else(|_| shutting_down());
+            reply_to_outcome(reply)
+        })
+    }
+
+    fn apply(&self) -> parallax_gui::server::ApplyFuture<'_> {
+        let tx = self.tx.clone();
+        Box::pin(async move {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx.send(Msg::Request(Request::Apply, reply_tx)).is_err() {
+                return Err("the daemon is shutting down".into());
+            }
+            let reply = reply_rx.await.unwrap_or_else(|_| shutting_down());
+            reply_to_outcome(reply).map_err(|e| match e {
+                parallax_gui::WriteError::Conflict { current_revision } => {
+                    format!("configuration changed (revision {current_revision})")
+                }
+                parallax_gui::WriteError::Failed(msg) => msg,
+            })
+        })
+    }
+}
+
+/// Forward daemon `Views` updates into `StateEvent` broadcasts for GUI SSE clients.
+async fn pump_gui_events(
+    mut views: Views,
+    events: watch::Sender<parallax_gui::StateEvent>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut seq = 1u64;
+    loop {
+        tokio::select! {
+            biased;
+            res = stop.changed() => {
+                if res.is_err() || *stop.borrow() {
+                    return;
+                }
+            }
+            changed = views.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let next = views.borrow_and_update().as_ref().map(|v| {
+                    seq = seq.wrapping_add(1);
+                    parallax_gui::StateEvent {
+                        seq,
+                        revision: v.revision,
+                        apply_error: v.apply_error.clone(),
+                    }
+                });
+                if let Some(ev) = next {
+                    let _ = events.send_replace(ev);
+                }
+            }
+        }
     }
 }
 
@@ -1363,6 +1528,7 @@ impl GuiControl {
 /// (#161), and bind failures are logged and retried without tearing down the
 /// gateway.
 async fn supervise_gui(
+    tx: mpsc::UnboundedSender<Msg>,
     views: Views,
     auth: parallax_store::gui_auth::GuiAuthStore,
     logs: collector::Slot,
@@ -1373,8 +1539,27 @@ async fn supervise_gui(
     if !parallax_gui::server::HAS_BUNDLED_ASSETS {
         warn("warning: gui: built without bundled Tailwind/WASM assets; run ./dev/build-gui-assets.sh before building");
     }
-    let backend: Arc<dyn parallax_gui::server::GuiBackend> =
-        Arc::new(DaemonGuiBackend { views, logs });
+    let initial_event = views
+        .borrow()
+        .as_ref()
+        .map(|v| parallax_gui::StateEvent {
+            seq: 1,
+            revision: v.revision,
+            apply_error: v.apply_error.clone(),
+        })
+        .unwrap_or_default();
+    let (events_tx, _) = watch::channel(initial_event);
+    let _event_pump = tokio::spawn(pump_gui_events(
+        views.clone(),
+        events_tx.clone(),
+        stop.clone(),
+    ));
+    let backend: Arc<dyn parallax_gui::server::GuiBackend> = Arc::new(DaemonGuiBackend {
+        tx,
+        views,
+        logs,
+        events: events_tx,
+    });
     let mut target: Option<SocketAddrV4> = None;
     let mut last_err: Option<String> = None;
 
@@ -3639,12 +3824,14 @@ mod tests {
             store.save(&cfg).await.unwrap();
             store.gui_auth()
         });
+        let (msg_tx, _msg_rx) = mpsc::unbounded_channel();
         let (publish, views) = watch::channel(None);
         let (stop_tx, stop_rx) = watch::channel(false);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let setup_token = Arc::new(parallax_gui::SetupToken::new(None));
         let logs = collector::Slot::default();
         let task = rt.spawn(supervise_gui(
+            msg_tx,
             views,
             auth,
             logs,
