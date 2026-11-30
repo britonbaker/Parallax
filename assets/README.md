@@ -43,7 +43,7 @@ The gateway uses Bead with grey beams; the desktop client uses red. That is how 
 
 ### `client/tray/`
 
-States: `connected` (both beams), `connecting` (one beam, the other eye open), `disconnected` (Bead, eyes open, no beams) and `attention` (Bead as a ring). They differ by shape, so the macOS template images work in one colour.
+States: `connected` (both beams), `connecting` (one beam, the other drawn in bars), `disconnected` (Bead, eyes open, no beams) and `attention` (Bead as a ring). They differ by shape, so the macOS template images work in one colour.
 
 | Pattern | What it's for |
 | --- | --- |
