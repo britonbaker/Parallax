@@ -69,6 +69,7 @@ adding or changing anything under `assets/`.
 ## Commits and PRs
 
 - Commit subjects: `area: what changed`, lower case (`validate: reject ...`).
+- No AI `Co-authored-by` trailers in commit messages.
 - One PR per change. Keep descriptions short: what, why, how it was tested.
 - The repo is public. Never commit hostnames, IPs, domains or anything else
   about a real deployment. Use the example scenario's values.
