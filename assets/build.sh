@@ -23,6 +23,8 @@ ico() { local out=$1 src=$2; shift 2; local t=(); for s in "$@"; do png "$src" "
 # gateway (web GUI)
 # gateway/icon.svg and icon-maskable.svg are flat vector fallbacks; the PNG app icons are the 3D render (below)
 
+for st in connected connecting disconnected attention; do png "gateway/favicon-$st.svg" "gateway/favicon-$st-32.png" 32; done
+
 # desktop client app icon (the glow drawing). librsvg draws its blur filters a little differently from a browser,
 # so the beams come out sharper than the committed PNGs, which were rasterised in Chrome.
 png client/app-macos.svg client/app-macos-glow-1024.png 1024

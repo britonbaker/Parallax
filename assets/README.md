@@ -26,6 +26,7 @@ Parallax's mascot is **Bead**, a chrome sphere whose two eyes are laser beams: o
 | `icon-192.png`, `icon-512.png` | Installed web app (PWA) icons, the same 3D Bead. |
 | `icon-maskable-512.png` | Maskable PWA icon, full bleed, Bead near the middle so circle and squircle crops keep him whole. |
 | `icon.svg`, `icon-maskable.svg` | Flat vector versions, if a vector app icon is ever needed. |
+| `favicon-<state>.svg`, `favicon-<state>-32.png` | Favicon for each gateway state, to swap in the tab: `connected`, `connecting` (second beam in bars), `disconnected` (Bead, eyes open) and `attention` (ring with a red dot). Same shapes as the tray icons. |
 
 The gateway uses Bead with grey beams; the desktop client uses red. That is how the two products are told apart.
 
@@ -51,6 +52,10 @@ States: `connected` (both beams), `connecting` (one beam, the other drawn in bar
 | `tray-<state>-macos.png`, `@2x.png` | Menu bar template images, 18 and 36 px, black and alpha only. |
 | `tray-<state>-windows-dark.ico`, `-light.ico` | Notification area, 16–48 px. |
 | `tray-<state>-linux-dark.svg`, `-light.svg`, and `-<size>.png` | System tray, 16–48 px. |
+
+### `source/`
+
+`bead.js` draws Bead live with WebGL (no dependencies), the same renderer as the brand page; `index.html` is a demo of his four states. See `source/README.md`.
 
 ## Colours
 
