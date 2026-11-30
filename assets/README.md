@@ -70,9 +70,15 @@ The wordmark is set in **Allo** by Josh Puckett, at weight 850 and roundness 45,
 
 ## Building
 
-`build.sh` regenerates every PNG, ICO and ICNS that has an SVG master. It needs `rsvg-convert` and ImageMagick (6 or 7); `oxipng` is optional and only shrinks the files. The install lines are at the top of the script. The committed PNGs were rasterised in Chrome, so a rebuild with librsvg gives the glow app icon slightly sharper beams; the tray icons come out the same.
+`build.sh` regenerates every PNG and ICO that has an SVG master (the `.icns` is a 3D render, below). It needs `rsvg-convert` and ImageMagick (6 or 7); `oxipng` is optional and only shrinks the files. The install lines are at the top of the script. The committed PNGs were rasterised in Chrome, so a rebuild with librsvg gives the glow app icon slightly sharper beams; the tray icons come out the same.
 
-Eleven files are renders of Bead in 3D rather than drawings, so they have no SVG master: `brand/avatar.png`, `brand/social-preview.png`, `client/app-macos-1024.png`, `client/app-macos.icns` the favicons `gateway/favicon.ico`, `favicon-32.png` and `favicon-180.png`, and the gateway app icons `apple-touch-icon.png`, `icon-192.png`, `icon-512.png` and `icon-maskable-512.png`. They are stored as dithered 256-colour PNGs, because their film grain doesn't compress losslessly.
+Eleven files are renders of Bead in 3D rather than drawings, so they have no SVG master: `brand/avatar.png`, `brand/social-preview.png`, `client/app-macos-1024.png`, `client/app-macos.icns`, the favicons `gateway/favicon.ico`, `favicon-32.png` and `favicon-180.png`, and the gateway app icons `apple-touch-icon.png`, `icon-192.png`, `icon-512.png` and `icon-maskable-512.png`. The alternate app icons `client/alt-icons/app-*-1024.png` have no SVG master either: they come from the brand page, and Winter is a Blender render. The 3D ones are stored as dithered 256-colour PNGs, because their film grain doesn't compress losslessly.
+
+`client/app-linux-symbolic.svg` is a single flattened path (GTK recolours symbolic icons and can't take a `<mask>`). `flatten_symbolic.py` rebuilds it; it needs shapely (`apt install python3-shapely`).
+
+## License
+
+The Parallax name and the brand assets in this directory are not covered by the code license; see [`LICENSE`](LICENSE). `build.sh` and `flatten_symbolic.py` stay `MIT OR Apache-2.0`, like the rest of the repository.
 
 ## Credit
 

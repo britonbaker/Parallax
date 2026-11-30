@@ -181,3 +181,6 @@ licenses of the Rust crates built into `parallax` are collected into
 and each release. The `parallax-headscale` image carries Headscale's
 BSD-3-Clause license and those of the Go modules built into it, under
 `/usr/share/licenses/headscale`.
+
+The Parallax name, wordmark, Bead mascot and the visual assets in `assets/`
+are excluded from the code license; see `assets/LICENSE`.
