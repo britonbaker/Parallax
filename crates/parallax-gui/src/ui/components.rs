@@ -84,7 +84,7 @@ pub fn FilterChip(label: &'static str, active: bool, onclick: EventHandler<Mouse
     rsx! {
         button {
             r#type: "button",
-            class: "text-xs px-3 py-1 rounded-full border transition cursor-pointer {cls}",
+            class: "min-h-[44px] md:min-h-0 text-xs px-3.5 md:px-3 py-1 rounded-full border transition cursor-pointer inline-flex items-center justify-center {cls}",
             onclick: move |e| onclick.call(e),
             "{label}"
         }
@@ -95,7 +95,13 @@ pub fn FilterChip(label: &'static str, active: bool, onclick: EventHandler<Mouse
 pub fn RailButton(
     label: &'static str,
     active: bool,
+    #[props(default)] expanded: bool,
+    #[props(default)] tooltip: Option<&'static str>,
+    #[props(default)] draggable: bool,
     onclick: EventHandler<MouseEvent>,
+    #[props(default)] onmousedown: Option<EventHandler<MouseEvent>>,
+    #[props(default)] ondragstart: Option<EventHandler<DragEvent>>,
+    #[props(default)] ondragend: Option<EventHandler<DragEvent>>,
     children: Element,
 ) -> Element {
     let cls = if active {
@@ -103,17 +109,69 @@ pub fn RailButton(
     } else {
         "text-px-muted border-transparent hover:bg-px-hover hover:text-px-ink"
     };
+    let layout_cls = if expanded {
+        "w-full h-9 px-2.5 gap-2.5 justify-start"
+    } else {
+        "w-9 h-9 justify-center"
+    };
+    let bar_cls = "absolute -left-2 top-1.5 bottom-1.5 w-0.5 rounded-r bg-px-crimson";
+    let title_str = tooltip.unwrap_or(label);
     rsx! {
         button {
             r#type: "button",
-            title: "{label}",
+            title: "{title_str}",
             "aria-label": "{label}",
-            class: "relative w-9 h-9 rounded-lg border flex items-center justify-center transition cursor-pointer {cls}",
+            "aria-current": if active { "page" } else { "false" },
+            draggable: draggable,
+            class: "relative rounded-lg border flex items-center transition cursor-pointer shrink-0 {layout_cls} {cls}",
             onclick: move |e| onclick.call(e),
+            onmousedown: move |e| {
+                if let Some(cb) = &onmousedown {
+                    cb.call(e);
+                }
+            },
+            ondragstart: move |e| {
+                if let Some(cb) = &ondragstart {
+                    cb.call(e);
+                }
+            },
+            ondragend: move |e| {
+                if let Some(cb) = &ondragend {
+                    cb.call(e);
+                }
+            },
             if active {
-                span { class: "absolute -left-2 top-1.5 bottom-1.5 w-0.5 rounded-r bg-px-crimson" }
+                span { class: "{bar_cls}" }
             }
-            {children}
+            span { class: "shrink-0 flex items-center justify-center", {children} }
+            if expanded {
+                span { class: "text-xs font-medium truncate text-left", "{label}" }
+            }
+        }
+    }
+}
+
+/// Switches between a desktop table (`md:` and up) and stacked mobile cards
+/// (`< md`) while keeping empty states consistent across both viewports.
+#[component]
+pub fn ResponsiveList(
+    table: Element,
+    cards: Element,
+    #[props(default)] is_empty: bool,
+    #[props(default)] empty: Option<Element>,
+) -> Element {
+    if is_empty {
+        return match empty {
+            Some(el) => el,
+            None => rsx! {},
+        };
+    }
+    rsx! {
+        div { class: "hidden md:block overflow-x-auto",
+            {table}
+        }
+        div { class: "md:hidden",
+            {cards}
         }
     }
 }
@@ -146,7 +204,7 @@ pub fn ActionButton(
         button {
             r#type: "{btn_type}",
             disabled: disabled || busy,
-            class: "inline-flex items-center justify-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed {style}",
+            class: "min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 text-xs font-medium px-3.5 md:px-3 py-2 md:py-1.5 rounded-lg transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed {style}",
             onclick: move |e| {
                 if let Some(cb) = &onclick {
                     cb.call(e);
@@ -255,7 +313,7 @@ pub fn TextInput(
             r#type: "{rtype}",
             placeholder: "{ph}",
             disabled: disabled,
-            class: "w-full px-3 py-2 rounded-lg bg-px-canvas border text-sm text-px-ink focus:outline-none disabled:opacity-50 {border} {font}",
+            class: "w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg bg-px-canvas border text-base sm:text-sm text-px-ink focus:outline-none disabled:opacity-50 {border} {font}",
             value: "{value}",
             oninput: move |e| oninput.call(e.value()),
         }
@@ -281,7 +339,7 @@ pub fn ToggleSwitch(
         "translate-x-0.5 bg-px-muted"
     };
     rsx! {
-        div { class: "flex items-center justify-between gap-3 py-1",
+        div { class: "flex items-center justify-between gap-3 py-1.5 min-h-[44px] md:min-h-0",
             div { class: "min-w-0",
                 div { class: "text-xs font-medium text-px-ink", "{label}" }
                 if let Some(h) = hint {
@@ -293,9 +351,9 @@ pub fn ToggleSwitch(
                 role: "switch",
                 "aria-checked": if checked { "true" } else { "false" },
                 disabled: disabled,
-                class: "relative shrink-0 w-9 h-5 rounded-full border transition cursor-pointer disabled:opacity-50 {track}",
+                class: "relative shrink-0 w-10 h-6 md:w-9 md:h-5 rounded-full border transition cursor-pointer disabled:opacity-50 flex items-center {track}",
                 onclick: move |_| onchange.call(!checked),
-                span { class: "block w-3.5 h-3.5 rounded-full transition-transform {knob}" }
+                span { class: "block w-4 h-4 md:w-3.5 md:h-3.5 rounded-full transition-transform {knob}" }
             }
         }
     }
@@ -314,7 +372,7 @@ pub fn SelectInput(
         select {
             id: "{id_attr}",
             disabled: disabled,
-            class: "w-full px-3 py-2 rounded-lg bg-px-canvas border border-px-border text-sm text-px-ink focus:outline-none focus:border-px-crimson disabled:opacity-50",
+            class: "w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg bg-px-canvas border border-px-border text-base sm:text-sm text-px-ink focus:outline-none focus:border-px-crimson disabled:opacity-50",
             value: "{value}",
             onchange: move |e| onchange.call(e.value()),
             for opt in &options {
@@ -353,7 +411,7 @@ pub fn CopyButton(text: String, #[props(default)] label: Option<String>) -> Elem
     rsx! {
         button {
             r#type: "button",
-            class: "inline-flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-md bg-px-elevated border border-px-border text-px-ink-2 hover:text-px-ink hover:bg-px-hover transition cursor-pointer",
+            class: "min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1 text-[11px] font-medium px-3 md:px-2 py-1 rounded-md bg-px-elevated border border-px-border text-px-ink-2 hover:text-px-ink hover:bg-px-hover transition cursor-pointer",
             onclick: copy_now,
             if is_copied {
                 IconCheck {}
@@ -386,14 +444,17 @@ pub fn ModalShell(
 ) -> Element {
     rsx! {
         div {
-            class: "fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-[2px]",
+            class: "fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-[2px]",
             role: "dialog",
             "aria-modal": "true",
             onclick: move |_| on_close.call(()),
             div {
-                class: "w-full max-w-2xl max-h-[88vh] bg-px-surface border border-px-border rounded-xl shadow-2xl flex flex-col overflow-hidden",
+                class: "w-full sm:max-w-2xl max-h-[92dvh] sm:max-h-[88vh] bg-px-surface border-t sm:border border-px-border rounded-t-2xl sm:rounded-xl shadow-2xl flex flex-col overflow-hidden pb-safe sm:pb-0",
                 onclick: move |e| e.stop_propagation(),
-                div { class: "px-5 py-3.5 border-b border-px-border flex items-start justify-between gap-3 shrink-0",
+                div { class: "sm:hidden flex justify-center pt-2 pb-0.5 shrink-0",
+                    span { class: "w-9 h-1 rounded-full bg-px-border-strong" }
+                }
+                div { class: "px-4 sm:px-5 py-3 sm:py-3.5 border-b border-px-border flex items-start justify-between gap-3 shrink-0",
                     div { class: "min-w-0",
                         h2 { class: "text-sm font-semibold text-px-ink truncate", "{title}" }
                         if let Some(sub) = subtitle {
@@ -403,16 +464,16 @@ pub fn ModalShell(
                     button {
                         r#type: "button",
                         "aria-label": "Close dialog",
-                        class: "p-1 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover cursor-pointer",
+                        class: "min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 -mr-2 -mt-1.5 sm:mr-0 sm:mt-0 p-2 sm:p-1 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center cursor-pointer",
                         onclick: move |_| on_close.call(()),
                         IconClose {}
                     }
                 }
-                div { class: "p-5 overflow-y-auto flex-1 space-y-4",
+                div { class: "p-4 sm:p-5 overflow-y-auto overscroll-contain flex-1 space-y-4",
                     {children}
                 }
                 if let Some(foot) = footer {
-                    div { class: "px-5 py-3 border-t border-px-border bg-px-elevated flex items-center justify-end gap-2 shrink-0",
+                    div { class: "px-4 sm:px-5 py-3 border-t border-px-border bg-px-elevated flex items-center justify-end gap-2 shrink-0",
                         {foot}
                     }
                 }
@@ -427,7 +488,7 @@ pub fn ToastStack(toasts: Vec<ToastItem>, on_dismiss: EventHandler<u64>) -> Elem
         return rsx! {};
     }
     rsx! {
-        div { class: "fixed bottom-4 right-4 z-50 flex flex-col gap-2 w-80 max-w-[calc(100vw-2rem)] pointer-events-none",
+        div { class: "fixed bottom-toast-mobile md:bottom-4 right-3 md:right-4 z-50 flex flex-col gap-2 w-80 max-w-[calc(100vw-1.5rem)] pointer-events-none",
             for toast in toasts {
                 {
                     let id = toast.id;
@@ -454,7 +515,7 @@ pub fn ToastStack(toasts: Vec<ToastItem>, on_dismiss: EventHandler<u64>) -> Elem
                             button {
                                 r#type: "button",
                                 "aria-label": "Dismiss notification",
-                                class: "shrink-0 text-px-muted hover:text-px-ink cursor-pointer",
+                                class: "shrink-0 p-1 -m-1 text-px-muted hover:text-px-ink cursor-pointer",
                                 onclick: move |_| on_dismiss.call(id),
                                 IconClose {}
                             }

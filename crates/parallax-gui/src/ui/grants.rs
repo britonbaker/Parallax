@@ -16,9 +16,9 @@ pub fn GrantsPanel(grants: Vec<GrantRow>) -> Element {
                     } else {
                         "bg-px-surface border border-px-border rounded-xl p-4 space-y-3"
                     },
-                    div { class: "flex items-center justify-between gap-2",
-                        h3 { class: "text-sm font-semibold text-px-ink", "{g.name}" }
-                        div { class: "flex items-center gap-1.5",
+                    div { class: "flex flex-wrap items-center justify-between gap-2",
+                        h3 { class: "text-sm font-semibold text-px-ink truncate", "{g.name}" }
+                        div { class: "flex flex-wrap items-center gap-1.5",
                             if g.has_gui {
                                 span { class: "text-[10px] font-medium px-2 py-0.5 rounded-full bg-px-crimson-soft text-px-crimson border border-px-crimson-ring", "GUI" }
                             }

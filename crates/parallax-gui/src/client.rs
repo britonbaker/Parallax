@@ -10,6 +10,11 @@ use web_sys::{Headers, Request, RequestCredentials, RequestInit, RequestMode, Re
 use crate::types::ErrorReply;
 
 const THEME_STORAGE_KEY: &str = "parallax-theme";
+const SIDEBAR_STORAGE_KEY: &str = "parallax-sidebar";
+const SIDEBAR_AUTO_STORAGE_KEY: &str = "parallax-sidebar-auto";
+const LAYOUTS_STORAGE_KEY: &str = "parallax-layouts";
+const DARK_THEME_COLOR: &str = "#0b0c0e";
+const LIGHT_THEME_COLOR: &str = "#f4f5f7";
 
 /// Structured client error returned by API helpers so callers can handle
 /// HTTP 401 (expired session) and HTTP 409 (revision conflict) specifically.
@@ -176,7 +181,31 @@ pub fn set_document_title(title: &str) {
     }
 }
 
-/// Read the persisted Light Pearl preference from `localStorage`.
+/// Swap the browser tab favicon to reflect non-nominal gateway states
+/// (`"connecting"`, `"disconnected"`, `"attention"`), or pass `None` to
+/// display the crisp vector colored Parallax Bead favicon.
+pub fn set_gateway_favicon(state: Option<&str>) {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let (png32_href, svg_href) = match state {
+        Some(s) => (format!("/favicon-{s}-32.png"), format!("/favicon-{s}.svg")),
+        None => (
+            "/brand/mark-color-32.png".to_string(),
+            "/brand/mark-color.svg".to_string(),
+        ),
+    };
+    for (id, href) in [
+        ("px-fav-32", png32_href.as_str()),
+        ("px-fav-svg", svg_href.as_str()),
+    ] {
+        if let Some(el) = doc.get_element_by_id(id) {
+            let _ = el.set_attribute("href", href);
+        }
+    }
+}
+
+/// Read the persisted light theme preference from `localStorage`.
 pub fn load_theme_light() -> bool {
     let Some(window) = web_sys::window() else {
         return false;
@@ -192,8 +221,8 @@ pub fn load_theme_light() -> bool {
         .is_some_and(|el| el.class_list().contains("light"))
 }
 
-/// Toggle the `.light` class on `<html>` and persist the selection in
-/// `localStorage`.
+/// Toggle the `.light` class on `<html>`, update `<meta name="theme-color">`,
+/// and persist the selection in `localStorage`.
 pub fn apply_theme_class(light: bool) {
     let Some(window) = web_sys::window() else {
         return;
@@ -204,14 +233,117 @@ pub fn apply_theme_class(light: bool) {
     let Some(doc) = window.document() else {
         return;
     };
-    let Some(root) = doc.document_element() else {
+    if let Some(root) = doc.document_element() {
+        let list = root.class_list();
+        if light {
+            let _ = list.add_1("light");
+        } else {
+            let _ = list.remove_1("light");
+        }
+    }
+    if let Ok(Some(meta)) = doc.query_selector(r#"meta[name="theme-color"]"#) {
+        let _ = meta.set_attribute(
+            "content",
+            if light {
+                LIGHT_THEME_COLOR
+            } else {
+                DARK_THEME_COLOR
+            },
+        );
+    }
+}
+
+/// Read the persisted desktop sidebar expansion preference from `localStorage`.
+pub fn load_sidebar_expanded() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    if let Ok(Some(storage)) = window.local_storage() {
+        if let Ok(Some(val)) = storage.get_item(SIDEBAR_STORAGE_KEY) {
+            return val == "expanded";
+        }
+    }
+    false
+}
+
+/// Persist the desktop sidebar expansion preference in `localStorage`.
+pub fn save_sidebar_expanded(expanded: bool) {
+    let Some(window) = web_sys::window() else {
         return;
     };
-    let list = root.class_list();
-    if light {
-        let _ = list.add_1("light");
+    if let Ok(Some(storage)) = window.local_storage() {
+        let _ = storage.set_item(
+            SIDEBAR_STORAGE_KEY,
+            if expanded { "expanded" } else { "collapsed" },
+        );
+    }
+}
+
+/// Read the persisted sidebar auto-expand configuration from `localStorage`.
+/// Defaults to enabled at `XL` (`>= 1920px`).
+pub fn load_sidebar_auto_expand() -> crate::ui::settings::SidebarAutoExpandConfig {
+    let Some(window) = web_sys::window() else {
+        return crate::ui::settings::SidebarAutoExpandConfig::default();
+    };
+    let Ok(Some(storage)) = window.local_storage() else {
+        return crate::ui::settings::SidebarAutoExpandConfig::default();
+    };
+    let Ok(Some(raw)) = storage.get_item(SIDEBAR_AUTO_STORAGE_KEY) else {
+        return crate::ui::settings::SidebarAutoExpandConfig::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Persist the sidebar auto-expand configuration in `localStorage`.
+pub fn save_sidebar_auto_expand(cfg: crate::ui::settings::SidebarAutoExpandConfig) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    if let Ok(Some(storage)) = window.local_storage() {
+        if let Ok(json) = serde_json::to_string(&cfg) {
+            let _ = storage.set_item(SIDEBAR_AUTO_STORAGE_KEY, &json);
+        }
+    }
+}
+
+/// Current browser viewport width in CSS pixels (`window.innerWidth`).
+pub fn viewport_width() -> Option<u32> {
+    let w = web_sys::window()?.inner_width().ok()?.as_f64()?;
+    if w.is_finite() && w >= 0.0 {
+        Some(w.round() as u32)
     } else {
-        let _ = list.remove_1("light");
+        None
+    }
+}
+
+/// Load saved workspace split layouts from `localStorage`.
+pub fn load_saved_layouts() -> Vec<crate::ui::workspace::SavedLayout> {
+    let Some(window) = web_sys::window() else {
+        return Vec::new();
+    };
+    let Ok(Some(storage)) = window.local_storage() else {
+        return Vec::new();
+    };
+    let Ok(Some(raw)) = storage.get_item(LAYOUTS_STORAGE_KEY) else {
+        return Vec::new();
+    };
+    let mut layouts =
+        serde_json::from_str::<Vec<crate::ui::workspace::SavedLayout>>(&raw).unwrap_or_default();
+    for layout in &mut layouts {
+        layout.workspace.normalize();
+    }
+    layouts
+}
+
+/// Persist saved workspace split layouts in `localStorage`.
+pub fn save_saved_layouts(layouts: &[crate::ui::workspace::SavedLayout]) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    if let Ok(Some(storage)) = window.local_storage() {
+        if let Ok(json) = serde_json::to_string(layouts) {
+            let _ = storage.set_item(LAYOUTS_STORAGE_KEY, &json);
+        }
     }
 }
 
@@ -235,4 +367,18 @@ pub async fn sleep_ms(ms: i32) {
         let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
     });
     let _ = JsFuture::from(promise).await;
+}
+
+/// Measure a split container's pixel width (horizontal) or height (vertical)
+/// via its `data-split-id` attribute so drag-resizing updates ratios smoothly.
+pub fn measure_split_extent(split_id: u64, vertical: bool) -> Option<f64> {
+    let doc = web_sys::window()?.document()?;
+    let sel = format!(r#"[data-split-id="{split_id}"]"#);
+    let el = doc.query_selector(&sel).ok()??;
+    let size = if vertical {
+        f64::from(el.client_height())
+    } else {
+        f64::from(el.client_width())
+    };
+    (size > 1.0).then_some(size)
 }

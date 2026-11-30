@@ -12,6 +12,10 @@ RUN apk add --no-cache musl-dev curl bash \
     && rustup target add wasm32-unknown-unknown
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY assets/brand ./assets/brand
+COPY assets/gateway ./assets/gateway
+COPY assets/client/app.svg ./assets/client/app.svg
+COPY assets/client/app-linux-32.png ./assets/client/app-linux-32.png
 COPY crates ./crates
 COPY dev/build-gui-assets.sh ./dev/build-gui-assets.sh
 RUN ./dev/build-gui-assets.sh \

@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 
 use crate::types::AuthStatus;
 
-use super::icons::ApertureLogo;
+use super::icons::{ParallaxMarkColor, ParallaxWordmark};
 
 #[component]
 pub fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>) -> Element {
@@ -18,7 +18,6 @@ pub fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>
     let busy = use_signal(|| false);
 
     let needs_setup = status.needs_setup;
-    let listen_label = status.listen_label.clone();
     let token_hint = status.setup_token_hint.clone();
 
     let submit = move |ev: FormEvent| {
@@ -74,16 +73,21 @@ pub fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>
     };
 
     rsx! {
-        div { class: "min-h-screen bg-px-canvas text-px-ink flex items-center justify-center p-6",
-            div { class: "w-full max-w-sm bg-px-surface border border-px-border rounded-xl p-6 shadow-2xl space-y-5",
-                div { class: "flex items-center gap-3",
-                    ApertureLogo { size: 34 }
-                    div {
-                        h1 { class: "text-base font-semibold tracking-tight",
-                            if needs_setup { "Set Up Parallax Admin" } else { "Sign in to Parallax" }
-                        }
-                        p { class: "text-xs text-px-muted tabular-mono",
-                            if needs_setup { "First start · local Argon2id account" } else { "{listen_label}" }
+        div { class: "min-h-[100dvh] bg-px-canvas text-px-ink flex items-center justify-center p-4 sm:p-6 pt-safe pb-safe",
+            div { class: "w-full max-w-sm bg-px-surface border border-px-border rounded-xl p-5 sm:p-6 shadow-2xl space-y-5",
+                div { class: "flex flex-col items-center text-center gap-3 pt-2 pb-1",
+                    div { class: "flex items-center justify-center gap-3.5 max-w-full",
+                        ParallaxMarkColor { size: 76 }
+                        ParallaxWordmark { height: 52 }
+                    }
+                    if needs_setup {
+                        div { class: "min-w-0",
+                            h1 { class: "text-base font-semibold tracking-tight",
+                                "Set Up Parallax Admin"
+                            }
+                            p { class: "text-xs text-px-muted tabular-mono mt-0.5 truncate",
+                                "First start · local Argon2id account"
+                            }
                         }
                     }
                 }
@@ -103,7 +107,7 @@ pub fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>
                                 r#type: "password",
                                 autocomplete: "off",
                                 placeholder: "32-char hex token from gateway host",
-                                class: "w-full px-3 py-2 rounded-lg bg-px-canvas border border-px-border text-sm tabular-mono text-px-ink focus:outline-none focus:border-px-crimson",
+                                class: "w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg bg-px-canvas border border-px-border text-base sm:text-sm tabular-mono text-px-ink focus:outline-none focus:border-px-crimson",
                                 value: "{setup_token}",
                                 oninput: move |e| setup_token.set(e.value()),
                             }
@@ -122,7 +126,7 @@ pub fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>
                             id: "px-pw",
                             r#type: "password",
                             autocomplete: if needs_setup { "new-password" } else { "current-password" },
-                            class: "w-full px-3 py-2 rounded-lg bg-px-canvas border border-px-border text-sm text-px-ink focus:outline-none focus:border-px-crimson",
+                            class: "w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg bg-px-canvas border border-px-border text-base sm:text-sm text-px-ink focus:outline-none focus:border-px-crimson",
                             value: "{password}",
                             oninput: move |e| password.set(e.value()),
                         }
@@ -134,7 +138,7 @@ pub fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>
                                 id: "px-pw2",
                                 r#type: "password",
                                 autocomplete: "new-password",
-                                class: "w-full px-3 py-2 rounded-lg bg-px-canvas border border-px-border text-sm text-px-ink focus:outline-none focus:border-px-crimson",
+                                class: "w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg bg-px-canvas border border-px-border text-base sm:text-sm text-px-ink focus:outline-none focus:border-px-crimson",
                                 value: "{confirm}",
                                 oninput: move |e| confirm.set(e.value()),
                             }
@@ -143,7 +147,7 @@ pub fn AuthScreen(status: AuthStatus, on_authenticated: EventHandler<AuthStatus>
                     button {
                         r#type: "submit",
                         disabled: *busy.read(),
-                        class: "w-full py-2 px-4 rounded-lg bg-px-crimson text-white text-sm font-medium hover:brightness-110 transition cursor-pointer disabled:opacity-50",
+                        class: "w-full min-h-[44px] py-2.5 sm:py-2 px-4 rounded-lg bg-px-crimson text-white text-sm font-medium hover:brightness-110 transition cursor-pointer disabled:opacity-50",
                         if *busy.read() {
                             "Working…"
                         } else if needs_setup {

@@ -1,48 +1,18 @@
-//! Overview view: apply status (with Retry Apply), validation warnings,
-//! summary metrics, runtime listeners, and logging/backup status.
+//! Overview view: summary metrics, runtime listeners, and logging/backup
+//! status. Validation warnings and apply errors surface in the top-bar
+//! notification bell.
 
 use dioxus::prelude::*;
 
 use crate::types::DashboardSnapshot;
 
-use super::components::{ActionButton, ButtonVariant, MetricCard};
+use super::components::MetricCard;
 
 #[component]
-pub fn OverviewPanel(
-    snap: DashboardSnapshot,
-    #[props(default)] apply_busy: bool,
-    on_retry_apply: EventHandler<()>,
-    on_open_logs: EventHandler<()>,
-) -> Element {
+pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) -> Element {
     let ov = &snap.overview;
     rsx! {
         div { class: "space-y-5 max-w-5xl",
-            if let Some(err) = &ov.apply_error {
-                div { class: "p-3.5 rounded-lg bg-px-crimson-soft border border-px-crimson-ring text-xs text-px-ink flex items-start justify-between gap-3",
-                    div { class: "min-w-0",
-                        strong { class: "block mb-0.5", "Last apply failed" }
-                        span { class: "tabular-mono break-words", "{err}" }
-                    }
-                    ActionButton {
-                        label: "Retry Apply".to_string(),
-                        variant: ButtonVariant::Primary,
-                        busy: apply_busy,
-                        onclick: move |_| on_retry_apply.call(()),
-                    }
-                }
-            }
-
-            if !snap.warnings.is_empty() {
-                div { class: "p-3.5 rounded-lg bg-px-amber-soft border border-px-border text-xs space-y-1",
-                    div { class: "font-semibold text-px-amber uppercase tracking-wider text-[10px]",
-                        "Validation Warnings ({snap.warnings.len()})"
-                    }
-                    for w in &snap.warnings {
-                        div { class: "text-px-ink-2", "• {w}" }
-                    }
-                }
-            }
-
             // Metrics strip
             div { class: "grid grid-cols-2 lg:grid-cols-4 gap-3",
                 MetricCard {
@@ -76,10 +46,12 @@ pub fn OverviewPanel(
                     }
                     div { class: "divide-y divide-px-border",
                         for l in &ov.listeners {
-                            div { class: "py-2 flex items-center justify-between text-xs gap-2",
+                            div { class: "py-2.5 flex flex-wrap items-center justify-between text-xs gap-x-3 gap-y-1",
                                 span { class: "tabular-mono text-px-ink-2", "{l.name}" }
-                                span { class: "tabular-mono text-px-ink", "{l.address}" }
-                                span { class: "text-[10px] px-2 py-0.5 rounded-full bg-px-elevated border border-px-border text-px-ink-2", "{l.badge}" }
+                                div { class: "flex items-center gap-2 min-w-0",
+                                    span { class: "tabular-mono text-px-ink break-all", "{l.address}" }
+                                    span { class: "text-[10px] px-2 py-0.5 rounded-full bg-px-elevated border border-px-border text-px-ink-2 shrink-0", "{l.badge}" }
+                                }
                             }
                         }
                     }
@@ -90,27 +62,27 @@ pub fn OverviewPanel(
                     div { class: "space-y-3",
                         h2 { class: "text-xs font-semibold uppercase tracking-wider text-px-muted", "Logging & Backups" }
                         div { class: "divide-y divide-px-border text-xs",
-                            div { class: "py-2 flex justify-between",
-                                span { class: "text-px-ink-2", "Global log level" }
-                                span { class: "tabular-mono text-px-ink", "{ov.log_level}" }
+                            div { class: "py-2 flex items-center justify-between gap-3",
+                                span { class: "text-px-ink-2 shrink-0", "Global log level" }
+                                span { class: "tabular-mono text-px-ink text-right", "{ov.log_level}" }
                             }
-                            div { class: "py-2 flex justify-between",
-                                span { class: "text-px-ink-2", "DNS query logging" }
-                                span { class: "tabular-mono text-px-ink", if ov.log_dns { "enabled" } else { "off" } }
+                            div { class: "py-2 flex items-center justify-between gap-3",
+                                span { class: "text-px-ink-2 shrink-0", "DNS query logging" }
+                                span { class: "tabular-mono text-px-ink text-right", if ov.log_dns { "enabled" } else { "off" } }
                             }
-                            div { class: "py-2 flex justify-between",
-                                span { class: "text-px-ink-2", "Headscale URL" }
-                                span { class: "tabular-mono text-px-ink truncate max-w-[220px]", "{ov.headscale_url}" }
+                            div { class: "py-2 flex items-center justify-between gap-3",
+                                span { class: "text-px-ink-2 shrink-0", "Headscale URL" }
+                                span { class: "tabular-mono text-px-ink truncate max-w-[180px] sm:max-w-[220px] text-right", "{ov.headscale_url}" }
                             }
-                            div { class: "py-2 flex justify-between",
-                                span { class: "text-px-ink-2", "Backups" }
-                                span { class: "text-px-ink", "{ov.backup_summary}" }
+                            div { class: "py-2 flex items-center justify-between gap-3",
+                                span { class: "text-px-ink-2 shrink-0", "Backups" }
+                                span { class: "text-px-ink text-right", "{ov.backup_summary}" }
                             }
                         }
                     }
                     button {
                         r#type: "button",
-                        class: "w-full py-1.5 px-3 rounded-lg bg-px-elevated border border-px-border text-xs font-medium text-px-ink hover:bg-px-hover transition cursor-pointer",
+                        class: "w-full min-h-[44px] md:min-h-0 py-2.5 md:py-1.5 px-3 rounded-lg bg-px-elevated border border-px-border text-xs font-medium text-px-ink hover:bg-px-hover transition cursor-pointer",
                         onclick: move |_| on_open_logs.call(()),
                         "Open Activity Logs →"
                     }

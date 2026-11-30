@@ -2,54 +2,56 @@
 @source "../src";
 
 /*
- * Parallax Aperture design tokens (UniFi OS-inspired dark-first control room).
+ * Parallax web GUI design tokens aligned with the official Parallax brand
+ * palette (`assets/README.md`: near-black #0B0C0E, plate #1C1D1F/#161517,
+ * Bead grey #D9D9D9, ink #ECEEF2/#111214, Laser red #FF3B26).
  * Edit colors, radii, and fonts here and run `./dev/build-gui-assets.sh` to
  * restyle the entire web GUI without touching Rust.
  */
 :root {
-  --px-canvas: #0b0e13;
-  --px-rail: #090b10;
-  --px-surface: #12161f;
-  --px-elevated: #181e2a;
-  --px-hover: #1f2636;
-  --px-border: #222938;
-  --px-border-strong: #323c52;
-  --px-ink: #eef1f6;
-  --px-ink-2: #9aa4b5;
-  --px-muted: #667085;
-  --px-crimson: #e8263c;
-  --px-crimson-soft: rgba(232, 38, 60, 0.14);
-  --px-crimson-ring: rgba(232, 38, 60, 0.42);
+  --px-canvas: #0b0c0e;
+  --px-rail: #090a0c;
+  --px-surface: #141517;
+  --px-elevated: #1c1d1f;
+  --px-hover: #25262a;
+  --px-border: #26272b;
+  --px-border-strong: #383a40;
+  --px-ink: #eceef2;
+  --px-ink-2: #a0a4ad;
+  --px-muted: #6e727c;
+  --px-crimson: #ff3b26;
+  --px-crimson-soft: rgba(255, 59, 38, 0.14);
+  --px-crimson-ring: rgba(255, 59, 38, 0.42);
   --px-wg: #22c55e;
   --px-wg-soft: rgba(34, 197, 94, 0.13);
   --px-ts: #38bdf8;
   --px-ts-soft: rgba(56, 189, 248, 0.13);
   --px-amber: #f59e0b;
   --px-amber-soft: rgba(245, 158, 11, 0.14);
-  --px-wire-idle: rgba(154, 164, 181, 0.28);
+  --px-wire-idle: rgba(217, 217, 217, 0.24);
 }
 
 .light {
-  --px-canvas: #f3f5f8;
-  --px-rail: #e9ecf2;
+  --px-canvas: #f4f5f7;
+  --px-rail: #ebedf0;
   --px-surface: #ffffff;
-  --px-elevated: #f7f8fb;
-  --px-hover: #ebeff6;
-  --px-border: #d8dee8;
-  --px-border-strong: #bac4d6;
-  --px-ink: #121620;
-  --px-ink-2: #4b5568;
-  --px-muted: #718096;
-  --px-crimson: #d91e36;
-  --px-crimson-soft: rgba(217, 30, 54, 0.10);
-  --px-crimson-ring: rgba(217, 30, 54, 0.36);
+  --px-elevated: #f7f8fa;
+  --px-hover: #eceef2;
+  --px-border: #d9dce2;
+  --px-border-strong: #bcc1cc;
+  --px-ink: #111214;
+  --px-ink-2: #4b4f58;
+  --px-muted: #717682;
+  --px-crimson: #e02815;
+  --px-crimson-soft: rgba(224, 40, 21, 0.10);
+  --px-crimson-ring: rgba(224, 40, 21, 0.36);
   --px-wg: #15803d;
   --px-wg-soft: rgba(21, 128, 61, 0.10);
   --px-ts: #0284c7;
   --px-ts-soft: rgba(2, 132, 199, 0.10);
   --px-amber: #b45309;
   --px-amber-soft: rgba(180, 83, 9, 0.10);
-  --px-wire-idle: rgba(75, 85, 104, 0.26);
+  --px-wire-idle: rgba(75, 79, 88, 0.26);
 }
 
 @theme {
@@ -82,10 +84,48 @@
     color: var(--px-ink);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
+    min-height: 100dvh;
+  }
+
+  button, a {
+    -webkit-tap-highlight-color: transparent;
   }
 }
 
 .tabular-mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pb-mobile-nav {
+  padding-bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+}
+
+.bottom-toast-mobile {
+  bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+}
+
+/* Theme-switched brand lockups (zero-FOWT via synchronous theme.js). */
+.px-brand-dark {
+  display: block;
+}
+
+.px-brand-light {
+  display: none;
+}
+
+.light .px-brand-dark {
+  display: none;
+}
+
+.light .px-brand-light {
+  display: block;
 }
