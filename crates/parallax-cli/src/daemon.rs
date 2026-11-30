@@ -284,8 +284,8 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
             let _ = done_tx.send(());
         })
         .context("starting the engine thread")?;
-    let routes = match ready_rx.await {
-        Ok(Ok(routes)) => routes,
+    let (routes, gui_auth) = match ready_rx.await {
+        Ok(Ok(started)) => started,
         Ok(Err(failed)) => {
             if let Some((config, before)) = failed.added {
                 // The router may still route from a run before (a crash, or
@@ -349,7 +349,26 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
     ));
     let logs = collector::Slot::default();
     let collecting = tokio::spawn(collector::supervise(views.clone(), Arc::clone(&logs), taps));
-    let server = tokio::spawn(accept(listener, tx.clone(), views, database, logs));
+    let (stop_gui, gui_stop) = watch::channel(false);
+    let setup_token = Arc::new(parallax_gui::SetupToken::new(Some(
+        opts.out.join("gui-setup.token"),
+    )));
+    let gui = tokio::spawn(supervise_gui(
+        views.clone(),
+        gui_auth.clone(),
+        Arc::clone(&logs),
+        Arc::clone(&setup_token),
+        gui_stop,
+    ));
+    let server = tokio::spawn(accept(
+        listener,
+        tx.clone(),
+        views,
+        database,
+        logs,
+        gui_auth,
+        setup_token,
+    ));
     let timers = tokio::spawn(timers(tx.clone(), opts.reconcile_every));
     log(format!(
         "gateway up; listening for commands on {}. Saved changes apply at once; SIGHUP re-applies",
@@ -373,6 +392,8 @@ async fn serve(opts: Options) -> anyhow::Result<()> {
         }
     };
     log("shutting down");
+    let _ = stop_gui.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), gui).await;
     server.abort();
     timers.abort();
     refresher.abort();
@@ -570,6 +591,8 @@ async fn accept(
     views: Views,
     database: Arc<PathBuf>,
     logs: collector::Slot,
+    gui_auth: parallax_store::gui_auth::GuiAuthStore,
+    setup_token: Arc<parallax_gui::SetupToken>,
 ) {
     loop {
         match listener.accept().await {
@@ -580,6 +603,8 @@ async fn accept(
                     views.clone(),
                     Arc::clone(&database),
                     Arc::clone(&logs),
+                    gui_auth.clone(),
+                    Arc::clone(&setup_token),
                 ));
             }
             Err(e) => {
@@ -598,6 +623,8 @@ async fn answer(
     views: Views,
     database: Arc<PathBuf>,
     logs: collector::Slot,
+    gui_auth: parallax_store::gui_auth::GuiAuthStore,
+    setup_token: Arc<parallax_gui::SetupToken>,
 ) {
     let (read, mut write) = stream.into_split();
     let reply = match tokio::time::timeout(REQUEST_TIMEOUT, read_request(read)).await {
@@ -612,7 +639,7 @@ async fn answer(
                 theirs.display()
             ),
         },
-        Ok(Ok((_, request))) => dispatch(request, &tx, &views, &logs).await,
+        Ok(Ok((_, request))) => dispatch(request, &tx, &views, &logs, &gui_auth, &setup_token).await,
     };
     let line = protocol::encode(&reply).or_else(|e| {
         protocol::encode(&Reply::Error {
@@ -640,6 +667,8 @@ async fn dispatch(
     tx: &mpsc::UnboundedSender<Msg>,
     views: &Views,
     logs: &collector::Slot,
+    gui_auth: &parallax_store::gui_auth::GuiAuthStore,
+    setup_token: &parallax_gui::SetupToken,
 ) -> Reply {
     let view = views.borrow().clone();
     let Some(view) = view else {
@@ -675,6 +704,26 @@ async fn dispatch(
                 },
                 None => Reply::Logs {
                     records: Vec::new(),
+                },
+            }
+        }
+        Request::GuiSetPassword { password_hash } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            match gui_auth
+                .set_admin_password(password_hash.expose(), now)
+                .await
+            {
+                Ok(()) => {
+                    setup_token.clear();
+                    Reply::Done {
+                        lines: vec!["GUI admin password updated; active sessions cleared.".into()],
+                    }
+                }
+                Err(e) => Reply::Error {
+                    message: format!("updating GUI admin password: {e}"),
                 },
             }
         }
@@ -1216,13 +1265,225 @@ impl Pace {
     }
 }
 
+struct DaemonGuiBackend {
+    views: Views,
+    logs: collector::Slot,
+}
+
+impl std::fmt::Debug for DaemonGuiBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonGuiBackend").finish_non_exhaustive()
+    }
+}
+
+impl parallax_gui::server::GuiBackend for DaemonGuiBackend {
+    fn snapshot(&self) -> Option<parallax_gui::server::SnapshotView> {
+        let view = self.views.borrow().clone()?;
+        Some(parallax_gui::server::SnapshotView {
+            config: view.config,
+            revision: view.revision,
+            apply_error: view.apply_error,
+            public_ip: view.public_ip,
+            names: view.names,
+            tailnet: view.tailnet,
+            today: crate::today(),
+        })
+    }
+
+    fn logs(&self, peer: Option<String>, limit: usize) -> parallax_gui::server::LogsFuture<'_> {
+        let open = self.logs.read().ok().and_then(|l| l.clone());
+        let query = parallax_store::logs::Query {
+            peer,
+            kinds: Vec::new(),
+            since: None,
+            before: None,
+            limit: limit.min(u32::MAX as usize) as u32,
+        };
+        Box::pin(async move {
+            match open {
+                Some(logs) => logs
+                    .query(&query)
+                    .await
+                    .map_err(|e| format!("reading {}: {e}", logs.path().display())),
+                None => Ok(Vec::new()),
+            }
+        })
+    }
+}
+
+/// GUI bind target once the matching firewall rules are confirmed live.
+///
+/// Uses `v.applied` (not `v.config`), and pauses the listener while a saved
+/// change to `server.gui` is still waiting for its apply to finish, so the
+/// GUI never opens on a new address or port before `Rule::Gui` filtering is
+/// in place.
+fn gui_target(views: &Views) -> Option<(bool, Ipv4Addr, u16)> {
+    let guard = views.borrow();
+    let view = guard.as_ref()?;
+    let applied = view.applied.as_ref()?;
+    if applied.server.gui != view.config.server.gui {
+        return None;
+    }
+    Some((
+        applied.server.gui.enabled,
+        applied.server.gui.listen,
+        applied.server.gui.port,
+    ))
+}
+
+/// Supervise the embedded web GUI listener (ADR 0019). Rebinds automatically
+/// when `server.gui.{enabled,listen,port}` changes and its firewall apply
+/// completes, and logs bind failures without tearing down the gateway.
+async fn supervise_gui(
+    mut views: Views,
+    auth: parallax_store::gui_auth::GuiAuthStore,
+    logs: collector::Slot,
+    setup_token: Arc<parallax_gui::SetupToken>,
+    mut stop: watch::Receiver<bool>,
+) {
+    if !parallax_gui::server::HAS_BUNDLED_ASSETS {
+        warn("warning: gui: built without bundled Tailwind/WASM assets; run ./dev/build-gui-assets.sh before building");
+    }
+    let backend: Arc<dyn parallax_gui::server::GuiBackend> = Arc::new(DaemonGuiBackend {
+        views: views.clone(),
+        logs,
+    });
+    let mut last_err: Option<String> = None;
+
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        let target = gui_target(&views);
+        let Some((true, listen, port)) = target else {
+            last_err = None;
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                changed = views.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+            continue;
+        };
+
+        match auth.has_admin().await {
+            Ok(true) => setup_token.clear(),
+            Ok(false) => match setup_token.ensure() {
+                Ok(true) => {
+                    if let Some(hint) = setup_token.hint() {
+                        log(format!(
+                            "gui: first-run setup token written to {hint} (or run `parallax gui password`)"
+                        ));
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => warn(format!("warning: gui: {e}")),
+            },
+            Err(e) => warn(format!("warning: gui: checking admin account: {e}")),
+        }
+
+        let addr = std::net::SocketAddrV4::new(listen, port);
+        let listener = match parallax_gui::server::bind(addr).await {
+            Ok(l) => {
+                last_err = None;
+                l
+            }
+            Err(e) => {
+                let msg = format!("warning: gui: could not listen on {addr}: {e}");
+                if last_err.as_deref() != Some(msg.as_str()) {
+                    warn(&msg);
+                    last_err = Some(msg);
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    changed = views.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+
+        log(format!("gui: listening on http://{addr}"));
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let state = parallax_gui::server::GuiState::new(
+            auth.clone(),
+            Arc::clone(&backend),
+            addr.to_string(),
+            listen.is_loopback(),
+            Arc::clone(&setup_token),
+        );
+        let mut server = tokio::spawn(parallax_gui::server::serve(listener, state, async move {
+            let _ = shutdown_rx.await;
+        }));
+
+        let current = Some((true, listen, port));
+        let mut server_finished = false;
+        let exiting = loop {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break true,
+                changed = views.changed() => {
+                    if changed.is_err() {
+                        break true;
+                    }
+                    if gui_target(&views) != current {
+                        break false;
+                    }
+                }
+                res = &mut server => {
+                    server_finished = true;
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => warn(format!("warning: gui: server exited: {e}")),
+                        Err(e) => warn(format!("warning: gui: task failed: {e}")),
+                    }
+                    break false;
+                }
+            }
+        };
+
+        if !server_finished {
+            let _ = shutdown_tx.send(());
+            if tokio::time::timeout(Duration::from_secs(2), &mut server)
+                .await
+                .is_err()
+            {
+                server.abort();
+            }
+        }
+        if exiting {
+            return;
+        }
+        if server_finished {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+    }
+}
+
+type EngineStarted = (
+    (ProxyRoutes, DnsRoutes),
+    parallax_store::gui_auth::GuiAuthStore,
+);
+
 fn engine_thread(
     db: &Path,
     out: PathBuf,
     tailscale_socket: String,
     publish: watch::Sender<Option<View>>,
     mut rx: mpsc::UnboundedReceiver<Msg>,
-    ready: oneshot::Sender<Result<(ProxyRoutes, DnsRoutes), FailedStart>>,
+    ready: oneshot::Sender<Result<EngineStarted, FailedStart>>,
 ) {
     let (jobs, queue) = std::sync::mpsc::channel::<BackupJob>();
     let writer = match std::thread::Builder::new()
@@ -1265,10 +1526,12 @@ fn engine_thread(
         let _ = ready.send(Err(FailedStart { error, added }));
         return;
     }
+    let gui_auth = engine.store.gui_auth();
     let routes = engine
         .proxy_routes
         .clone()
         .zip(engine.dns_routes.clone())
+        .map(|r| (r, gui_auth))
         .ok_or_else(|| anyhow!("the first apply made no proxy or DNS routes").into());
     let _ = ready.send(routes);
     // With its channel gone, nothing said otherwise.
@@ -1771,10 +2034,13 @@ impl Engine {
                         }
                     },
                     Request::BackupCreate { if_due } => self.backup(if_due, Some(reply)),
-                    // Answered by the socket task, from the view and logs.db.
-                    Request::Status | Request::Load | Request::Logs { .. } => {
+                    // Answered by the socket task, from the view, logs.db or gui_auth.
+                    Request::Status
+                    | Request::Load
+                    | Request::Logs { .. }
+                    | Request::GuiSetPassword { .. } => {
                         let _ = reply.send(Reply::Error {
-                            message: "status, load and logs aren't queued".into(),
+                            message: "status, load, logs and gui password aren't queued".into(),
                         });
                     }
                 },

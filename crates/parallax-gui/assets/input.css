@@ -1,0 +1,91 @@
+@import "tailwindcss";
+@source "../src";
+
+/*
+ * Parallax Aperture design tokens (UniFi OS-inspired dark-first control room).
+ * Edit colors, radii, and fonts here and run `./dev/build-gui-assets.sh` to
+ * restyle the entire web GUI without touching Rust.
+ */
+:root {
+  --px-canvas: #0b0e13;
+  --px-rail: #090b10;
+  --px-surface: #12161f;
+  --px-elevated: #181e2a;
+  --px-hover: #1f2636;
+  --px-border: #222938;
+  --px-border-strong: #323c52;
+  --px-ink: #eef1f6;
+  --px-ink-2: #9aa4b5;
+  --px-muted: #667085;
+  --px-crimson: #e8263c;
+  --px-crimson-soft: rgba(232, 38, 60, 0.14);
+  --px-crimson-ring: rgba(232, 38, 60, 0.42);
+  --px-wg: #22c55e;
+  --px-wg-soft: rgba(34, 197, 94, 0.13);
+  --px-ts: #38bdf8;
+  --px-ts-soft: rgba(56, 189, 248, 0.13);
+  --px-amber: #f59e0b;
+  --px-amber-soft: rgba(245, 158, 11, 0.14);
+  --px-wire-idle: rgba(154, 164, 181, 0.28);
+}
+
+.light {
+  --px-canvas: #f3f5f8;
+  --px-rail: #e9ecf2;
+  --px-surface: #ffffff;
+  --px-elevated: #f7f8fb;
+  --px-hover: #ebeff6;
+  --px-border: #d8dee8;
+  --px-border-strong: #bac4d6;
+  --px-ink: #121620;
+  --px-ink-2: #4b5568;
+  --px-muted: #718096;
+  --px-crimson: #d91e36;
+  --px-crimson-soft: rgba(217, 30, 54, 0.10);
+  --px-crimson-ring: rgba(217, 30, 54, 0.36);
+  --px-wg: #15803d;
+  --px-wg-soft: rgba(21, 128, 61, 0.10);
+  --px-ts: #0284c7;
+  --px-ts-soft: rgba(2, 132, 199, 0.10);
+  --px-amber: #b45309;
+  --px-amber-soft: rgba(180, 83, 9, 0.10);
+  --px-wire-idle: rgba(75, 85, 104, 0.26);
+}
+
+@theme {
+  --color-px-canvas: var(--px-canvas);
+  --color-px-rail: var(--px-rail);
+  --color-px-surface: var(--px-surface);
+  --color-px-elevated: var(--px-elevated);
+  --color-px-hover: var(--px-hover);
+  --color-px-border: var(--px-border);
+  --color-px-border-strong: var(--px-border-strong);
+  --color-px-ink: var(--px-ink);
+  --color-px-ink-2: var(--px-ink-2);
+  --color-px-muted: var(--px-muted);
+  --color-px-crimson: var(--px-crimson);
+  --color-px-crimson-soft: var(--px-crimson-soft);
+  --color-px-crimson-ring: var(--px-crimson-ring);
+  --color-px-wg: var(--px-wg);
+  --color-px-wg-soft: var(--px-wg-soft);
+  --color-px-ts: var(--px-ts);
+  --color-px-ts-soft: var(--px-ts-soft);
+  --color-px-amber: var(--px-amber);
+  --color-px-amber-soft: var(--px-amber-soft);
+  --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html, body {
+    background-color: var(--px-canvas);
+    color: var(--px-ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.tabular-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}

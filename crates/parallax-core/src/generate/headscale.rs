@@ -88,15 +88,26 @@ fn entries(model: &Model<'_>) -> Vec<Entry> {
                 route.to_string()
             })
             .collect();
-        if dst.is_empty() {
-            continue;
+        if !dst.is_empty() {
+            out.push(Entry {
+                comment: format!("grants {}: {}", tier.label(), labels.join(", ")),
+                src: src.clone(),
+                dst,
+                ip: vec!["*".into()],
+            });
         }
-        out.push(Entry {
-            comment: format!("grants {}: {}", tier.label(), labels.join(", ")),
-            src,
-            dst,
-            ip: vec!["*".into()],
-        });
+        // Keep a `gui` grant scoped to the GUI's own /32 rather than widening
+        // to an enclosing LAN route.
+        if tier.has(&crate::model::Rule::Gui) {
+            if let Some(gui_ip) = model.gui_client_address() {
+                out.push(Entry {
+                    comment: format!("grants {}: web gui", tier.label()),
+                    src,
+                    dst: vec![Ipv4Net::from(gui_ip).to_string()],
+                    ip: vec!["*".into()],
+                });
+            }
+        }
     }
     let everyone = users(model.active_peers());
     if !everyone.is_empty() {
@@ -546,6 +557,36 @@ mod tests {
             text.contains(
                 r#"{"src": ["grandma@", "owner@"], "dst": ["autogroup:self"], "ip": ["*"]}"#
             ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn gui_only_tailscale_peer_gets_only_gui_host_route() {
+        let mut config = canonical_config();
+        config.grants.push(crate::model::Grant {
+            name: "gui-only".into(),
+            everyone: false,
+            log: None,
+            log_dns: None,
+            rules: vec![crate::model::Rule::Gui],
+        });
+        config.peers.push(tailscale("admin", &["gui-only"]));
+        config.server.gui.listen = "192.168.1.5".parse().unwrap();
+        let text = policy_for(&config);
+        assert!(
+            text.contains(r#"{"src": ["admin@"], "dst": ["198.18.1.5/32"], "ip": ["*"]}"#),
+            "{text}"
+        );
+        assert!(
+            !text.contains(r#"{"src": ["admin@"], "dst": ["198.18.1.0/24"]"#),
+            "gui-only peer must not be widened to the whole LAN:\n{text}"
+        );
+
+        config.server.gui.listen = "0.0.0.0".parse().unwrap();
+        let text = policy_for(&config);
+        assert!(
+            text.contains(r#"{"src": ["admin@"], "dst": ["10.8.0.1/32"], "ip": ["*"]}"#),
             "{text}"
         );
     }

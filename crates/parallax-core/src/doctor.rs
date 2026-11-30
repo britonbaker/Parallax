@@ -425,15 +425,19 @@ fn check_net_bind_service(config: &Config, sys: System<'_>) -> Option<Result<Str
     .and_then(|s| s.trim().parse::<u32>().ok())
     .unwrap_or(DEFAULT_UNPRIVILEGED_PORT_START);
     let server = &config.server;
-    let low: Vec<(String, bool)> = [
+    let mut candidates = vec![
         ("DNS", server.dns.port, false),
         ("proxy", server.proxy.port, false),
         ("WireGuard", server.wireguard.listen_port, true),
-    ]
-    .into_iter()
-    .filter(|(_, port, _)| u32::from(*port) < start)
-    .map(|(what, port, by_wg)| (format!("{what} port {port}"), by_wg))
-    .collect();
+    ];
+    if server.gui.enabled {
+        candidates.push(("GUI", server.gui.port, false));
+    }
+    let low: Vec<(String, bool)> = candidates
+        .into_iter()
+        .filter(|(_, port, _)| u32::from(*port) < start)
+        .map(|(what, port, by_wg)| (format!("{what} port {port}"), by_wg))
+        .collect();
     if low.is_empty() {
         return None;
     }
@@ -935,7 +939,7 @@ mod tests {
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(
             p[0].1.starts_with(
-                "missing, and needed below net.ipv4.ip_unprivileged_port_start (65536): DNS port 53, proxy port 8443, WireGuard port 51820."
+                "missing, and needed below net.ipv4.ip_unprivileged_port_start (65536): DNS port 53, proxy port 8443, WireGuard port 51820, GUI port 20568."
             ),
             "{}",
             p[0].1

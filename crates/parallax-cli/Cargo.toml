@@ -15,6 +15,7 @@ path = "src/main.rs"
 parallax-core = { path = "../parallax-core" }
 parallax-proxy = { path = "../parallax-proxy" }
 parallax-dns = { path = "../parallax-dns" }
+parallax-gui = { path = "../parallax-gui" }
 parallax-store = { path = "../parallax-store" }
 clap.workspace = true
 anyhow.workspace = true

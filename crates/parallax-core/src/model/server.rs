@@ -27,6 +27,9 @@ pub struct ServerConfig {
     /// Per-peer activity logging (docs/logging.md).
     #[serde(default)]
     pub logs: super::LogsServer,
+    /// Built-in web GUI (docs/adr/0019-web-gui.md).
+    #[serde(default)]
+    pub gui: GuiServer,
     /// Interface with the default route, used by `internet` grants. Defaults
     /// to the first network's interface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -278,6 +281,43 @@ fn default_backup_keep() -> u32 {
 }
 fn default_passphrase_file() -> PathBuf {
     PathBuf::from("/etc/parallax/backup.passphrase")
+}
+
+/// The built-in web GUI served by `parallax daemon` (docs/adr/0019-web-gui.md).
+///
+/// Defaults to `127.0.0.1:20568` (`0x5058`, ASCII "PX") so an operator's
+/// reverse proxy can reach it locally without exposing the port to the LAN or
+/// tunnel peers. Binding a non-loopback address opens it to the LAN while the
+/// firewall keeps tunnel peers out unless their grants include `gui`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuiServer {
+    /// Start the web GUI listener inside `parallax daemon`.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// IPv4 address to bind.
+    #[serde(default = "default_gui_listen")]
+    pub listen: Ipv4Addr,
+    /// TCP port to listen on.
+    #[serde(default = "default_gui_port")]
+    pub port: u16,
+}
+
+impl Default for GuiServer {
+    fn default() -> Self {
+        GuiServer {
+            enabled: true,
+            listen: default_gui_listen(),
+            port: default_gui_port(),
+        }
+    }
+}
+
+fn default_gui_listen() -> Ipv4Addr {
+    Ipv4Addr::LOCALHOST
+}
+fn default_gui_port() -> u16 {
+    20568
 }
 
 /// How the gateway learns the home's public IPv4 address, which guest tiers

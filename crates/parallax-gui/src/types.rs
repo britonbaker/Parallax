@@ -1,0 +1,223 @@
+//! Shared JSON DTOs exchanged between the Axum server and the Dioxus WASM client.
+//!
+//! Kept free of server-only dependencies so the `wasm32-unknown-unknown` bundle
+//! stays small and builds quickly.
+
+use serde::{Deserialize, Serialize};
+
+/// Authentication state returned by `GET /api/auth/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthStatus {
+    pub needs_setup: bool,
+    pub authenticated: bool,
+    pub username: Option<String>,
+    pub listen_label: String,
+    /// Path hint for the one-time setup token file when `needs_setup` is true
+    /// (never contains the token value itself).
+    #[serde(default)]
+    pub setup_token_hint: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PasswordRequest {
+    pub password: String,
+    #[serde(default)]
+    pub setup_token: Option<String>,
+}
+
+impl std::fmt::Debug for PasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordRequest")
+            .field("password", &"[REDACTED]")
+            .field(
+                "setup_token",
+                &self.setup_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ErrorReply {
+    pub error: String,
+}
+
+/// Complete read-only gateway snapshot returned by `GET /api/snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DashboardSnapshot {
+    pub overview: GatewayOverview,
+    pub networks: Vec<NetworkRow>,
+    pub services: Vec<ServiceRow>,
+    pub grants: Vec<GrantRow>,
+    pub peers: Vec<PeerRow>,
+    pub headscale_nodes: Vec<HeadscaleNodeRow>,
+    pub topology: TopologyDto,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayOverview {
+    pub revision: u64,
+    pub apply_error: Option<String>,
+    pub firewall_backend: String,
+    pub public_ip: Option<String>,
+    pub headscale_url: String,
+    pub headscale_connected: bool,
+    pub peer_count: usize,
+    pub wg_peer_count: usize,
+    pub ts_peer_count: usize,
+    pub grant_count: usize,
+    pub tier_count: usize,
+    pub network_count: usize,
+    pub service_count: usize,
+    pub log_level: String,
+    pub log_dns: bool,
+    pub backup_summary: String,
+    pub listeners: Vec<ListenerRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenerRow {
+    pub name: String,
+    pub address: String,
+    pub status: String,
+    pub badge: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkRow {
+    pub name: String,
+    pub interface: String,
+    pub subnet: String,
+    pub mapped_to: Option<String>,
+    pub gateway_address: Option<String>,
+    pub domains: Vec<String>,
+    pub upstream_dns: Vec<String>,
+    pub masquerade: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceRow {
+    pub name: String,
+    pub host: String,
+    pub resolved: Vec<String>,
+    pub ports: Vec<String>,
+    pub proxied: bool,
+    pub hostnames: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantRow {
+    pub name: String,
+    pub everyone: bool,
+    pub direct: bool,
+    pub has_gui: bool,
+    pub log: Option<String>,
+    pub log_dns: Option<bool>,
+    pub rules: Vec<String>,
+    pub peers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRow {
+    pub name: String,
+    pub transport: String,
+    pub active: bool,
+    pub enabled: bool,
+    pub expires: Option<String>,
+    pub identity: String,
+    pub addresses: Vec<String>,
+    pub tier_label: Option<String>,
+    pub grants: Vec<String>,
+    pub everyone_grants: Vec<String>,
+    pub log_level: String,
+    pub log_dns: bool,
+    pub can_reach_gui: bool,
+    pub public_dns: bool,
+    pub internet: bool,
+    pub dns_zones: Vec<String>,
+    pub dns_hostnames: Vec<String>,
+    pub reaches: Vec<ReachRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReachRow {
+    pub label: String,
+    pub target: String,
+    pub real: Option<String>,
+    pub ports: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadscaleNodeRow {
+    pub id: u64,
+    pub name: String,
+    pub user: String,
+    pub address: String,
+    pub routes: Vec<String>,
+    pub mapped_peer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyDto {
+    pub peers: Vec<TopoPeer>,
+    pub grants: Vec<TopoGrant>,
+    pub targets: Vec<TopoTarget>,
+    pub edges: Vec<TopoEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopoPeer {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    pub active: bool,
+    pub subtitle: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopoGrant {
+    pub id: String,
+    pub name: String,
+    pub everyone: bool,
+    pub direct: bool,
+    pub has_gui: bool,
+    pub attached_count: usize,
+    pub subtitle: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopoTarget {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub subtitle: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopoEdge {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+}
+
+/// Read-only activity records returned by `GET /api/logs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsResponse {
+    pub records: Vec<ActivityRow>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityRow {
+    pub id: i64,
+    pub at: i64,
+    pub peer: String,
+    pub transport: String,
+    pub device: Option<String>,
+    pub kind: String,
+    pub target: String,
+    pub detail: String,
+    pub verdict: String,
+}

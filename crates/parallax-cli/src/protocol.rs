@@ -30,7 +30,8 @@ use serde::{Deserialize, Serialize};
 /// 10: and their name, and activity records the Tailscale device.
 /// 11: and the subnet routes they serve.
 /// 12: host-mode Tailscale input sources.
-pub const PROTOCOL: u64 = 12;
+/// 13: web GUI settings, `gui` rule, and admin password management.
+pub const PROTOCOL: u64 = 13;
 /// The largest message either side accepts, newline included.
 pub const MAX_MESSAGE: usize = 16 << 20;
 
@@ -62,6 +63,9 @@ pub enum Request {
     },
     /// Activity records (`parallax log show`).
     Logs { query: Query },
+    /// Set or replace the local web GUI admin password (Argon2id PHC hash) and
+    /// clear all active GUI sessions (`parallax gui password`).
+    GuiSetPassword { password_hash: Secret },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

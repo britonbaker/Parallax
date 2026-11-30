@@ -378,7 +378,7 @@ fn generated_passphrase() -> String {
 }
 
 /// Read a line from the terminal without echoing it.
-fn read_secret(prompt: &str) -> anyhow::Result<String> {
+pub(crate) fn read_secret(prompt: &str) -> anyhow::Result<String> {
     use rustix::termios::{tcgetattr, tcsetattr, LocalModes, OptionalActions};
     use std::os::fd::AsFd;
     let stdin = std::io::stdin();

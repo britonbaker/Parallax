@@ -14,7 +14,7 @@ accepted = [
     "Unlicense",
     "Zlib",
 ]
-targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "wasm32-unknown-unknown"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
 # Parallax's own crates: LICENSE-MIT and LICENSE-APACHE cover them.

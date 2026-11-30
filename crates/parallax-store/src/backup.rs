@@ -25,7 +25,7 @@ use parallax_core::secret::Secret;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{Error, Result, Store, TempDir, MIGRATIONS, RUNTIME_TABLES};
+use crate::{Error, Result, Store, TempDir, CLEARED_ON_RESTORE, MIGRATIONS, RUNTIME_TABLES};
 
 /// The layout described above. A backup in a newer format is refused.
 pub const FORMAT: u32 = 1;
@@ -149,7 +149,7 @@ impl Store {
         let mut rebuilt = Store::create_plain(&rebuilt_path).await?;
         let reader = self.reader().await?;
         rebuilt
-            .replace_with(&reader, None)
+            .replace_with_inner(&reader, None, false)
             .await
             .map_err(|e| self.busy(e))?;
         drop(reader);
@@ -211,6 +211,15 @@ impl Store {
         source: &Store,
         expected: Option<&parallax_core::Config>,
     ) -> Result<()> {
+        self.replace_with_inner(source, expected, true).await
+    }
+
+    async fn replace_with_inner(
+        &mut self,
+        source: &Store,
+        expected: Option<&parallax_core::Config>,
+        bump_auth_gen: bool,
+    ) -> Result<()> {
         let (ours, theirs) = (self.schema_version().await?, source.schema_version().await?);
         let tables = source.tables().await?;
         if ours != theirs || self.tables().await? != tables {
@@ -243,6 +252,9 @@ impl Store {
                     .await?;
             }
             for table in tables {
+                if CLEARED_ON_RESTORE.contains(&table.as_str()) {
+                    continue;
+                }
                 // A busy source is named as itself, not as this database.
                 let columns: Vec<String> = source
                     .rows(&format!("PRAGMA table_info({table})"), Vec::new())
@@ -269,6 +281,14 @@ impl Store {
                         .collect::<std::result::Result<Vec<_>, _>>()?;
                     self.exec(&insert, values).await?;
                 }
+            }
+            if bump_auth_gen {
+                // Invalidate any in-flight GUI login started before this restore.
+                self.exec(
+                    "UPDATE gui_users SET password_gen = password_gen + 1",
+                    Vec::new(),
+                )
+                .await?;
             }
             Ok(())
         }

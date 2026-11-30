@@ -51,6 +51,11 @@ path = "/var/lib/parallax/logs.db"
 keep = "30d"
 max_size = "1GiB"
 
+[server.gui]
+enabled = true
+listen = "127.0.0.1"
+port = 20568
+
 # Networks
 
 [[network]]

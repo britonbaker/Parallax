@@ -246,7 +246,7 @@ pub fn build(model: &Model<'_>) -> DnsRoutes {
                     }
                     Vec::new()
                 }
-                Rule::Internet | Rule::PublicDns => Vec::new(),
+                Rule::Internet | Rule::PublicDns | Rule::Gui => Vec::new(),
             };
             for z in zones
                 .iter()

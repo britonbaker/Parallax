@@ -1,0 +1,18 @@
+[package]
+name = "parallax-gui-web"
+description = "WebAssembly browser entrypoint for the Parallax Dioxus web GUI"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+parallax-gui = { path = "../parallax-gui", default-features = false, features = ["web"] }
+wasm-bindgen = { workspace = true }
+
+[lints]
+workspace = true

@@ -26,7 +26,7 @@ pub use network::Network;
 pub use peer::{Peer, TailscalePeer, TransportKind, WireGuardPeer};
 pub use ports::{ranges, PortRange, PortSpec};
 pub use server::{
-    BackupServer, DerpMode, DnsServer, EncryptedDns, FirewallBackend, FirewallServer,
+    BackupServer, DerpMode, DnsServer, EncryptedDns, FirewallBackend, FirewallServer, GuiServer,
     HeadscaleServer, Interval, ProxyServer, PublicIpServer, ServerConfig, WireGuardServer,
 };
 pub use service::Service;

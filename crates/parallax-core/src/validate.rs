@@ -139,7 +139,7 @@ fn reaches_web_directly(config: &Config, rule: &Rule, host: &Host) -> bool {
         Rule::Service { name } => config
             .service(name)
             .is_some_and(|s| !s.is_proxied() && &s.host == host && web(&s.ports)),
-        Rule::Internet | Rule::PublicDns => false,
+        Rule::Internet | Rule::PublicDns | Rule::Gui => false,
     }
 }
 
@@ -162,6 +162,7 @@ pub(crate) fn describe_rule(rule: &Rule) -> String {
         Rule::Service { name } => format!("service '{name}'"),
         Rule::Internet => "internet".into(),
         Rule::PublicDns => "public_dns".into(),
+        Rule::Gui => "gui".into(),
     }
 }
 
@@ -496,8 +497,8 @@ impl<'a> Model<'a> {
                     label: "internet".to_string(),
                     kind: ReachKind::Internet,
                 }),
-                // DNS only: nothing to reach.
-                Rule::PublicDns => {}
+                // DNS or gateway-local GUI: nothing to forward.
+                Rule::PublicDns | Rule::Gui => {}
             }
         }
         out
@@ -575,6 +576,28 @@ impl<'a> Model<'a> {
             .proxy
             .listen
             .unwrap_or_else(|| self.config.server.wireguard.gateway_address())
+    }
+
+    /// Client-side IPv4 address for the GUI when it is reachable over a tunnel
+    /// (`None` when disabled or loopback-only). `0.0.0.0` uses the WireGuard
+    /// gateway address as its canonical tunnel destination; a specific address
+    /// inside a mapped network is translated into virtual space.
+    pub fn gui_client_address(&self) -> Option<Ipv4Addr> {
+        let gui = &self.config.server.gui;
+        if !gui.enabled || gui.listen.is_loopback() {
+            return None;
+        }
+        if gui.listen.is_unspecified() {
+            return Some(self.config.server.wireguard.gateway_address());
+        }
+        let ip = self
+            .config
+            .networks
+            .iter()
+            .find(|n| n.subnet.contains(&gui.listen))
+            .and_then(|n| n.mapping().and_then(|m| m.to_virtual(gui.listen)))
+            .unwrap_or(gui.listen);
+        Some(ip)
     }
 
     /// Interface carrying the default route.
@@ -706,12 +729,56 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
             ));
         }
     }
+    let gui = &server.gui;
+    if gui.port == 0 {
+        errors.push("server.gui.port must not be 0".into());
+    }
+    if gui.listen.is_multicast() || gui.listen.is_broadcast() {
+        errors.push(format!(
+            "server.gui.listen {} is not a valid unicast, loopback, or unspecified address",
+            gui.listen
+        ));
+    }
+    if gui.enabled {
+        let clashes_dns =
+            (gui.listen == shim || gui.listen.is_unspecified()) && gui.port == server.dns.port;
+        if clashes_dns {
+            errors.push(format!(
+                "server.gui ({}:{}) clashes with the DNS shim on port {}; change server.gui.port",
+                gui.listen, gui.port, server.dns.port
+            ));
+        }
+        let clashes_proxy =
+            (gui.listen == proxy || gui.listen.is_unspecified()) && gui.port == server.proxy.port;
+        if clashes_proxy {
+            errors.push(format!(
+                "server.gui ({}:{}) clashes with server.proxy on port {}; change server.gui.port",
+                gui.listen, gui.port, server.proxy.port
+            ));
+        }
+        if gui.listen.is_unspecified() {
+            warnings.push(
+                "server.gui.listen is 0.0.0.0: the web GUI listens on every host interface (including WAN), not only tunnels; bind 127.0.0.1 behind a reverse proxy or a specific LAN/gateway IP"
+                    .into(),
+            );
+        }
+    }
+    let any_gui_grant = config.grants.iter().any(|g| g.rules.contains(&Rule::Gui));
+    if any_gui_grant && (!gui.enabled || gui.listen.is_loopback()) {
+        warnings.push(
+            "one or more grants include 'gui', but server.gui is disabled or loopback-only so no tunnel peer can reach it"
+                .into(),
+        );
+    }
     // A virtual address is a LAN host's as clients see it, and NAT maps it
     // to the host. The firewall decides only on addresses after NAT, never
-    // on a virtual one (issue #56), so neither listener may take one.
+    // on a virtual one (issue #56), so none of the listeners may take one.
+    let gui_listen_non_loopback =
+        (!gui.listen.is_loopback() && !gui.listen.is_unspecified()).then_some(gui.listen);
     for (what, listen) in [
         ("server.dns.listen", server.dns.listen),
         ("server.proxy.listen", server.proxy.listen),
+        ("server.gui.listen", gui_listen_non_loopback),
     ] {
         let Some(listen) = listen else { continue };
         // The firewall leaves the Tailscale range to Tailscale (ADR 0018),
@@ -1027,7 +1094,7 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
         }
         for rule in &g.rules {
             match rule {
-                Rule::AllNetworks | Rule::PublicDns => {}
+                Rule::AllNetworks | Rule::PublicDns | Rule::Gui => {}
                 Rule::Network { name } => {
                     if config.network(name).is_none() {
                         errors.push(format!("{ctx}: rule refers to unknown network '{name}'"));
@@ -1185,7 +1252,14 @@ pub fn check(config: &Config) -> (Vec<String>, Vec<String>) {
                                         wg.supernet
                                     ));
                                 }
-                                if addr == wg.gateway_address() || addr == shim || addr == proxy {
+                                if addr == wg.gateway_address()
+                                    || addr == shim
+                                    || addr == proxy
+                                    || (server.gui.enabled
+                                        && !server.gui.listen.is_loopback()
+                                        && !server.gui.listen.is_unspecified()
+                                        && addr == server.gui.listen)
+                                {
                                     errors.push(format!(
                                         "{ctx}: address {addr} is reserved for the gateway"
                                     ));
@@ -1944,6 +2018,72 @@ mod tests {
         assert!(has(&e, "public address space"), "{e:?}");
         let e = errors_of(|c| c.networks[0].mapped_to = Some("198.19.1.0/24".parse().unwrap()));
         assert!(!has(&e, "public address space"), "{e:?}");
+    }
+
+    #[test]
+    fn gui_settings_and_rule_are_checked() {
+        let e = errors_of(|c| c.server.gui.port = 0);
+        assert!(has(&e, "server.gui.port must not be 0"), "{e:?}");
+
+        let e = errors_of(|c| {
+            c.server.gui.listen = "224.0.0.1".parse().unwrap();
+        });
+        assert!(has(&e, "server.gui.listen 224.0.0.1"), "{e:?}");
+
+        let e = errors_of(|c| {
+            c.server.gui.listen = "100.64.0.5".parse().unwrap();
+        });
+        assert!(
+            has(&e, "server.gui.listen 100.64.0.5 is in the Tailscale range"),
+            "{e:?}"
+        );
+
+        let e = errors_of(|c| {
+            c.server.gui.listen = "198.18.1.5".parse().unwrap();
+        });
+        assert!(
+            has(&e, "server.gui.listen 198.18.1.5 is inside network 'home'"),
+            "{e:?}"
+        );
+
+        let e = errors_of(|c| {
+            c.server.gui.listen = "0.0.0.0".parse().unwrap();
+            c.server.gui.port = 8443;
+        });
+        assert!(has(&e, "clashes with server.proxy"), "{e:?}");
+
+        let e = errors_of(|c| {
+            c.server.gui.listen = "10.8.1.1".parse().unwrap();
+        });
+        assert!(has(&e, "reserved for the gateway"), "{e:?}");
+
+        assert!(errors_of(|c| c.server.gui.listen = "0.0.0.0".parse().unwrap()).is_empty());
+        assert!(errors_of(|c| c.server.gui.listen = "192.168.1.5".parse().unwrap()).is_empty());
+
+        let mut cfg = canonical_config();
+        cfg.grants.push(Grant {
+            name: "everyone-gui".into(),
+            everyone: true,
+            log: None,
+            log_dns: None,
+            rules: vec![Rule::Gui],
+        });
+        let (errors, warnings) = check(&cfg);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            has(&warnings, "applies to everyone and opens gui"),
+            "{warnings:?}"
+        );
+        assert!(has(&warnings, "disabled or loopback-only"), "{warnings:?}");
+
+        let mut wild = canonical_config();
+        wild.server.gui.listen = "0.0.0.0".parse().unwrap();
+        let (errors, warnings) = check(&wild);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            has(&warnings, "server.gui.listen is 0.0.0.0"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

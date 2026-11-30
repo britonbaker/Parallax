@@ -9,3 +9,4 @@
 /packaging/aur/*/*.tar.gz
 /packaging/aur/*/parallax-*-linux-*
 /packaging/aur/*/parallax-*-THIRD-PARTY-LICENSES
+/crates/parallax-gui/dist/

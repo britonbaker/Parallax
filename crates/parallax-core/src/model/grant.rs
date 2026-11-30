@@ -82,9 +82,12 @@ pub enum Rule {
     /// WireGuard apps send every query to the gateway, so they then resolve
     /// only the home names they're granted. Opens no firewall access.
     PublicDns,
+    /// Tunnel access to Parallax's built-in web GUI port (`server.gui`).
+    /// Never granted implicitly by `all_networks` or `gateway_address`.
+    Gui,
 }
 
-/// The command-line form: `all_networks`, `internet`, `public_dns`,
+/// The command-line form: `all_networks`, `internet`, `public_dns`, `gui`,
 /// `network:home`, `service:immich`, `host:192.168.1.5`,
 /// `host:nas.mydomain.com:139/tcp,445/tcp`. Kinds are the TOML `kind`s;
 /// hosts and port lists hold no `:`, so it splits unambiguously.
@@ -103,6 +106,7 @@ impl std::fmt::Display for Rule {
             Rule::Service { name } => write!(f, "service:{name}"),
             Rule::Internet => f.write_str("internet"),
             Rule::PublicDns => f.write_str("public_dns"),
+            Rule::Gui => f.write_str("gui"),
         }
     }
 }
@@ -130,6 +134,7 @@ impl std::str::FromStr for Rule {
             "all_networks" => bare(Rule::AllNetworks),
             "internet" => bare(Rule::Internet),
             "public_dns" => bare(Rule::PublicDns),
+            "gui" => bare(Rule::Gui),
             "network" => Ok(Rule::Network {
                 name: named("network")?,
             }),
@@ -159,7 +164,7 @@ impl std::str::FromStr for Rule {
                 })
             }
             _ => Err(malformed(format!(
-                "'{s}': '{kind}' is not one of all_networks, network, host, service, internet, public_dns"
+                "'{s}': '{kind}' is not one of all_networks, network, host, service, internet, public_dns, gui"
             ))),
         }
     }
@@ -191,6 +196,7 @@ enum RuleToml {
     },
     Internet,
     PublicDns,
+    Gui,
 }
 
 impl TryFrom<RuleToml> for Rule {
@@ -225,6 +231,7 @@ impl TryFrom<RuleToml> for Rule {
             RuleToml::Service { name } => Rule::Service { name },
             RuleToml::Internet => Rule::Internet,
             RuleToml::PublicDns => Rule::PublicDns,
+            RuleToml::Gui => Rule::Gui,
         })
     }
 }
