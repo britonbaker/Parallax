@@ -12,6 +12,8 @@
 </script>
 ```
 
+It uses WebGL 2 (GLSL ES 3.00) where the device has it, with real bloom on the beams: their light is drawn unclamped into a half-float buffer and only what's past white spreads into a glow. Devices without WebGL 2 or float buffers get the WebGL 1 renderer automatically; `Bead.version()` says which each part is on, and `Bead.useWebGL1()` (before the first mount) forces the old one. `window.beadBloom` (0 to 1.5, default 0.45) sets the glow.
+
 `index.html` is a demo with all four states (it has its own copy of `bead.js` inside). Bead sits centred at half the element's shorter side; pass `size` (px) or `look: [x, y]` (-1 to 1) to fix his size or gaze.
 
 Bead is part of the brand, so these files are under [`../LICENSE`](../LICENSE), not the code license.
