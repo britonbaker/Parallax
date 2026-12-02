@@ -421,3 +421,37 @@ pub fn Kubai(name: &'static str, #[props(default)] active: bool) -> Element {
         }
     }
 }
+
+/// Zoom a pane to fill the workspace.
+#[component]
+pub fn IconMaximize() -> Element {
+    rsx! {
+        svg { width: "13", height: "13", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true",
+            path { d: "M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" }
+        }
+    }
+}
+
+/// Back from a zoomed pane to the split.
+#[component]
+pub fn IconMinimize() -> Element {
+    rsx! {
+        svg { width: "13", height: "13", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true",
+            path { d: "M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5" }
+        }
+    }
+}
+
+/// Bead as a flat mark: the sphere in the current text colour, his eyes cut out in `eye` (the colour of
+/// whatever he sits on). Inside an element marked `data-bead`, the script in pages.rs moves his eyes after
+/// the pointer and blinks them.
+#[component]
+pub fn BeadFlat(size: u32, eye: &'static str) -> Element {
+    rsx! {
+        svg { width: "{size}", height: "{size}", view_box: "455 73 512 512", "aria-hidden": "true",
+            circle { cx: "711", cy: "329", r: "246", fill: "currentColor" }
+            rect { x: "496", y: "226", width: "44", height: "112", rx: "22", fill: "{eye}" }
+            rect { x: "667", y: "233", width: "70", height: "118", rx: "35", fill: "{eye}" }
+        }
+    }
+}

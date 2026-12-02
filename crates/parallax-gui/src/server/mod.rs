@@ -689,11 +689,7 @@ mod tests {
         assert!(html.contains("href=\"/apple-touch-icon.png\""), "{html}");
         assert!(html.contains("Mobile navigation"), "{html}");
         assert!(html.contains("Expand sidebar"), "{html}");
-        assert!(html.contains("Convert to tabs"), "{html}");
-        assert!(
-            !html.contains("Pane tabs"),
-            "simple single-view layout should be default until tabbed mode is started"
-        );
+        assert!(html.contains("Pane tabs"), "{html}");
         assert!(html.contains("Notifications"), "{html}");
         assert!(
             !html.contains("What can this peer reach?"),

@@ -348,7 +348,7 @@ pub fn TopologyPanel(
 
             // Desktop 3-column SVG patchbay (>= md)
             // straight on the page, not in a card of its own: the nodes are the cards
-            div { class: "hidden md:block overflow-x-auto",
+            div { class: "hidden md:block",
                 div { class: "min-w-[660px] grid grid-cols-[minmax(0,1fr)_56px_minmax(0,1fr)_56px_minmax(0,1fr)] items-start",
                     // Column headers
                     div { class: "px-label mb-2.5 flex justify-between",

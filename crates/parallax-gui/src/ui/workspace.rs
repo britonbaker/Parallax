@@ -172,6 +172,31 @@ impl SplitNode {
         }
     }
 
+    /// Replace the split `split_id` with one of its two sides, dropping the other (and every pane in it).
+    fn collapse_side(&mut self, split_id: SplitId, close_first: bool) -> bool {
+        let keep = match self {
+            SplitNode::Split {
+                id, first, second, ..
+            } if *id == split_id => Some(if close_first {
+                (**second).clone()
+            } else {
+                (**first).clone()
+            }),
+            _ => None,
+        };
+        if let Some(kept) = keep {
+            *self = kept;
+            return true;
+        }
+        match self {
+            SplitNode::Leaf(_) => false,
+            SplitNode::Split { first, second, .. } => {
+                first.collapse_side(split_id, close_first)
+                    || second.collapse_side(split_id, close_first)
+            }
+        }
+    }
+
     fn set_ratio(&mut self, split_id: SplitId, ratio: f32) -> bool {
         match self {
             SplitNode::Leaf(_) => false,
@@ -377,13 +402,33 @@ impl WorkspaceState {
     }
 
     /// Split `pane_id` along `axis` with a fresh copy of `pane.tabs[tab_idx]`.
+    /// Put the tab at `tab_idx` in a new pane beside (or below) its own. The tab itself moves, with its filters
+    /// and selection, when its pane has other tabs; a pane's only tab stays and the new pane opens the same view.
+    /// Put the tab at `tab_idx` in a new pane beside (or below) its own. The tab itself moves, with its filters
+    /// and selection, when its pane has other tabs; a pane's only tab stays and the new pane opens the same view.
     pub fn split_pane_from_tab(&mut self, pane_id: PaneId, tab_idx: usize, axis: SplitAxis) {
-        let view = self
+        let Some((tab, movable)) = self
             .root
             .find_pane(pane_id)
-            .and_then(|p| p.tabs.get(tab_idx))
-            .map(|t| t.view);
-        self.split_pane_with(pane_id, axis, view, false);
+            .and_then(|p| p.tabs.get(tab_idx).cloned().map(|t| (t, p.tabs.len() > 1)))
+        else {
+            return;
+        };
+        if !movable {
+            self.split_pane_with(pane_id, axis, Some(tab.view), false);
+            return;
+        }
+        if let Some(pane) = self.root.find_pane_mut(pane_id) {
+            pane.tabs.remove(tab_idx);
+            if pane.active_tab >= pane.tabs.len() {
+                pane.active_tab = pane.tabs.len() - 1;
+            } else if tab_idx < pane.active_tab {
+                pane.active_tab -= 1;
+            }
+        }
+        let new_pane_id = self.alloc_id();
+        let split_id = self.alloc_id();
+        self.split_pane_with_tab(pane_id, axis, new_pane_id, split_id, tab, false);
     }
 
     /// Close every tab in `pane_id` except `keep_idx`.
@@ -699,6 +744,16 @@ impl WorkspaceState {
             }
             Some((tab, false))
         }
+    }
+
+    /// Close one whole side of a split (the first: left or top; otherwise the right or bottom). The other side
+    /// takes the split's place. Focus moves to a surviving pane if the focused one was closed.
+    pub fn close_split_side(&mut self, split_id: SplitId, close_first: bool) -> bool {
+        let done = self.root.collapse_side(split_id, close_first);
+        if done && self.root.find_pane(self.active_pane).is_none() {
+            self.active_pane = self.root.first_pane_id();
+        }
+        done
     }
 
     pub fn set_split_ratio(&mut self, split_id: SplitId, ratio: f32) {

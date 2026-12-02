@@ -73,6 +73,15 @@ impl Default for SidebarAutoExpandConfig {
     }
 }
 
+/// The tabs-and-splits preference, provided by the shell: whether it is on, and how to change it.
+#[derive(Clone, Copy, Debug)]
+pub struct TabsPref {
+    pub enabled: Signal<bool>,
+    pub set: Callback<bool>,
+    /// Close every tab and split but the page being looked at.
+    pub reset: Callback<()>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Section {
     Security,
@@ -127,6 +136,8 @@ pub fn SettingsPanel(
 ) -> Element {
     let mut section = use_signal(|| Section::Security);
     let current = *section.read();
+    let tabs = use_context::<TabsPref>();
+    let tabs_on = *tabs.enabled.read();
     // The saved choice (System / Dark / Light) is read back on each render; `light_mode` only says how the
     // page looks right now. `picked` forces a render when a pick doesn't change that.
     #[allow(unused_mut)]
@@ -234,6 +245,19 @@ pub fn SettingsPanel(
                     },
                     Section::Workspace => rsx! {
                         Group { label: "",
+                            ToggleSwitch {
+                                checked: tabs_on,
+                                label: "Tabs and splits".to_string(),
+                                hint: Some("Open more than one view at a time. When off, the app shows one page at a time and any extra tabs are closed.".to_string()),
+                                onchange: move |on| tabs.set.call(on),
+                            }
+                            if tabs_on {
+                                Row { title: "Layout", sub: "The tabs and splits you leave open are remembered in this browser",
+                                    button { r#type: "button", class: "px-settings-btn", onclick: move |_| tabs.reset.call(()), "Reset layout" }
+                                }
+                            }
+                        }
+                        Group { label: if tabs_on { "Shortcuts" } else { "Shortcuts (when tabs are on)" },
                             Row { title: "Open a view in a new tab", sub: "The same view can be open more than once",
                                 span { class: "px-chip-mono", "Middle-click its menu item" } }
                             Row { title: "Open a view in a split to the right", sub: "",

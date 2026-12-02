@@ -9,6 +9,26 @@ use crate::types::{DashboardSnapshot, ListenerRow};
 use super::components::plural;
 use super::NavView;
 
+/// Whether the page's live connection to the gateway is up, and whether it has been up at all yet, provided by
+/// the shell. Only a connection that was up and then dropped counts as lost.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveConn(pub Signal<bool>, pub Signal<bool>);
+
+/// Bead, standing for this node, large and rising from the bottom edge of the gateway card, with the status as a
+/// glowing orb beside him. pages.rs mounts the chrome renderer over the flat mark (which stays where WebGL is
+/// missing) and makes the orb a light on his chrome, in the status colour named by `data-tone`.
+#[component]
+fn NodeBead(tone: &'static str, tone_name: &'static str) -> Element {
+    rsx! {
+        div { class: "px-ov-bead {tone}", "aria-hidden": "true", "data-bead-chrome": "", "data-tone": "{tone_name}",
+            span { class: "px-ov-bead-flat", "data-bead": "",
+                super::icons::BeadFlat { size: 170, eye: "var(--px-surface)" }
+            }
+            span { class: "px-ov-orb" }
+        }
+    }
+}
+
 // Line icons for this page, as one path each on a 24 box.
 const G_MONITOR: &str =
     "M5 4h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM9 20h6M12 16v4";
@@ -58,8 +78,8 @@ fn StatCard(
     #[props(default)] onclick: Option<EventHandler<()>>,
 ) -> Element {
     let inner = rsx! {
-        Glyph { d }
         span { class: "min-w-0 flex-1 text-left",
+            span { class: "block mb-2.5", Glyph { d } }
             span { class: if small { "block text-base font-semibold text-px-ink leading-7" } else { "block text-xl font-semibold text-px-ink px-figure leading-7" }, "{value}" }
             span { class: "block text-xs text-px-ink", "{label}" }
             span { class: "block text-xs text-px-muted truncate", "{sub}" }
@@ -132,15 +152,22 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
     let total = ov.listeners.len();
     let up = ov.listeners.iter().filter(|l| listener_up(l)).count();
     let healthy = ov.apply_error.is_none();
-    let status_line = format!(
-        "{up} of {} up. {}",
-        plural(total, "listener", "listeners"),
-        if healthy {
-            "Last change applied cleanly."
-        } else {
-            "The last change was not applied."
-        }
-    );
+    let live = try_use_context::<LiveConn>().is_none_or(|l| *l.0.read() || !*l.1.read());
+    // (how many listeners are up is on the Listeners card just below)
+    let (status_title, status_line) = if !healthy {
+        (
+            "Gateway needs attention",
+            "The last change was not applied.",
+        )
+    } else if live {
+        ("Gateway is running", "Last change applied cleanly.")
+    } else {
+        (
+            "Reconnecting to the gateway",
+            "This page lost its live connection.",
+        )
+    };
+    let public_ip = ov.public_ip.clone().unwrap_or_else(|| "not set".into());
     let net_names: Vec<&str> = snap
         .networks
         .iter()
@@ -150,10 +177,19 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
     let logging_on = ov.log_level != "off";
     let backups_on = ov.backup_summary != "automatic off";
     // conditional text for component props, worked out here so each prop gets a plain String
-    let hero_tone = if healthy {
-        "px-ov-glyph-ok"
+    let hero_tone_name = if !healthy {
+        "err"
+    } else if live {
+        "ok"
     } else {
-        "px-ov-glyph-warn"
+        "warn"
+    };
+    let hero_tone = if !healthy {
+        "px-node-err"
+    } else if live {
+        "px-node-ok"
+    } else {
+        "px-node-warn"
     };
     let net_sub = if net_names.is_empty() {
         "None yet".to_string()
@@ -182,20 +218,14 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
     rsx! {
         div { class: "space-y-3.5 px-page",
             // The one-line answer
-            div { class: "px-panel px-ov-hero",
-                Glyph { d: G_SHIELD, tone: hero_tone }
-                div { class: "min-w-0 flex-1",
-                    h2 { class: "text-lg font-semibold text-px-ink leading-6", "Gateway is running" }
-                    div { class: "text-xs text-px-muted", "{status_line}" }
-                }
-                div { class: "hidden md:flex gap-6 shrink-0",
-                    div {
-                        div { class: "text-xs text-px-muted", "Public IP" }
-                        div { class: "text-xs tabular-mono text-px-ink", {ov.public_ip.clone().unwrap_or_else(|| "not set".into())} }
-                    }
-                    div {
-                        div { class: "text-xs text-px-muted", "Firewall" }
-                        div { class: "text-xs tabular-mono text-px-ink", "{ov.firewall_backend}" }
+            div { class: "px-panel px-ov-hero {hero_tone}",
+                NodeBead { tone: hero_tone, tone_name: hero_tone_name }
+                div { class: "relative z-10 min-w-0 flex-1",
+                    h2 { class: "text-lg font-semibold text-px-ink leading-6", "{status_title}" }
+                    div { class: "text-xs text-px-ink-2 mt-0.5", "{status_line}" }
+                    div { class: "px-ov-facts",
+                        span { "Firewall " span { class: "tabular-mono text-px-ink-2", "{ov.firewall_backend}" } }
+                        span { "Public IP " span { class: "tabular-mono text-px-ink-2", "{public_ip}" } }
                     }
                 }
             }

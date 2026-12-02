@@ -11,9 +11,20 @@ use crate::types::ErrorReply;
 
 const THEME_STORAGE_KEY: &str = "parallax-theme";
 const SIDEBAR_STORAGE_KEY: &str = "parallax-sidebar";
+const TABS_STORAGE_KEY: &str = "parallax-tabs";
+const WORKSPACE_STORAGE_KEY: &str = "parallax-workspace";
+/// Bump when the workspace's saved shape changes in a way old saves can't be read as.
+const WORKSPACE_VERSION: u32 = 1;
+
+/// The open tabs and splits as kept in `localStorage`, with the version they were written under.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredWorkspace {
+    v: u32,
+    workspace: crate::ui::workspace::WorkspaceState,
+}
 const SIDEBAR_AUTO_STORAGE_KEY: &str = "parallax-sidebar-auto";
 const LAYOUTS_STORAGE_KEY: &str = "parallax-layouts";
-const DARK_THEME_COLOR: &str = "#0b0c0e";
+const DARK_THEME_COLOR: &str = "#0c0c0c";
 const LIGHT_THEME_COLOR: &str = "#f4f5f7";
 
 /// Structured client error returned by API helpers so callers can handle
@@ -278,6 +289,52 @@ pub fn apply_theme_mode(mode: &str) -> bool {
 /// localStorage (an explicit choice, so it stops following the system).
 pub fn apply_theme_class(light: bool) {
     apply_theme_mode(if light { "light" } else { "dark" });
+}
+
+/// The arrangement of tabs and splits left open last time, if one was saved under the current version.
+pub fn load_workspace() -> Option<crate::ui::workspace::WorkspaceState> {
+    let raw = web_sys::window()?
+        .local_storage()
+        .ok()
+        .flatten()?
+        .get_item(WORKSPACE_STORAGE_KEY)
+        .ok()
+        .flatten()?;
+    let stored = serde_json::from_str::<StoredWorkspace>(&raw).ok()?;
+    (stored.v == WORKSPACE_VERSION).then(|| {
+        let mut ws = stored.workspace;
+        ws.normalize();
+        ws
+    })
+}
+
+/// Remember the current arrangement of tabs and splits in `localStorage`.
+pub fn save_workspace(ws: &crate::ui::workspace::WorkspaceState) {
+    let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
+        return;
+    };
+    let stored = StoredWorkspace {
+        v: WORKSPACE_VERSION,
+        workspace: ws.clone(),
+    };
+    if let Ok(json) = serde_json::to_string(&stored) {
+        let _ = storage.set_item(WORKSPACE_STORAGE_KEY, &json);
+    }
+}
+
+/// Whether tabs and split panes are turned on (the default; "off" is the only saved value that turns them off).
+pub fn load_tabs_enabled() -> bool {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(TABS_STORAGE_KEY).ok().flatten())
+        .is_none_or(|v| v != "off")
+}
+
+/// Persist the tabs-and-splits preference in `localStorage`.
+pub fn save_tabs_enabled(on: bool) {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.set_item(TABS_STORAGE_KEY, if on { "on" } else { "off" });
+    }
 }
 
 /// Read the persisted desktop sidebar expansion preference from `localStorage`.

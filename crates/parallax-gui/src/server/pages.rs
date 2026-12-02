@@ -23,14 +23,14 @@ const ASSET_BOOT_JS: &str =
 /// "system") it follows the OS, and keeps following it while the page is open.
 const ASSET_THEME_JS: &str = "try{var q=matchMedia('(prefers-color-scheme: light)'),\
 s=function(l){document.documentElement.classList.toggle('light',l);\
-var t=document.querySelector('meta[name=\"theme-color\"]');if(t)t.setAttribute('content',l?'#f4f5f7':'#0b0c0e');},\
+var t=document.querySelector('meta[name=\"theme-color\"]');if(t)t.setAttribute('content',l?'#f4f5f7':'#0c0c0c');},\
 f=function(){var m=localStorage.getItem('parallax-theme');\
 if(m==='light'||m==='dark')return;s(q.matches);};\
 var m0=localStorage.getItem('parallax-theme');\
 s(m0==='light'||(m0!=='dark'&&q.matches));\
 q.addEventListener('change',f);}catch(_){}\n";
 
-/// Bead, Parallax's mascot, drawn live with WebGL (the brand kit's renderer, unchanged).
+/// Bead, Parallax's mascot, drawn live with WebGL (the brand kit's renderer, plus one opt-in light: the status orb).
 const ASSET_BEAD_JS: &str = include_str!("../../../../assets/source/bead.js");
 
 /// Allo (SIL OFL 1.1, full text in assets/fonts/OFL.txt), subset to Latin: the sign-in heading face.
@@ -185,24 +185,47 @@ new MutationObserver(check).observe(document.documentElement,{childList:true,sub
 document.readyState==='loading'?addEventListener('DOMContentLoaded',check):check();
 })();
 
-// The sidebar's Bead: the chrome shader with his beams off (state 'off') and his eyes following
-// the pointer. The flat mark inside stays if WebGL is missing.
-(()=>{let live=null,failed=null;
-const check=()=>{const host=document.getElementById('px-rail-bead');
-  if(live&&live.host!==host){try{live.bead.destroy()}catch(_){}live.plate.remove();live=null}
-  if(!host||live||host===failed||!window.Bead)return;
-  const plate=document.createElement('div');plate.style.cssText='position:absolute;inset:-6px;pointer-events:none';
-  host.append(plate);
-  const bead=Bead.mount(plate,{state:'off',size:26,follow:true,blur:false});
-  if(!bead){plate.remove();failed=host;return}
-  host.addEventListener('click',()=>{try{bead.mark.eyes.blink()}catch(_){}});
-  // cross-fade from the flat mark to the shader once it has drawn
-  plate.style.opacity='0';plate.style.transition='opacity 300ms ease-out';
-  const flat=host.querySelector('svg');
-  requestAnimationFrame(()=>requestAnimationFrame(()=>{plate.style.opacity='1';if(flat){flat.style.transition='opacity 300ms ease-out';flat.style.opacity='0'}}));
-  live={host,bead,plate}};
-new MutationObserver(check).observe(document.documentElement,{childList:true,subtree:true});
-document.readyState==='loading'?addEventListener('DOMContentLoaded',check):check()})();
+// Bead as a flat mark ([data-bead], in the sidebar and the gateway card): his eyes drift after the pointer and
+// he blinks now and then, and when clicked. Each eye is a rect; it is moved and squashed with a transform.
+// Nothing moves under Reduce motion.
+(()=>{const still=matchMedia('(prefers-reduced-motion: reduce)');let px=null,py=null,blinkAt=0,raf=0;
+const tick=now=>{raf=0;let busy=false,shut=0;
+  if(blinkAt){const t=(now-blinkAt)/200;if(t>=1)blinkAt=0;else{shut=Math.sin(Math.PI*t);busy=true}}
+  for(const svg of document.querySelectorAll('[data-bead] svg')){
+    let tx=0,ty=0;
+    if(px!==null&&!still.matches){const b=svg.getBoundingClientRect(),dx=px-(b.left+b.width/2),dy=py-(b.top+b.height/2),d=Math.hypot(dx,dy)||1,m=Math.min(1,d/180);tx=dx/d*m;ty=dy/d*m}
+    const l=svg._look||(svg._look=[0,0]);l[0]+=(tx-l[0])*.16;l[1]+=(ty-l[1])*.16;
+    if(Math.abs(tx-l[0])>.004||Math.abs(ty-l[1])>.004)busy=true;
+    for(const e of svg.querySelectorAll('rect')){const x=+e.getAttribute('x'),y=+e.getAttribute('y'),cx=x+e.getAttribute('width')/2,cy=y+e.getAttribute('height')/2;
+      e.setAttribute('transform','translate('+(l[0]*40).toFixed(1)+' '+(l[1]*32).toFixed(1)+') translate('+cx+' '+cy+') scale(1 '+(1-.92*shut).toFixed(3)+') translate('+(-cx)+' '+(-cy)+')')}}
+  if(busy)run()};
+const run=()=>{if(!raf)raf=requestAnimationFrame(tick)};
+const blink=()=>{if(still.matches)return;blinkAt=performance.now();run()};
+addEventListener('pointermove',e=>{px=e.clientX;py=e.clientY;run()},{passive:true});
+document.documentElement.addEventListener('pointerleave',()=>{px=null;run()});
+addEventListener('click',e=>{if(e.target instanceof Element&&e.target.closest('[data-bead]'))blink()});
+const next=()=>setTimeout(()=>{if(!document.hidden)blink();next()},2400+Math.random()*4200);next()})();
+
+// The gateway card's Bead ([data-bead-chrome]): the chrome renderer mounted over the flat mark, beams off, eyes after
+// the pointer. The status orb beside him is a light on his chrome, in the colour named by data-tone. Where WebGL
+// is missing the flat mark stays.
+(()=>{const tones={ok:[.1,.95,.38],warn:[1.,.58,.08],err:[1.,.1,.14]};let live=null;
+const light=()=>{if(live&&live.bead.mark.setOrb)live.bead.mark.setOrb({at:[.96,.72,.42],color:tones[live.host.dataset.tone]||tones.ok,power:1})};
+// (the page holds a phone copy and a desktop copy of the card; he is mounted in whichever is showing)
+const check=()=>{const host=[...document.querySelectorAll('[data-bead-chrome]')].find(h=>h.offsetWidth)||null;
+  if(live&&live.host!==host){try{live.bead.destroy()}catch(_){}delete live.host.dataset.live;live=null}
+  if(!host||!window.Bead)return;
+  if(!live){if(host.dataset.failed)return;const bead=Bead.mount(host,{state:'off',size:274,follow:true,blur:false});
+    if(!bead){host.dataset.failed='1';return}if(bead.mark.setPointerShown)bead.mark.setPointerShown(false);host.dataset.live='1';live={host,bead,tone:''}}
+  if(live.tone!==host.dataset.tone){live.tone=host.dataset.tone;light()}
+  // on the light theme's white card he sits in a light room, pale silver instead of near black
+  const pale=document.documentElement.classList.contains('light');
+  if(live.pale!==pale){live.pale=pale;if(live.bead.mark.setBright)live.bead.mark.setBright(pale?1:0)}};
+new MutationObserver(check).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['data-tone']});
+document.readyState==='loading'?addEventListener('DOMContentLoaded',check):check();
+new MutationObserver(check).observe(document.documentElement,{attributes:true,attributeFilter:['class']});
+addEventListener('load',check);addEventListener('resize',check);
+})();
 
 // Tooltips for anything with data-tip (the sidebar's buttons): one box, fixed to the viewport beside the
 // element, so a scrolling sidebar can't clip it. Pointer only; it goes away on press, scroll or leave.
@@ -212,14 +235,14 @@ const show=el=>{const tip=el.getAttribute('data-tip');if(!tip){hide();return}
   if(!box){box=document.createElement('div');box.className='px-tipbox';box.setAttribute('role','tooltip');document.body.append(box)}
   over=el;box.textContent=tip;const r=el.getBoundingClientRect();
   box.style.left=Math.round(r.right+10)+'px';box.style.top=Math.round(r.top+r.height/2)+'px';box.classList.add('on')};
-addEventListener('mouseover',e=>{const el=e.target instanceof Element?e.target.closest('[data-tip]'):null;
+addEventListener('mouseover',e=>{const el=e.target instanceof Element?e.target.closest('.px-tip[data-tip]'):null;
   if(el===over)return;el?show(el):hide()});
 addEventListener('mousedown',hide);addEventListener('scroll',hide,true);addEventListener('blur',hide);
-addEventListener('focusin',e=>{const el=e.target instanceof Element&&e.target.matches(':focus-visible')?e.target.closest('[data-tip]'):null;if(el)show(el)});
+addEventListener('focusin',e=>{const el=e.target instanceof Element&&e.target.matches(':focus-visible')?e.target.closest('.px-tip[data-tip]'):null;if(el)show(el)});
 addEventListener('focusout',hide)})();
 "#;
 
-const MANIFEST_JSON: &str = r##"{"name":"Parallax","short_name":"Parallax","start_url":"/","display":"standalone","background_color":"#0b0c0e","theme_color":"#0b0c0e","icons":[{"src":"/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"/icon-maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}"##;
+const MANIFEST_JSON: &str = r##"{"name":"Parallax","short_name":"Parallax","start_url":"/","display":"standalone","background_color":"#0c0c0c","theme_color":"#0c0c0c","icons":[{"src":"/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"/icon-maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}"##;
 
 /// Official gateway favicons and PWA icons embedded from `assets/gateway/`.
 const GATEWAY_ICONS: &[(&str, &str, &[u8])] = &[
@@ -565,7 +588,7 @@ pub(crate) async fn index_page(
          <head>\
            <meta charset=\"utf-8\">\
            <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\
-           <meta name=\"theme-color\" content=\"#0b0c0e\">\
+           <meta name=\"theme-color\" content=\"#0c0c0c\">\
            <meta name=\"mobile-web-app-capable\" content=\"yes\">\
            <meta name=\"apple-mobile-web-app-capable\" content=\"yes\">\
            <meta name=\"apple-mobile-web-app-status-bar-style\" content=\"black-translucent\">\

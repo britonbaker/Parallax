@@ -110,23 +110,21 @@ pub fn RailButton(
     } else {
         "text-px-muted border-transparent hover:bg-px-hover hover:text-px-ink"
     };
-    let layout_cls = if expanded {
-        "w-full h-9 px-2.5 gap-2.5 justify-start"
-    } else {
-        "w-9 h-9 justify-center"
-    };
-    let bar_cls = "absolute -left-2 top-1.5 bottom-1.5 w-0.5 rounded-r bg-px-crimson";
-    let title_str = tooltip.unwrap_or(label);
+    // The label is always there. Collapsed, the button is just wide enough for its icon and clips the
+    // label; expanding the rail widens the button and uncovers it, so nothing pops in.
+    let layout_cls = if expanded { "w-full" } else { "w-9" };
+    // the shortcut hints some callers pass are too long for a tooltip; they live in Settings
+    let _ = tooltip;
     let tip_cls = if expanded { "" } else { "px-tip" };
     rsx! {
         button {
             r#type: "button",
             // its name shows in the app's own tooltip (.px-tip), not the browser's; none when the label is showing
-            "data-tip": "{title_str}",
+            "data-tip": "{label}",
             "aria-label": "{label}",
             "aria-current": if active { "page" } else { "false" },
             draggable: draggable,
-            class: "{tip_cls} relative rounded-lg border flex items-center px-press cursor-pointer shrink-0 {layout_cls} {cls}",
+            class: "{tip_cls} px-rail-btn relative h-9 pl-2 pr-2.5 gap-2.5 rounded-lg border flex items-center justify-start overflow-hidden px-press cursor-pointer shrink-0 {layout_cls} {cls}",
             onclick: move |e| onclick.call(e),
             onmousedown: move |e| {
                 if let Some(cb) = &onmousedown {
@@ -143,13 +141,8 @@ pub fn RailButton(
                     cb.call(e);
                 }
             },
-            if active {
-                span { class: "{bar_cls}" }
-            }
-            span { class: "shrink-0 flex items-center justify-center", {children} }
-            if expanded {
-                span { class: "text-xs font-medium truncate text-left", "{label}" }
-            }
+            span { class: "shrink-0 size-[18px] flex items-center justify-center", {children} }
+            span { class: "text-xs font-medium whitespace-nowrap text-left", "{label}" }
         }
     }
 }
@@ -524,30 +517,26 @@ pub fn ToastStack(toasts: Vec<ToastItem>, on_dismiss: EventHandler<u64>) -> Elem
             for toast in toasts {
                 {
                     let id = toast.id;
-                    let cls = match toast.kind {
-                        AlertKind::Success => "border-px-wg bg-px-surface text-px-ink",
-                        AlertKind::Error => "border-px-crimson-ring bg-px-surface text-px-ink",
-                        AlertKind::Warning => "border-px-amber bg-px-surface text-px-ink",
-                        AlertKind::Info => "border-px-ts bg-px-surface text-px-ink",
+                    let tone = match toast.kind {
+                        AlertKind::Success => "px-toast-ok",
+                        AlertKind::Error => "px-toast-err",
+                        AlertKind::Warning => "px-toast-warn",
+                        AlertKind::Info => "px-toast-info",
                     };
-                    let dot = match toast.kind {
-                        AlertKind::Success => "bg-px-wg",
-                        AlertKind::Error => "bg-px-crimson",
-                        AlertKind::Warning => "bg-px-amber",
-                        AlertKind::Info => "bg-px-ts",
-                    };
+                    let ok = toast.kind == AlertKind::Success;
                     rsx! {
                         div {
                             key: "toast-{id}",
-                            class: "pointer-events-auto px-toast px-3.5 py-2.5 rounded-lg border shadow-px-raised text-xs flex items-start justify-between gap-2.5 {cls}",
-                            div { class: "flex items-start gap-2 min-w-0",
-                                span { class: "w-2 h-2 rounded-full mt-1 shrink-0 {dot}" }
-                                span { class: "break-words", "{toast.message}" }
+                            role: "status",
+                            class: "pointer-events-auto px-toast px-toast-row shadow-px-raised {tone}",
+                            span { class: "shrink-0 mt-px",
+                                if ok { IconCheck {} } else { IconAlert {} }
                             }
+                            span { class: "flex-1 min-w-0 break-words", "{toast.message}" }
                             button {
                                 r#type: "button",
                                 "aria-label": "Dismiss notification",
-                                class: "px-icon-btn shrink-0",
+                                class: "px-alert-x",
                                 onclick: move |_| on_dismiss.call(id),
                                 IconClose {}
                             }
