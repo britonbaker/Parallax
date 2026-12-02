@@ -19,13 +19,194 @@ const ASSET_BOOT_JS: &str =
 
 /// Tiny synchronous `<head>` script (same-origin `'self'`, no inline CSP
 /// exception needed) that restores the persisted Light Pearl / Dark Slate class
-/// before first paint to prevent a flash of the wrong theme.
-const ASSET_THEME_JS: &str =
-    "try{if(localStorage.getItem('parallax-theme')==='light'){document.documentElement.classList.add('light');}}catch(_){}\n";
+/// before first paint to prevent a flash of the wrong theme. With no choice saved (or
+/// "system") it follows the OS, and keeps following it while the page is open.
+const ASSET_THEME_JS: &str = "try{var q=matchMedia('(prefers-color-scheme: light)'),\
+f=function(){var m=localStorage.getItem('parallax-theme');\
+if(m==='light'||m==='dark')return;document.documentElement.classList.toggle('light',q.matches);};\
+var m0=localStorage.getItem('parallax-theme');\
+document.documentElement.classList.toggle('light',m0==='light'||(m0!=='dark'&&q.matches));\
+q.addEventListener('change',f);}catch(_){}\n";
 
-const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none"><rect width="64" height="64" rx="15" fill="#171c26" stroke="#2c3548" stroke-width="2"/><path d="M4 22 L28 31 L26 36 L4 30 Z" fill="#e8263c"/><path d="M27 60 L31 37 L36 39 L35 60 Z" fill="#e8263c"/><circle cx="33" cy="32" r="8.5" fill="#eef1f6"/></svg>"##;
+/// The gateway's favicon from the brand kit: the mark in the gateway's grey.
+const FAVICON_SVG: &str = include_str!("../../../../assets/gateway/favicon.svg");
 
-const MANIFEST_JSON: &str = r##"{"name":"Parallax","short_name":"Parallax","start_url":"/","display":"standalone","background_color":"#0b0e13","theme_color":"#0b0e13","icons":[{"src":"/favicon.svg","sizes":"any","type":"image/svg+xml"}]}"##;
+/// Bead, Parallax's mascot, drawn live with WebGL (the brand kit's renderer, unchanged).
+const ASSET_BEAD_JS: &str = include_str!("../../../../assets/source/bead.js");
+
+/// Allo (SIL OFL 1.1, full text in assets/fonts/OFL.txt), subset to Latin: the sign-in heading face.
+const ASSET_ALLO_WOFF2: &[u8] = include_bytes!("../../../../assets/fonts/Allo-latin.woff2");
+
+/// The sign-in's porthole. Bead sits in a lit room behind the page, in the app icon's pose;
+/// the page is a wall of tinted, frosted glass with one clear rounded-square port
+/// (`#px-signin-bead`). The port has the brand page's picture finish (vignette, film grain)
+/// and his beams carry on behind the glass, softened by it. The room is screen-sized, so the
+/// beam canvas is too. Same-origin script, so the CSP needs no exception; without WebGL the
+/// port shows the plain page.
+const ASSET_SIGNIN_JS: &str = r#"(()=>{
+let live=null,raf=0,failed=null;
+const isLight=()=>document.documentElement.classList.contains('light');
+const still=matchMedia('(prefers-reduced-motion: reduce)');
+// The look's tunable values. Open the page with ?tune for sliders (kept in this browser only).
+const T0={grain:.015,grainPort:.02,grainLight:.02,grainPortLight:.03,grainFps:15,grainSize:1,vignette:0,vignetteLight:0,blur:30,tint:.5,through:.35,lip:.7,shift:1,frost:.5,sheen:1,flow:1.35};
+const T=Object.assign({},T0);
+try{if(/[?&]tune\b/.test(location.search))Object.assign(T,JSON.parse(localStorage.getItem('px-tune7')||'{}'))}catch(_){}
+let tuneKey=0;
+// Where the pointer is (-1 to 1 each way from the middle of the window) and the room's eased shift: he is behind the
+// glass, so as the eye moves he moves a little the same way behind the port (parallax).
+const PAD=32,ptr={x:0,y:0,sx:0,sy:0};
+addEventListener('pointermove',e=>{ptr.x=e.clientX/innerWidth*2-1;ptr.y=e.clientY/innerHeight*2-1},{passive:true});
+document.documentElement.addEventListener('pointerleave',()=>{ptr.x=ptr.y=0});
+// a rounded rectangle as SVG path data (the porthole's outline)
+const rrect=(x,y,w,h,r)=>`M${x+r} ${y}H${x+w-r}A${r} ${r} 0 0 1 ${x+w} ${y+r}V${y+h-r}A${r} ${r} 0 0 1 ${x+w-r} ${y+h}H${x+r}A${r} ${r} 0 0 1 ${x} ${y+h-r}V${y+r}A${r} ${r} 0 0 1 ${x+r} ${y}Z`;
+// Film grain, drawn by a small shader so it never tiles: every pixel gets its own random
+// value (three hashes averaged, so the spread is roughly bell-shaped like real grain) and the
+// pattern changes 15 times a second. Over the port it is stronger, as on the brand page.
+const grainLayer=()=>{
+  const c=document.createElement('canvas');c.setAttribute('aria-hidden','true');
+  c.style.cssText='position:fixed;inset:0;width:100%;height:100%;z-index:1;pointer-events:none';
+  const gl=c.getContext('webgl',{premultipliedAlpha:true,antialias:false,depth:false});
+  if(!gl)return null;
+  const vs='attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}';
+  const fs='precision highp float;uniform float t;uniform float amp;uniform float ampPort;uniform vec4 port;uniform float rad;uniform float px;'+
+    'float h(vec2 p){p=fract(p*vec2(.1031,.1030));p+=dot(p,p.yx+33.33);return fract((p.x+p.y)*p.x);}'+
+    'float inPort(vec2 q){vec2 c=port.xy+port.zw*.5,d=abs(q-c)-(port.zw*.5-rad);return step(length(max(d,0.))-rad,0.);}'+
+    'uniform float gs;void main(){vec2 q=gl_FragCoord.xy/px;vec2 g=floor(gl_FragCoord.xy/gs)+fract(t*vec2(.754877,.569840))*997.;'+
+    'float n=(h(g)+h(g+17.31)+h(g+41.79))/3.-.5;float a=mix(amp,ampPort,inPort(q))*min(1.,abs(n)*3.4);'+
+    'gl_FragColor=vec4(vec3(n>0.?a:0.),a);}';
+  const sh=(type,src)=>{const o=gl.createShader(type);gl.shaderSource(o,src);gl.compileShader(o);return o};
+  const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(pr);
+  if(!gl.getProgramParameter(pr,gl.LINK_STATUS))return null;
+  gl.useProgram(pr);
+  const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+  const loc=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+  const U=n=>gl.getUniformLocation(pr,n),uT=U('t'),uA=U('amp'),uAP=U('ampPort'),uP=U('port'),uR=U('rad'),uPx=U('px'),uGs=U('gs');
+  let frameNo=0,last=-1e9;
+  return {canvas:c,
+    // r: the port's rect in CSS px; light: the theme
+    draw(now,r,rad,light,force){
+      if(!force&&now-last<1000/Math.max(1,T.grainFps))return;last=now;
+      const d=Math.min(2,devicePixelRatio||1),W=Math.round(innerWidth*d),H=Math.round(innerHeight*d);
+      if(c.width!==W||c.height!==H){c.width=W;c.height=H;gl.viewport(0,0,W,H)}
+      gl.uniform1f(uT,++frameNo);gl.uniform1f(uPx,d);
+      gl.uniform1f(uA,light?T.grainLight:T.grain);gl.uniform1f(uAP,light?T.grainPortLight:T.grainPort);gl.uniform1f(uGs,Math.max(1,T.grainSize*d));
+      gl.uniform4f(uP,r.x,innerHeight-r.y-r.height,r.width,r.height);gl.uniform1f(uR,rad);
+      gl.drawArrays(gl.TRIANGLES,0,3)},
+    destroy(){const x=gl.getExtension('WEBGL_lose_context');if(x)x.loseContext();c.remove()}};
+};
+const start=host=>{
+  if(!window.Bead){failed=host;return}
+  // behind the wall: a lit room the size of the screen with Bead in it, his beams free to run across it
+  const room=document.createElement('div'),rig=document.createElement('div'),glass=document.createElement('div');
+  // fades in once his first frames are drawn, so a slow shader compile never shows as a pop
+  room.style.cssText='position:fixed;inset:0;z-index:0;pointer-events:none;overflow:hidden;opacity:0;transition:opacity 450ms cubic-bezier(0.23,1,0.32,1)';
+  // a little larger than the screen, so its shift never shows an edge
+  rig.style.cssText=`position:absolute;inset:-${PAD}px`;
+  // the port's own picture finish: a vignette over Bead, under the glass's edge (grain comes from grainLayer)
+  const vig=document.createElement('div');vig.style.cssText='position:absolute;pointer-events:none';
+  // the wall: tinted, frosted glass everywhere except the porthole
+  glass.style.cssText='position:fixed;inset:0;z-index:1;pointer-events:none;-webkit-backdrop-filter:blur(14px) saturate(1.2);backdrop-filter:blur(14px) saturate(1.2);mask-size:100% 100%;-webkit-mask-size:100% 100%';
+  // the glass's own surface, so the wall reads as a sheet of glass and not a dark page. frost: a fine, still grain,
+  // blended so it shows where light comes through and vanishes in the dark. sheen: the room's light lying on the
+  // surface (brighter toward the top, one soft reflection across it) and a highlight that slides against the pointer.
+  const frost=document.createElement('div'),sheen=document.createElement('div');
+  const noise=`url("data:image/svg+xml,${encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='300' height='300'><filter id='n' x='0' y='0' width='100%' height='100%'><feTurbulence type='fractalNoise' baseFrequency='1.1' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='.33 .33 .33 0 0 .33 .33 .33 0 0 .33 .33 .33 0 0 0 0 0 0 1'/></filter><rect width='100%' height='100%' filter='url(#n)'/></svg>")}")`;
+  frost.style.cssText=`position:fixed;inset:0;z-index:1;pointer-events:none;mix-blend-mode:overlay;background:${noise};mask-size:100% 100%;-webkit-mask-size:100% 100%`;
+  sheen.style.cssText='position:fixed;inset:0;z-index:1;pointer-events:none;mask-size:100% 100%;-webkit-mask-size:100% 100%';
+  for(const e of [room,glass,frost,sheen])e.setAttribute('aria-hidden','true');
+  room.append(rig,vig);document.body.append(room,glass,frost,sheen);
+  const grain=grainLayer();if(grain)document.body.append(grain.canvas);
+  const bead=Bead.mount(rig,{state:'watching',size:Math.round(host.clientWidth*.835),pose:'icon',place:false,lookAround:true,follow:true,drift:Math.round(host.clientWidth*.35),
+    // he sits high and right in the port, as in the icon: he may glide left toward its middle, never out past its edge
+    driftBounds:[-Math.round(host.clientWidth*.2),Math.round(host.clientWidth*.02)]});
+  if(!bead){failed=host;room.remove();glass.remove();frost.remove();sheen.remove();if(grain)grain.destroy();return}
+  let key='',sheenKey='',port={x:0,y:0,width:0,height:0},prad=0;
+  const frame=now=>{
+    const r=host.getBoundingClientRect(),L=isLight(),W=innerWidth,H=innerHeight;
+    // the port changes size with the layout (stacked or side by side): mount him again at the new size
+    if(live&&Math.abs(r.width-live.w)>1){stop();start(host);return}
+    const k=[r.x,r.y,r.width,r.height,W,H].map(Math.round).join()+L+tuneKey;
+    // the port's lip (.px-port::before): the wall's own frosted glass, rounding over into the opening. The wall's glass
+    // carries on under it; being thinner there, it lets a little more of his light through (T.lip)
+    const lip=r.width*.035;
+    if(k!==key){key=k;
+      const a=Bead.poses.icon.aim,ix=r.x+r.width*(.5+a[6]*.38),iy=r.y+r.height*(.45-a[7]*.38),rad=r.width*23/104;
+      // where the icon puts him in its square, in the port
+      bead.moveTo(ix+PAD,iy+PAD);bead.setFlow(T.flow);
+      room.style.background=L
+        ?`radial-gradient(circle at ${ix}px ${iy}px,#ffffff 0,#f1f1f3 80px,#d4d4d9 70%)`
+        :`radial-gradient(circle at ${ix}px ${iy}px,#2a2d34 0,#131418 80px,#060708 70%)`;
+      Object.assign(vig.style,{left:r.x+'px',top:r.y+'px',width:r.width+'px',height:r.height+'px',borderRadius:rad+'px'});
+      port=r;prad=rad;if(grain)grain.draw(now,r,rad,L,true);
+      vig.style.background=`radial-gradient(120% 120% at 50% 50%,transparent 55%,rgba(0,0,0,${L?T.vignetteLight:T.vignette}) 100%)`;
+      glass.style.backdropFilter=glass.style.webkitBackdropFilter=`blur(${T.blur}px) saturate(1.2)`;
+      // a little milk in the dark glass: frosted glass is never pure black
+      glass.style.background=L?`rgba(244,244,245,${T.tint})`:`rgba(22,24,29,${T.tint})`;
+      frost.style.opacity=T.frost;const w=a=>`rgba(255,255,255,${(a*T.sheen*(L?2.5:1)).toFixed(3)})`;
+      sheen.style.background=`radial-gradient(60vmax 45vmax at calc(50% - var(--sx,0px)) calc(16% - var(--sy,0px)),${w(.06)},transparent 70%),linear-gradient(180deg,${w(.06)},${w(.012)} 30%,transparent 60%),linear-gradient(115deg,transparent 22%,${w(.05)} 36%,${w(.012)} 44%,transparent 56%)`;
+      const svg=`<svg xmlns='http://www.w3.org/2000/svg' width='${W}' height='${H}' viewBox='0 0 ${W} ${H}'><path fill-rule='evenodd' d='M0 0H${W}V${H}H0Z${rrect(r.x,r.y,r.width,r.height,rad)}'/></svg>`;
+      const url=`url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+      for(const e of [glass,frost,sheen]){e.style.maskImage=url;e.style.webkitMaskImage=url}
+    }
+    const m=still.matches?0:Math.max(4,Math.min(10,r.width*.03))*T.shift;
+    ptr.sx+=(ptr.x*m-ptr.sx)*.08;ptr.sy+=(ptr.y*m-ptr.sy)*.08;
+    rig.style.transform=`translate(${ptr.sx.toFixed(2)}px,${ptr.sy.toFixed(2)}px)`;
+    const sk=ptr.sx.toFixed(1)+ptr.sy.toFixed(1);if(sk!==sheenKey){sheenKey=sk;sheen.style.setProperty('--sx',(ptr.sx*5).toFixed(1)+'px');sheen.style.setProperty('--sy',(ptr.sy*5).toFixed(1)+'px')}
+    // the glass lets only part of his beams' light by (dimmed in his shader, so it reddens) and clouds it (the blur above);
+    // its lip gathers the light of a beam that crosses it
+    bead.setGlass({x:r.x+PAD-ptr.sx,y:r.y+PAD-ptr.sy,width:r.width,height:r.height,radius:prad,through:T.through,lip,lipGain:T.lip});
+    if(grain&&!still.matches)grain.draw(now,port,prad,L,false);
+    raf=requestAnimationFrame(frame);
+  };
+  raf=requestAnimationFrame(frame);
+  requestAnimationFrame(()=>requestAnimationFrame(()=>{if(still.matches)room.style.transition='none';room.style.opacity='1'}));
+  live={host,w:host.getBoundingClientRect().width,bead,room,glass,frost,sheen,grain,panel:/[?&]tune\b/.test(location.search)?tunePanel():null};
+};
+// Sliders for the values above (?tune only). "Copy" puts the current values on the clipboard.
+const tunePanel=()=>{
+  const rows=[['grain','Grain',0,.25,.005],['grainPort','Grain in port',0,.4,.005],['grainLight','Grain (light)',0,.25,.005],['grainPortLight','Port grain (light)',0,.4,.005],
+    ['grainSize','Grain size',1,4,.25],['grainFps','Grain fps',1,60,1],['vignette','Vignette',0,1,.01],['vignetteLight','Vignette (light)',0,1,.01],['blur','Glass cloud (blur)',0,80,1],['tint','Glass tint',0,1,.01],['through','Light through glass',0,1,.01],['lip','Light through lip',0,2,.05],['shift','Parallax',0,3,.1],['frost','Frost texture',0,1,.01],['sheen','Surface light',0,3,.05],['flow','Beam energy speed',.5,3,.05]];
+  const p=document.createElement('div');
+  p.style.cssText='position:fixed;right:16px;top:16px;z-index:60;width:260px;padding:12px 14px;border-radius:14px;font:12px/1.4 ui-sans-serif,system-ui;color:var(--px-ink);background:color-mix(in srgb,var(--px-surface) 88%,transparent);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);box-shadow:0 0 0 1px var(--px-edge,rgba(255,255,255,.06)),0 12px 32px rgba(0,0,0,.35)';
+  const save=()=>{try{localStorage.setItem('px-tune7',JSON.stringify(T))}catch(_){}tuneKey++};
+  p.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><b style="font-weight:600">Look</b><span><button data-a="copy">Copy</button> <button data-a="reset">Reset</button></span></div>';
+  for(const [k,label,min,max,step] of rows){const row=document.createElement('label');row.style.cssText='display:grid;grid-template-columns:1fr 42px;gap:2px 8px;margin:6px 0';
+    row.innerHTML=`<span style="color:var(--px-ink-2)">${label}</span><output style="text-align:right;font-variant-numeric:tabular-nums">${T[k]}</output><input type="range" min="${min}" max="${max}" step="${step}" value="${T[k]}" style="grid-column:1/3;width:100%">`;
+    const inp=row.querySelector('input'),out=row.querySelector('output');inp.oninput=()=>{T[k]=+inp.value;out.textContent=inp.value;save()};p.append(row)}
+  for(const b of p.querySelectorAll('button'))b.style.cssText='font:inherit;color:inherit;padding:2px 8px;border-radius:7px;background:color-mix(in srgb,var(--px-ink) 8%,transparent);cursor:pointer';
+  p.querySelector('[data-a=copy]').onclick=e=>{navigator.clipboard&&navigator.clipboard.writeText(JSON.stringify(T,null,1));e.target.textContent='Copied'};
+  p.querySelector('[data-a=reset]').onclick=()=>{Object.assign(T,T0);try{localStorage.removeItem('px-tune7')}catch(_){}p.remove();live.panel=tunePanel();tuneKey++};
+  document.body.append(p);return p};
+const stop=()=>{if(!live)return;cancelAnimationFrame(raf);
+  try{live.bead.destroy()}catch(_){}live.room.remove();live.glass.remove();live.frost.remove();live.sheen.remove();if(live.grain)live.grain.destroy();if(live.panel)live.panel.remove();live=null};
+const check=()=>{const host=document.getElementById('px-signin-bead');
+  if(host&&host===failed)return;
+  if(host&&(!live||live.host!==host)){stop();start(host)}else if(!host&&live)stop()};
+new MutationObserver(check).observe(document.documentElement,{childList:true,subtree:true});
+document.readyState==='loading'?addEventListener('DOMContentLoaded',check):check();
+})();
+
+// The sidebar's Bead: the chrome shader with his beams off (state 'off') and his eyes following
+// the pointer. The flat mark inside stays if WebGL is missing.
+(()=>{let live=null,failed=null;
+const check=()=>{const host=document.getElementById('px-rail-bead');
+  if(live&&live.host!==host){try{live.bead.destroy()}catch(_){}live.plate.remove();live=null}
+  if(!host||live||host===failed||!window.Bead)return;
+  const plate=document.createElement('div');plate.style.cssText='position:absolute;inset:-6px;pointer-events:none';
+  host.append(plate);
+  const bead=Bead.mount(plate,{state:'off',size:26,follow:true,blur:false});
+  if(!bead){plate.remove();failed=host;return}
+  host.addEventListener('click',()=>{try{bead.mark.eyes.blink()}catch(_){}});
+  // cross-fade from the flat mark to the shader once it has drawn
+  plate.style.opacity='0';plate.style.transition='opacity 300ms ease-out';
+  const flat=host.querySelector('svg');
+  requestAnimationFrame(()=>requestAnimationFrame(()=>{plate.style.opacity='1';if(flat){flat.style.transition='opacity 300ms ease-out';flat.style.opacity='0'}}));
+  live={host,bead,plate}};
+new MutationObserver(check).observe(document.documentElement,{childList:true,subtree:true});
+document.readyState==='loading'?addEventListener('DOMContentLoaded',check):check()})();
+"#;
+
+const MANIFEST_JSON: &str = r##"{"name":"Parallax","short_name":"Parallax","start_url":"/","display":"standalone","background_color":"#0b0c0e","theme_color":"#0b0c0e","icons":[{"src":"/favicon.svg","sizes":"any","type":"image/svg+xml"}]}"##;
 
 pub(crate) async fn healthz() -> Response {
     with_security((StatusCode::OK, "ok").into_response(), "no-store")
@@ -64,6 +245,39 @@ pub(crate) async fn asset_boot_js() -> Response {
     resp
 }
 
+pub(crate) async fn asset_bead_js() -> Response {
+    let mut resp = (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        ASSET_BEAD_JS,
+    )
+        .into_response();
+    security_headers(resp.headers_mut(), "no-cache");
+    resp
+}
+
+pub(crate) async fn asset_signin_js() -> Response {
+    let mut resp = (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        ASSET_SIGNIN_JS,
+    )
+        .into_response();
+    security_headers(resp.headers_mut(), "no-cache");
+    resp
+}
+
+pub(crate) async fn asset_allo_woff2() -> Response {
+    let mut resp = (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "font/woff2")],
+        ASSET_ALLO_WOFF2,
+    )
+        .into_response();
+    security_headers(resp.headers_mut(), "public, max-age=86400");
+    resp
+}
+
 pub(crate) async fn asset_theme_js() -> Response {
     let mut resp = (
         StatusCode::OK,
@@ -73,6 +287,74 @@ pub(crate) async fn asset_theme_js() -> Response {
         .into_response();
     security_headers(resp.headers_mut(), "no-cache");
     resp
+}
+
+/// Kubai Icons (MIT, assets/vendor/kubai): the `<kubai-icon>` element and the line icons the
+/// sidebar uses. Same origin, so the CSP needs no exception; the element imports each icon
+/// module next to itself.
+const KUBAI_ASSETS: &[(&str, &str)] = &[
+    (
+        "element.js",
+        include_str!("../../../../assets/vendor/kubai/element.js"),
+    ),
+    (
+        "line/icons/activity.js",
+        include_str!("../../../../assets/vendor/kubai/line/icons/activity.js"),
+    ),
+    (
+        "line/icons/globe.js",
+        include_str!("../../../../assets/vendor/kubai/line/icons/globe.js"),
+    ),
+    (
+        "line/icons/layout-grid.js",
+        include_str!("../../../../assets/vendor/kubai/line/icons/layout-grid.js"),
+    ),
+    (
+        "line/icons/log-out.js",
+        include_str!("../../../../assets/vendor/kubai/line/icons/log-out.js"),
+    ),
+    (
+        "line/icons/monitor.js",
+        include_str!("../../../../assets/vendor/kubai/line/icons/monitor.js"),
+    ),
+    (
+        "line/icons/share-2.js",
+        include_str!("../../../../assets/vendor/kubai/line/icons/share-2.js"),
+    ),
+    (
+        "line/icons/settings.js",
+        include_str!("../../../../assets/vendor/kubai/line/icons/settings.js"),
+    ),
+    (
+        "line/icons/shield.js",
+        include_str!("../../../../assets/vendor/kubai/line/icons/shield.js"),
+    ),
+    (
+        "line/icons/sun.js",
+        include_str!("../../../../assets/vendor/kubai/line/icons/sun.js"),
+    ),
+];
+
+pub(crate) async fn asset_kubai(AxumPath(path): AxumPath<String>) -> Response {
+    match KUBAI_ASSETS
+        .iter()
+        .find(|(p, _)| *p == path.trim_start_matches('/'))
+    {
+        Some((_, body)) => {
+            let mut resp = (
+                StatusCode::OK,
+                [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                *body,
+            )
+                .into_response();
+            security_headers(resp.headers_mut(), "no-cache");
+            resp
+        }
+        None => with_security(
+            (StatusCode::NOT_FOUND, "not found").into_response(),
+            "no-store",
+        ),
+    }
 }
 
 pub(crate) async fn asset_embedded(AxumPath(path): AxumPath<String>) -> Response {
@@ -122,11 +404,14 @@ pub(crate) async fn index_page(
          <head>\
            <meta charset=\"utf-8\">\
            <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\
-           <meta name=\"theme-color\" content=\"#0b0e13\">\
+           <meta name=\"theme-color\" content=\"#0b0c0e\">\
            <title>{title}</title>\
            <link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\
            <link rel=\"manifest\" href=\"/manifest.webmanifest\">\
            <script src=\"/assets/theme.js\"></script>\
+           <script src=\"/assets/bead.js\" defer></script>\
+           <script src=\"/assets/signin.js\" defer></script>\
+           <script type=\"module\" src=\"/assets/kubai/element.js\"></script>\
            <link rel=\"stylesheet\" href=\"/assets/app.css\">\
          </head>\
          <body>\

@@ -7,16 +7,16 @@
  * restyle the entire web GUI without touching Rust.
  */
 :root {
-  --px-canvas: #0b0e13;
-  --px-rail: #090b10;
-  --px-surface: #12161f;
-  --px-elevated: #181e2a;
-  --px-hover: #1f2636;
-  --px-border: #222938;
-  --px-border-strong: #323c52;
-  --px-ink: #eef1f6;
-  --px-ink-2: #9aa4b5;
-  --px-muted: #667085;
+  --px-canvas: #0b0c0e;
+  --px-rail: #08090a;
+  --px-surface: #141518;
+  --px-elevated: #1a1b1f;
+  --px-hover: #222327;
+  --px-border: #26272b;
+  --px-border-strong: #38393e;
+  --px-ink: #f1f1f2;
+  --px-ink-2: #a3a4a8;
+  --px-muted: #6e6f74;
   --px-crimson: #e8263c;
   --px-crimson-soft: rgba(232, 38, 60, 0.14);
   --px-crimson-ring: rgba(232, 38, 60, 0.42);
@@ -27,19 +27,26 @@
   --px-amber: #f59e0b;
   --px-amber-soft: rgba(245, 158, 11, 0.14);
   --px-wire-idle: rgba(154, 164, 181, 0.28);
+  /* primary button: an off-white key with printed grain */
+  --px-btn: #e8e8ea;
+  --px-btn-ink: #0b0c0e;
+  --px-btn-hi: rgba(255, 255, 255, 0.95);
+  --px-btn-lo: rgba(0, 0, 0, 0.22);
+  --px-btn-drop: 0 1px 2px rgba(0, 0, 0, 0.5), 0 6px 16px -6px rgba(0, 0, 0, 0.6);
+  --px-btn-grain: 0.1;
 }
 
 .light {
-  --px-canvas: #f3f5f8;
-  --px-rail: #e9ecf2;
+  --px-canvas: #f4f4f5;
+  --px-rail: #ebebec;
   --px-surface: #ffffff;
-  --px-elevated: #f7f8fb;
-  --px-hover: #ebeff6;
-  --px-border: #d8dee8;
-  --px-border-strong: #bac4d6;
-  --px-ink: #121620;
-  --px-ink-2: #4b5568;
-  --px-muted: #718096;
+  --px-elevated: #f8f8f9;
+  --px-hover: #ececee;
+  --px-border: #dcdcdf;
+  --px-border-strong: #c1c1c6;
+  --px-ink: #141518;
+  --px-ink-2: #505157;
+  --px-muted: #77787e;
   --px-crimson: #d91e36;
   --px-crimson-soft: rgba(217, 30, 54, 0.10);
   --px-crimson-ring: rgba(217, 30, 54, 0.36);
@@ -50,6 +57,20 @@
   --px-amber: #b45309;
   --px-amber-soft: rgba(180, 83, 9, 0.10);
   --px-wire-idle: rgba(75, 85, 104, 0.26);
+  --px-btn: #1a1b1e;
+  --px-btn-ink: #f4f4f5;
+  --px-btn-hi: rgba(255, 255, 255, 0.22);
+  --px-btn-lo: rgba(0, 0, 0, 0.55);
+  --px-btn-drop: 0 1px 2px rgba(20, 21, 24, 0.3), 0 6px 14px -6px rgba(20, 21, 24, 0.45);
+  --px-btn-grain: 0.12;
+}
+
+/* Allo by Josh Puckett (SIL OFL 1.1), Latin subset at roundness 45: headings only */
+@font-face {
+  font-family: "Allo";
+  src: url("/assets/fonts/Allo-latin.woff2") format("woff2");
+  font-weight: 500 850;
+  font-display: swap;
 }
 
 @theme {
@@ -73,6 +94,7 @@
   --color-px-amber: var(--px-amber);
   --color-px-amber-soft: var(--px-amber-soft);
   --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  --font-display: "Allo", var(--font-sans);
   --font-mono: "Geist Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -89,3 +111,382 @@
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
+
+/*
+ * Tactile primary button. A crisp highlight along the top edge and a shade along
+ * the bottom (inset, barely blurred), a fixed grain printed over the face, and
+ * continuous (superellipse) corners where the browser supports `corner-shape`.
+ */
+.px-btn {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: var(--px-btn);
+  color: var(--px-btn-ink);
+  border-radius: 14px;
+  box-shadow:
+    inset 0 1px 0.5px var(--px-btn-hi),
+    inset 0 -1px 0.5px var(--px-btn-lo),
+    var(--px-btn-drop);
+  transition: filter 150ms ease, transform 160ms cubic-bezier(0.23, 1, 0.32, 1), box-shadow 120ms ease;
+}
+@supports (corner-shape: superellipse(1.4)) {
+  .px-btn {
+    border-radius: 14px;
+    corner-shape: superellipse(1.4);
+  }
+}
+.px-btn::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .5 0 0 0 0 .5 0 0 0 0 .5 0 0 0 1.6 -.3'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 160px 160px;
+  opacity: var(--px-btn-grain);
+}
+@media (hover: hover) and (pointer: fine) {
+  .px-btn:hover {
+    filter: brightness(1.04);
+  }
+}
+.px-btn:active {
+  transform: scale(0.97);
+  box-shadow:
+    inset 0 1px 0.5px var(--px-btn-lo),
+    inset 0 -1px 0.5px var(--px-btn-hi);
+}
+.px-btn:disabled {
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .px-btn {
+    transition: filter 150ms ease, box-shadow 120ms ease;
+  }
+}
+.px-btn:focus-visible {
+  outline: 2px solid var(--px-ink-2);
+  outline-offset: 3px;
+}
+
+/* The sign-in porthole's edge: a hole cut into the glass, so its top lip is in shadow and its
+   bottom lip catches the light (the reverse would make it stand off the wall). */
+.px-port {
+  box-shadow:
+    inset 0 1px 0.5px rgba(0, 0, 0, 0.6),
+    inset 0 -1px 0.5px rgba(255, 255, 255, 0.1),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.03);
+}
+.light .px-port {
+  box-shadow:
+    inset 0 1px 0.5px rgba(0, 0, 0, 0.12),
+    inset 0 -1px 0.5px rgba(255, 255, 255, 0.9),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.06);
+}
+/* cqw (hundredths of the port's width) sizes the rim's shading below, so it scales with the port. */
+.px-port { container-type: size; }
+/* The port's rim (3.5% of the port wide): the wall's own frosted glass rounding over into the opening,
+   not a separate ring. The wall's glass carries on under it, so it has the same frost; this only adds
+   the curve's shading (lit along the top, shaded along the bottom, no line where it leaves the wall)
+   and a touch more milk and grain, as a curved frosted edge scatters more light. Sizes are percentages of the port or cqw (hundredths of its width),
+   so the rim scales with it. /assets/signin.js cuts the wall's glass away under it (its `lip`). */
+.px-port::before {
+  content: "";
+  position: absolute;
+  inset: -3.5%;
+  padding: 3.5%;
+  border-radius: 24.2%;
+  pointer-events: none;
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.1' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 .4 0 0 0 -.09'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"),
+    linear-gradient(170deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.05) 45%, rgba(255, 255, 255, 0.03) 100%);
+  -webkit-backdrop-filter: blur(2cqw) brightness(1.06);
+  backdrop-filter: blur(2cqw) brightness(1.06);
+  -webkit-mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  box-shadow:
+    inset 0 1cqw 1.6cqw -0.7cqw rgba(255, 255, 255, 0.3),
+    inset 0 -1cqw 1.8cqw -0.7cqw rgba(0, 0, 0, 0.45);
+}
+.light .px-port::before {
+  background:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='1.1' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 .4 0 0 0 -.09'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"),
+    linear-gradient(170deg, rgba(255, 255, 255, 0.6) 0%, rgba(255, 255, 255, 0.2) 45%, rgba(255, 255, 255, 0.1) 100%);
+  -webkit-backdrop-filter: blur(2cqw) brightness(1.02);
+  backdrop-filter: blur(2cqw) brightness(1.02);
+  box-shadow:
+    inset 0 1cqw 1.6cqw -0.7cqw rgba(255, 255, 255, 0.9),
+    inset 0 -1cqw 1.8cqw -0.7cqw rgba(0, 0, 0, 0.14);
+}
+
+/* Motion (Emil Kowalski's design-engineering rules): only the properties that change, a strong
+   ease-out, under 200ms; pressables shrink a touch when pressed; entrances are transitions so a
+   burst of toasts retargets instead of restarting; exits are instant. */
+:root { --ease-out-strong: cubic-bezier(0.23, 1, 0.32, 1); }
+.px-tx, .px-press {
+  transition-property: background-color, color, border-color, opacity, filter, transform;
+  transition-duration: 150ms;
+  transition-timing-function: var(--ease-out-strong);
+}
+.px-press:active:not(:disabled) { transform: scale(0.97); }
+.px-scrim { transition: opacity 200ms ease-out; @starting-style { opacity: 0; } }
+.px-modal {
+  transition: opacity 200ms var(--ease-out-strong), transform 200ms var(--ease-out-strong);
+  @starting-style { opacity: 0; transform: scale(0.96); }
+}
+.px-toast {
+  transition: opacity 250ms var(--ease-out-strong), transform 250ms var(--ease-out-strong);
+  @starting-style { opacity: 0; transform: translateY(100%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .px-press:active:not(:disabled) { transform: none; }
+  .px-modal, .px-toast { transition-property: opacity; @starting-style { transform: none; } }
+}
+
+/* ── Design system ─────────────────────────────────────────────────────────────
+   Tokens and the shared pieces every screen builds from. Components in
+   src/ui/components.rs use these classes; utilities can still override them. */
+@theme {
+  /* type scale */
+  --text-caption: 12px;   /* labels, pills, table headers */
+  --text-detail: 12px;    /* secondary values */
+  /* radii: controls (buttons, chips, cards inside panels), panels, pills */
+  --radius-control: 0.5rem;
+  --radius-panel: 0.75rem;
+  /* elevation: raised (toasts, popovers), overlay (modals) */
+  /* smooth layered shadows (shadow.floriankiem.com): stacked layers, each half the last */
+  --shadow-px-raised: 0 0 0 1px var(--px-edge), 0 17.5px 23.4px rgb(0 0 0 / var(--px-sh4)), 0 9.4px 12.5px rgb(0 0 0 / var(--px-sh3)), 0 5.25px 7px rgb(0 0 0 / var(--px-sh2)), 0 2.8px 3.7px -2px rgb(0 0 0 / var(--px-sh1)), 0 1.2px 1.5px rgb(0 0 0 / var(--px-sh1));
+  --shadow-px-overlay: 0 0 0 1px var(--px-edge), 0 25px 50px rgb(0 0 0 / var(--px-sh5)), 0 12px 24px rgb(0 0 0 / var(--px-sh4)), 0 6px 12px rgb(0 0 0 / var(--px-sh3)), 0 3px 6px rgb(0 0 0 / var(--px-sh2)), 0 1.5px 3px rgb(0 0 0 / var(--px-sh2));
+  /* table and list row padding */
+  --spacing-row-y: 0.5rem;
+  --spacing-row-x: 0.875rem;
+}
+
+@layer components {
+  .px-label { font-size: var(--text-caption); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--px-muted); }
+  .px-label-lg { @apply text-xs; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--px-muted); }
+
+  .px-panel { background: var(--px-surface); border: 0; box-shadow: 0 0 0 1px var(--px-edge), var(--px-shadow-card); border-radius: var(--radius-panel); }
+
+  .px-table { width: 100%; text-align: left; border-collapse: collapse; @apply text-xs; }
+  .px-thead { background: var(--px-elevated); border-bottom: 1px solid var(--px-border); font-size: var(--text-caption); text-transform: uppercase; letter-spacing: 0.05em; color: var(--px-muted); }
+  .px-th { padding: var(--spacing-row-y) var(--spacing-row-x); font-weight: 600; }
+  .px-td { padding: calc(var(--spacing-row-y) + 0.125rem) var(--spacing-row-x); }
+
+  .px-inspector { width: 18rem; flex-shrink: 0; background: var(--px-surface); border-left: 1px solid var(--px-border); padding: 1rem; }
+  .px-kv { display: flex; justify-content: space-between; gap: 0.75rem; padding-block: var(--spacing-row-y); }
+
+  /* The one badge: a pill. Every tone carries a 1px border (clear on the tinted ones) so they are all the same height. */
+  .px-pill { display: inline-flex; align-items: center; gap: 0.25rem; font-size: var(--text-caption); font-weight: 500; line-height: 1.35; padding: 0.125rem 0.5rem; border-radius: 9999px; border: 1px solid transparent; white-space: nowrap; }
+  .px-pill-ok { background: var(--px-wg-soft); color: var(--px-wg); }
+  /* on a topology node (itself the raised colour) the neutral pill sinks instead, so it still reads as a pill */
+  .px-node .px-pill-neutral { background: var(--px-surface); }
+  .px-pill-neutral { background: var(--px-elevated); border: 1px solid var(--px-border); color: var(--px-ink-2); }
+  .px-pill-accent { background: var(--px-crimson-soft); border: 1px solid var(--px-crimson-ring); color: var(--px-crimson); }
+
+  .px-chip-mono { @apply text-xs; border: 0 !important; box-shadow: inset 0 0 0 1px var(--px-edge-inset); font-family: var(--font-mono); font-variant-numeric: tabular-nums; padding: 0.25rem 0.625rem; border-radius: var(--radius-control); background: var(--px-canvas); border: 1px solid var(--px-border); color: var(--px-ink); }
+
+  .px-node { position: relative; width: 100%; height: 62px; text-align: left; border-radius: var(--radius-control); border-width: 1px; padding: 0.5rem 0.75rem; display: flex; flex-direction: column; justify-content: center; cursor: pointer;
+    transition-property: background-color, border-color, opacity; transition-duration: 150ms; transition-timing-function: var(--ease-out-strong); }
+
+  .px-link { color: var(--px-crimson); cursor: pointer; }
+  .px-link-quiet { @apply text-xs; font-weight: 500; color: var(--px-ink-2); cursor: pointer; transition: color 150ms ease; }
+  .px-icon-btn { display: inline-flex; align-items: center; justify-content: center; padding: 0.25rem; border-radius: 0.375rem; color: var(--px-muted); cursor: pointer;
+    transition: color 150ms ease, background-color 150ms ease, transform 160ms var(--ease-out-strong); }
+  .px-icon-btn:active { transform: scale(0.97); }
+  @media (hover: hover) and (pointer: fine) {
+    .px-link:hover { text-decoration: underline; }
+    .px-link-quiet:hover, .px-icon-btn:hover { color: var(--px-ink); }
+    .px-icon-btn:hover { background: var(--px-hover); }
+  }
+  @supports (corner-shape: superellipse(1.4)) {
+    .px-panel, .px-chip-mono, .px-node, .px-modal { corner-shape: superellipse(1.4); }
+  }
+}
+
+/* Shadow strength per theme: dark surfaces need far stronger shadows to read at all. */
+/* sm card shadow: tight, close to the surface */
+:root { --px-sh1: .02; --px-sh2: .04; --px-sh3: .06; --px-sh4: .08; --px-sh5: .1;
+  --px-shadow-card: 0 6px 8px rgb(0 0 0 / .08), 0 3px 4px rgb(0 0 0 / .06), 0 1.5px 2px rgb(0 0 0 / .04), 0 .5px 1px rgb(0 0 0 / .04); }
+.light { --px-sh1: .01; --px-sh2: .02; --px-sh3: .03; --px-sh4: .04; --px-sh5: .05;
+  --px-shadow-card: 0 6px 8px rgb(0 0 0 / .03), 0 3px 4px rgb(0 0 0 / .02), 0 1.5px 2px rgb(0 0 0 / .02), 0 .5px 1px rgb(0 0 0 / .02); }
+
+/* Pop-ups grow from what opened them. Set --px-origin from the trigger's side
+   (e.g. "top left" under a button); modals stay centred. Toasts rise from their corner. */
+.px-popover { transform-origin: var(--px-origin, top center); }
+.px-toast { transform-origin: bottom right; }
+
+/* No layout shift: reserve the scrollbar's space so pages don't jump when content grows. */
+main { scrollbar-gutter: stable; }
+/* Page content: centred, capped at 1200px */
+.px-page { max-width: 1200px; margin-inline: auto; width: 100%; }
+
+/* Large type sits tighter (Emil's UI cheatsheet): headings and big figures at -0.02em. */
+@layer base { h1, h2, h3 { letter-spacing: -0.02em; } }
+@layer components { .px-figure { letter-spacing: -0.02em; } }
+
+/* The current page in the sidebar: a plain square behind its (solid tint) icon. */
+.px-rail-active { background: var(--px-hover); }
+.light .px-rail-active { background: rgb(0 0 0 / .07); }
+
+/* Tooltip for the sidebar's icon buttons: a small rounded label to the right of the button, in place
+   of the browser's own (title) tooltip. The text comes from data-tip. It waits a moment before
+   showing, so sweeping the pointer down the rail doesn't flash every label. */
+.px-tip::after {
+  content: attr(data-tip); position: absolute; left: calc(100% + 12px); top: 50%; z-index: 40;
+  padding: 6px 10px; border-radius: 9px; white-space: nowrap; pointer-events: none;
+  font-family: var(--font-sans, inherit); font-size: 13px; font-weight: 550; line-height: 1.2; letter-spacing: 0;
+  color: var(--px-ink); background: var(--px-elevated);
+  box-shadow: 0 0 0 1px var(--px-edge), 0 6px 16px rgb(0 0 0 / .28), 0 2px 4px rgb(0 0 0 / .18);
+  opacity: 0; transform: translate(-4px, -50%);
+  transition: opacity 120ms ease, transform 160ms var(--ease-out-strong);
+}
+.px-tip:focus-visible::after { opacity: 1; transform: translate(0, -50%); }
+@media (hover: hover) and (pointer: fine) {
+  .px-tip:hover::after { opacity: 1; transform: translate(0, -50%); transition-delay: 350ms; }
+}
+@media (prefers-reduced-motion: reduce) { .px-tip::after { transition: opacity 120ms ease; transform: translate(0, -50%); } }
+
+/* Settings: a large modal (Discord style) with its sections down the left. */
+@layer components {
+  .px-settings { position: relative; display: flex; width: min(1040px, 100%); height: min(720px, 100%); background: var(--px-canvas);
+    border-radius: 16px; overflow: hidden; box-shadow: var(--shadow-px-overlay); }
+  .px-settings-nav { flex: 0 0 236px; padding: 22px 12px; overflow-y: auto; background: var(--px-rail); border-right: 1px solid var(--px-border); display: flex; flex-direction: column; user-select: none; -webkit-user-select: none; }
+  .px-settings-link { display: block; width: 100%; text-align: left; font-size: 13px; color: var(--px-ink-2); padding: 7px 10px; border-radius: 8px; margin-bottom: 2px; cursor: pointer;
+    transition: background-color 150ms ease, color 150ms ease; }
+  .px-settings-link-on { background: var(--px-hover); color: var(--px-ink); }
+  .light .px-settings-link-on { background: rgb(0 0 0 / .07); }
+  .px-settings-body { position: relative; flex: 1; overflow-y: auto; }
+  .px-settings-page { padding: 26px 36px 40px; }
+  .px-seg { display: flex; gap: 2px; padding: 3px; border-radius: 10px; background: var(--px-canvas); box-shadow: inset 0 0 0 1px var(--px-edge); }
+  .px-seg > button { font-size: 13px; padding: 5px 12px; border-radius: 7px; color: var(--px-ink-2); cursor: pointer; transition: background-color 150ms ease, color 150ms ease; }
+  .px-seg > .px-seg-on { background: var(--px-elevated); color: var(--px-ink); box-shadow: 0 0 0 1px var(--px-border), 0 1px 2px rgb(0 0 0 / .15); }
+  @media (hover: hover) and (pointer: fine) {
+    .px-settings-link:not(.px-settings-link-on):hover, .px-seg > button:not(.px-seg-on):hover { color: var(--px-ink); }
+  }
+}
+
+/* Edges: a faint hairline instead of the border colour, so cards and the modal read by their
+   surface and shadow rather than an outline. Dividers inside cards stay as they are. */
+:root { --px-edge: rgb(255 255 255 / .055); --px-edge-inset: rgb(255 255 255 / .04); }
+.light { --px-edge: rgb(0 0 0 / .07); --px-edge-inset: rgb(0 0 0 / .05); }
+.px-settings-nav { border-right-color: var(--px-edge); }
+
+/* Secondary tactile button (Cancel, Sign out, Change password in Settings): the primary
+   button's grain, top highlight and bottom shade on the raised surface, same corners. */
+:root { --px-btn2: #202125; --px-btn2-hi: rgb(255 255 255 / .09); --px-btn2-lo: rgb(0 0 0 / .45); }
+.light { --px-btn2: #ffffff; --px-btn2-hi: rgb(255 255 255 / 1); --px-btn2-lo: rgb(0 0 0 / .1); }
+.px-settings-btn {
+  position: relative; isolation: isolate; overflow: hidden;
+  font-size: 13px; font-weight: 550; height: 34px; padding: 0 14px; display: inline-flex; align-items: center;
+  border-radius: 12px; background: var(--px-btn2); color: var(--px-ink); cursor: pointer;
+  box-shadow: inset 0 1px .5px var(--px-btn2-hi), inset 0 -.5px 0 var(--px-btn2-lo), 0 0 0 1px var(--px-edge), 0 1px 2px rgb(0 0 0 / .2);
+  transition: filter 150ms ease, transform 160ms var(--ease-out-strong);
+}
+.px-settings-btn::before, .px-switch::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none; border-radius: inherit;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .5 0 0 0 0 .5 0 0 0 0 .5 0 0 0 1.6 -.3'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 160px 160px; opacity: var(--px-btn-grain);
+}
+.px-settings-btn:active { transform: scale(0.97); box-shadow: inset 0 1px .5px var(--px-btn2-lo), inset 0 -1px .5px var(--px-btn2-hi), 0 0 0 1px var(--px-edge); }
+@media (hover: hover) and (pointer: fine) { .px-settings-btn:hover { filter: brightness(1.08); } .light .px-settings-btn:hover { filter: brightness(.98); } }
+/* Compact primary to sit beside it: same height and corners. */
+.px-btn.px-btn-sm { height: 34px; padding: 0 14px; border-radius: 12px; font-size: 13px; }
+@supports (corner-shape: superellipse(1.4)) { .px-settings-btn, .px-btn.px-btn-sm, .px-switch { corner-shape: superellipse(1.4); } }
+
+/* Switch, in the buttons' material: a recessed grainy track; on, it fills with the primary
+   button's colour and the knob is a small raised tactile bead. */
+.px-switch { position: relative; isolation: isolate; overflow: hidden; flex-shrink: 0; width: 38px; height: 22px; border-radius: 999px; cursor: pointer;
+  background: var(--px-canvas); box-shadow: inset 0 1px 2px rgb(0 0 0 / .45), inset 0 0 0 1px var(--px-edge);
+  transition: background-color 180ms var(--ease-out-strong); }
+.light .px-switch { box-shadow: inset 0 1px 2px rgb(0 0 0 / .12), inset 0 0 0 1px var(--px-edge); background: #e4e4e7; }
+.px-switch[aria-checked="true"] { background: var(--px-btn); box-shadow: inset 0 1px .5px var(--px-btn-hi), inset 0 -1px .5px var(--px-btn-lo); }
+.px-switch-knob { position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%;
+  background: var(--px-btn2); box-shadow: inset 0 1px .5px var(--px-btn2-hi), inset 0 -1px .5px var(--px-btn2-lo), 0 1px 2px rgb(0 0 0 / .35);
+  transition: transform 180ms var(--ease-out-strong); }
+.px-switch[aria-checked="true"] .px-switch-knob { transform: translateX(16px); background: var(--px-btn-ink); box-shadow: 0 1px 2px rgb(0 0 0 / .35), inset 0 1px .5px rgb(255 255 255 / .2); }
+.light .px-switch[aria-checked="true"] .px-switch-knob { background: #fff; }
+.px-switch:disabled { opacity: .5; cursor: not-allowed; }
+@media (prefers-reduced-motion: reduce) { .px-switch, .px-switch-knob { transition: none; } }
+
+/* Sign-in error: tinted text with an icon on a faint wash, edged by a thin soft ring. */
+.px-alert { display: flex; align-items: flex-start; gap: 8px; padding: 9px 12px; border-radius: 12px; font-size: 13px; line-height: 1.35;
+  background: color-mix(in srgb, var(--px-crimson) 9%, transparent);
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--px-crimson) 28%, transparent);
+  color: color-mix(in srgb, var(--px-crimson) 62%, var(--px-ink)); }
+.px-alert svg { width: 14px; height: 14px; }
+/* As a bar across the top of a page: no wider than a line of text reads comfortably, with a close button. */
+.px-alert-bar { max-width: 560px; align-items: center; }
+.px-alert-x { flex-shrink: 0; display: grid; place-items: center; width: 22px; height: 22px; margin: -3px -5px -3px 4px; border-radius: 7px; color: inherit; opacity: .7; cursor: pointer; transition: opacity 150ms ease, background-color 150ms ease; }
+.px-alert-x svg { width: 12px; height: 12px; }
+@media (hover: hover) and (pointer: fine) { .px-alert-x:hover { opacity: 1; background: color-mix(in srgb, var(--px-crimson) 14%, transparent); } }
+
+/* Device icons (src/ui/device_icons.rs): small beside a peer's name, and the picker in the inspector. */
+/* the drawing fills this box and keeps its own proportions inside it, so a tall one (a phone) can't spill out */
+.px-device { display: inline-block; flex-shrink: 0; width: 26px; height: 22px; --px-fig-plate: transparent; }
+.px-device svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.px-device path, .px-device-art path { vector-effect: non-scaling-stroke; stroke-width: 1; stroke-linecap: round; stroke-linejoin: round; }
+.px-device-btn { flex-shrink: 0; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 10px; cursor: pointer; background: var(--px-canvas); box-shadow: inset 0 0 0 1px var(--px-edge); transition: background-color 150ms ease; }
+.px-device-btn .px-device { width: 28px; height: 26px; }
+.px-device-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.px-device-opt { display: grid; justify-items: center; gap: 6px; padding: 10px 4px 8px; border-radius: 10px; font-size: 12px; color: var(--px-ink-2); cursor: pointer; background: var(--px-canvas); box-shadow: inset 0 0 0 1px var(--px-edge); transition: background-color 150ms ease, color 150ms ease; }
+.px-device-opt-on { color: var(--px-ink); box-shadow: inset 0 0 0 1px var(--px-crimson); }
+.px-device-art { display: grid; place-items: center; height: 34px; }
+.px-device-art svg { display: block; height: 100%; width: auto; overflow: visible; }
+@media (hover: hover) and (pointer: fine) { .px-device-btn:hover, .px-device-opt:hover { background: var(--px-hover); color: var(--px-ink); } }
+
+/* Empty states: a line drawing from the product page's figures (src/ui/figures.rs), what is missing, and what
+   to do about it. The drawings take their colours from the theme; a dashed route drifts along, unless
+   motion is reduced. */
+:root { --px-fig-edge: #8d8f97; --px-fig-detail: #55575e; }
+.light { --px-fig-edge: #74777f; --px-fig-detail: #b9bbc2; }
+.px-empty { display: grid; justify-items: center; gap: 6px; padding: 28px 20px 30px; text-align: center; }
+.px-empty .px-fig { margin-bottom: 10px; }
+.px-fig { width: 150px; max-width: 100%; }
+.px-fig-wide { width: 260px; }
+.px-fig svg { display: block; width: 100%; height: auto; overflow: visible; }
+.px-fig path { vector-effect: non-scaling-stroke; stroke-width: 1; stroke-linecap: round; stroke-linejoin: round; }
+.px-fig-plate { fill: var(--px-fig-plate, var(--px-surface)); stroke: none; }
+.px-fig-edge { fill: none; stroke: var(--px-fig-edge); }
+.px-fig-detail { fill: none; stroke: var(--px-fig-detail); }
+.px-fig-dash { stroke-dasharray: 2 4; animation: px-fig-march 1.4s linear infinite; }
+@keyframes px-fig-march { to { stroke-dashoffset: -12; } }
+@media (prefers-reduced-motion: reduce) { .px-fig-dash { animation: none; } }
+
+/* A command that copies itself: looks like inline code with a small copy mark. */
+.px-cmd { display: inline-flex; align-items: center; gap: 5px; padding: 1px 6px; margin: 0 1px; border-radius: 6px; cursor: pointer;
+  color: var(--px-ink); background: color-mix(in srgb, var(--px-ink) 7%, transparent);
+  transition: background-color 150ms ease, transform 160ms var(--ease-out-strong); vertical-align: baseline; }
+.px-cmd-icon { display: inline-flex; opacity: .6; }
+.px-cmd-icon svg { width: 11px; height: 11px; }
+.px-cmd:active { transform: scale(0.97); }
+@media (hover: hover) and (pointer: fine) { .px-cmd:hover { background: color-mix(in srgb, var(--px-ink) 12%, transparent); } .px-cmd:hover .px-cmd-icon { opacity: 1; } }
+
+/* Overview: a one-line status, count cards that open their pages, and two lists of icon rows. */
+.px-ov-glyph { flex-shrink: 0; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; background: var(--px-elevated); color: var(--px-ink-2); }
+.px-ov-glyph svg { width: 18px; height: 18px; }
+.px-ov-glyph-plain { width: 18px; background: none; color: var(--px-muted); }
+.px-ov-glyph-ok { background: var(--px-wg-soft); color: var(--px-wg); }
+.px-ov-glyph-warn { background: var(--px-amber-soft); color: var(--px-amber); }
+.px-ov-hero { display: flex; align-items: center; gap: 14px; padding: 16px 18px; }
+.px-ov-card { display: flex; align-items: flex-start; gap: 12px; padding: 14px 16px; width: 100%; }
+.px-ov-card-link { cursor: pointer; }
+@media (hover: hover) and (pointer: fine) { .px-ov-card-link:hover { background: var(--px-elevated); } .px-ov-card-link:hover .px-ov-glyph-plain { color: var(--px-ink); } }
+.px-ov-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px 10px; }
+.px-ov-row { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-top: 1px solid var(--px-border); }
+.px-ov-dot { flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--px-wg); }
+.px-ov-dot-wait { background: var(--px-amber); }
+.px-ov-dot-off { background: var(--px-muted); }
+
+/* An empty state's way out: a button, or a command to copy. Collapses when there is none. */
+.px-empty-action { display: grid; justify-items: center; gap: 10px; margin-top: 10px; }
+.px-empty-action:empty { display: none; }
+.px-empty-action .px-cmd { padding: 5px 10px; border-radius: 8px; font-size: 12px; color: var(--px-ink); background: var(--px-canvas); box-shadow: inset 0 0 0 1px var(--px-edge); }
+.px-empty-btn { padding: 6px 12px; border-radius: 8px; font-size: 12px; font-weight: 500; color: var(--px-ink); background: var(--px-elevated); box-shadow: inset 0 0 0 1px var(--px-border); cursor: pointer; }
+@media (hover: hover) and (pointer: fine) { .px-empty-btn:hover { background: var(--px-hover); } }
+/* A button that goes somewhere: label, then the arrow, which nudges on hover. */
+.px-go { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.px-arrow { flex-shrink: 0; transition: transform 150ms var(--ease-out-strong); }
+@media (hover: hover) and (pointer: fine) { .px-go:hover .px-arrow { transform: translateX(2px); } }
+@media (prefers-reduced-motion: reduce) { .px-arrow { transition: none; } .px-go:hover .px-arrow { transform: none; } }

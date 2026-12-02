@@ -13,6 +13,7 @@ pub fn TopologyPanel(
     selected_node: Option<String>,
     on_select: EventHandler<Option<String>>,
 ) -> Element {
+    let icons = use_context::<Signal<crate::types::PeerIcons>>();
     const ROW_H: i32 = 62;
     const ROW_GAP: i32 = 10;
     const STEP: i32 = ROW_H + ROW_GAP;
@@ -44,7 +45,7 @@ pub fn TopologyPanel(
                 .is_some_and(|s| s.contains(&e.from) && s.contains(&e.to));
             let dim = connected.is_some() && !lit;
             let dashed = e.kind == "direct" || e.kind == "everyone";
-            let color = wire_color(&e.kind, lit, connected.is_none());
+            let color = wire_color(lit);
             Some((path, color, lit, dim, dashed))
         })
         .collect();
@@ -61,41 +62,31 @@ pub fn TopologyPanel(
                 .is_some_and(|s| s.contains(&e.from) && s.contains(&e.to));
             let dim = connected.is_some() && !lit;
             let dashed = e.kind == "direct";
-            let color = wire_color(&e.kind, lit, connected.is_none());
+            let color = wire_color(lit);
             Some((path, color, lit, dim, dashed))
         })
         .collect();
 
     rsx! {
-        div { class: "space-y-3",
-            div { class: "flex items-center justify-between gap-2 flex-wrap",
-                p { class: "text-xs text-px-ink-2",
-                    "Click any peer, grant, or target to trace effective access in the slide-over inspector."
-                }
-                if selected_node.is_some() {
-                    button {
-                        r#type: "button",
-                        class: "text-xs px-2.5 py-1 rounded-md bg-px-elevated border border-px-border text-px-ink-2 hover:text-px-ink cursor-pointer",
-                        onclick: move |_| on_select.call(None),
-                        "Clear Selection"
-                    }
-                }
-            }
-
-            div { class: "bg-px-surface border border-px-border rounded-xl p-4 overflow-x-auto",
+        // Fills the page body (its padding included), so a click anywhere off the nodes clears the selection.
+        div {
+            class: "-m-5 p-5 min-h-[calc(100%+2.5rem)]",
+            onclick: move |_| on_select.call(None),
+            // straight on the page, not in a card of its own: the nodes are the cards
+            div { class: "overflow-x-auto",
                 div { class: "min-w-[660px] grid grid-cols-[minmax(0,1fr)_56px_minmax(0,1fr)_56px_minmax(0,1fr)] items-start",
                     // Column headers
-                    div { class: "text-[10px] font-semibold uppercase tracking-wider text-px-muted mb-2.5 flex justify-between",
+                    div { class: "px-label mb-2.5 flex justify-between",
                         span { "Peers" }
                         span { class: "tabular-mono", "{topology.peers.len()}" }
                     }
                     div {}
-                    div { class: "text-[10px] font-semibold uppercase tracking-wider text-px-muted mb-2.5 flex justify-between",
-                        span { "Grants (buses)" }
+                    div { class: "px-label mb-2.5 flex justify-between",
+                        span { "Grants" }
                         span { class: "tabular-mono", "{topology.grants.len()}" }
                     }
                     div {}
-                    div { class: "text-[10px] font-semibold uppercase tracking-wider text-px-muted mb-2.5 flex justify-between",
+                    div { class: "px-label mb-2.5 flex justify-between",
                         span { "Targets" }
                         span { class: "tabular-mono", "{topology.targets.len()}" }
                     }
@@ -123,13 +114,19 @@ pub fn TopologyPanel(
                                     button {
                                         r#type: "button",
                                         key: "{id}",
-                                        class: "relative w-full h-[62px] text-left rounded-lg border px-3 py-2 transition cursor-pointer flex flex-col justify-center {border} {opacity}",
-                                        onclick: move |_| on_select.call(Some(id.clone())),
+                                        class: "px-node {border} {opacity}",
+                                        onclick: move |e| {
+                                            e.stop_propagation();
+                                            on_select.call(Some(id.clone()));
+                                        },
                                         div { class: "flex items-center justify-between gap-2",
-                                            span { class: "font-semibold text-xs text-px-ink truncate", "{p.name}" }
-                                            span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded-full {badge_cls}", "{badge_txt}" }
+                                            span { class: "flex items-center gap-2 min-w-0",
+                                                super::components::DeviceIcon { icon: icons.read().get(&p.name).cloned() }
+                                                span { class: "font-semibold text-xs text-px-ink truncate", "{p.name}" }
+                                            }
+                                            span { class: "px-pill {badge_cls}", "{badge_txt}" }
                                         }
-                                        div { class: "text-[10.5px] text-px-muted tabular-mono truncate mt-0.5", "{p.subtitle}" }
+                                        div { class: "text-xs text-px-muted tabular-mono truncate mt-0.5", "{p.subtitle}" }
                                         span { class: "absolute -right-1 top-1/2 -translate-y-1/2 w-2 h-2 rounded-full bg-px-surface border-2 border-px-border-strong" }
                                     }
                                 }
@@ -175,22 +172,25 @@ pub fn TopologyPanel(
                                     button {
                                         r#type: "button",
                                         key: "{id}",
-                                        class: "relative w-full h-[62px] text-left rounded-lg border px-3 py-2 transition cursor-pointer flex flex-col justify-center {border} {opacity}",
-                                        onclick: move |_| on_select.call(Some(id.clone())),
+                                        class: "px-node {border} {opacity}",
+                                        onclick: move |e| {
+                                            e.stop_propagation();
+                                            on_select.call(Some(id.clone()));
+                                        },
                                         span { class: "absolute -left-1 top-1/2 -translate-y-1/2 w-2 h-2 rounded-full bg-px-surface border-2 border-px-border-strong" }
                                         div { class: "flex items-center justify-between gap-2",
                                             span { class: "font-semibold text-xs text-px-ink truncate", "{g.name}" }
                                             if g.has_gui {
-                                                span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-px-crimson-soft text-px-crimson border border-px-crimson-ring", "GUI" }
+                                                span { class: "px-pill px-pill-accent", "GUI" }
                                             } else if g.everyone {
-                                                span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-px-amber-soft text-px-amber", "everyone" }
+                                                span { class: "px-pill bg-px-amber-soft text-px-amber", "everyone" }
                                             } else if g.direct {
-                                                span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-px-amber-soft text-px-amber", "direct" }
+                                                span { class: "px-pill bg-px-amber-soft text-px-amber", "direct" }
                                             } else {
-                                                span { class: "text-[10px] tabular-mono px-1.5 py-0.5 rounded-full bg-px-surface border border-px-border text-px-ink-2", "{g.attached_count}" }
+                                                span { class: "px-pill px-pill-neutral tabular-mono", "{g.attached_count}" }
                                             }
                                         }
-                                        div { class: "text-[10.5px] text-px-muted truncate mt-0.5", "{g.subtitle}" }
+                                        div { class: "text-xs text-px-muted truncate mt-0.5", "{g.subtitle}" }
                                         span { class: "absolute -right-1 top-1/2 -translate-y-1/2 w-2 h-2 rounded-full bg-px-surface border-2 border-px-border-strong" }
                                     }
                                 }
@@ -231,22 +231,25 @@ pub fn TopologyPanel(
                                 };
                                 let opacity = if is_dim { "opacity-35" } else { "opacity-100" };
                                 let pill_cls = if t.kind == "gui" {
-                                    "bg-px-crimson-soft text-px-crimson border border-px-crimson-ring"
+                                    "px-pill-accent"
                                 } else {
-                                    "bg-px-surface border border-px-border text-px-ink-2"
+                                    "px-pill-neutral"
                                 };
                                 rsx! {
                                     button {
                                         r#type: "button",
                                         key: "{id}",
-                                        class: "relative w-full h-[62px] text-left rounded-lg border px-3 py-2 transition cursor-pointer flex flex-col justify-center {border} {opacity}",
-                                        onclick: move |_| on_select.call(Some(id.clone())),
+                                        class: "px-node {border} {opacity}",
+                                        onclick: move |e| {
+                                            e.stop_propagation();
+                                            on_select.call(Some(id.clone()));
+                                        },
                                         span { class: "absolute -left-1 top-1/2 -translate-y-1/2 w-2 h-2 rounded-full bg-px-surface border-2 border-px-border-strong" }
                                         div { class: "flex items-center justify-between gap-2",
                                             span { class: "font-semibold text-xs text-px-ink truncate", "{t.name}" }
-                                            span { class: "text-[10px] font-medium px-1.5 py-0.5 rounded-full {pill_cls}", "{t.kind}" }
+                                            span { class: "px-pill {pill_cls}", "{t.kind}" }
                                         }
-                                        div { class: "text-[10.5px] text-px-muted tabular-mono truncate mt-0.5", "{t.subtitle}" }
+                                        div { class: "text-xs text-px-muted tabular-mono truncate mt-0.5", "{t.subtitle}" }
                                     }
                                 }
                             }
@@ -297,19 +300,11 @@ fn compute_connected(topology: &TopologyDto, selected: Option<&str>) -> Option<H
     Some(set)
 }
 
-fn wire_color(kind: &str, lit: bool, idle_all: bool) -> &'static str {
+/// Wires are one colour: the accent on the selected path, grey otherwise. What kind of link it is shows in
+/// the line itself (dashed for the routes that skip a grant), not in its colour.
+fn wire_color(lit: bool) -> &'static str {
     if lit {
-        match kind {
-            "direct" | "everyone" => "var(--px-amber)",
-            "tailscale" => "var(--px-ts)",
-            _ => "var(--px-crimson)",
-        }
-    } else if idle_all {
-        match kind {
-            "direct" => "var(--px-amber)",
-            "gui" => "var(--px-crimson)",
-            _ => "var(--px-wire-idle)",
-        }
+        "var(--px-crimson)"
     } else {
         "var(--px-wire-idle)"
     }

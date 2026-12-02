@@ -3,17 +3,64 @@
 use dioxus::prelude::*;
 
 #[component]
-pub fn ApertureLogo(size: u32) -> Element {
+pub fn BeadMark(size: u32) -> Element {
+    // The Parallax mark (assets/brand/mark.svg): Bead high on the right, his two beams
+    // swept toward you with an air gap between them, on the dark tile.
     rsx! {
         svg {
             width: "{size}",
             height: "{size}",
-            view_box: "0 0 64 64",
-            fill: "none",
-            rect { width: "64", height: "64", rx: "15", fill: "#171c26", stroke: "#2c3548", stroke_width: "2" }
-            path { d: "M4 22 L28 31 L26 36 L4 30 Z", fill: "#e8263c" }
-            path { d: "M27 60 L31 37 L36 39 L35 60 Z", fill: "#e8263c" }
-            circle { cx: "33", cy: "32", r: "8.5", fill: "#eef1f6" }
+            view_box: "0 0 1024 1024",
+            defs {
+                clipPath { id: "px-mark-clip", rect { width: "1024", height: "1024", rx: "224" } }
+            }
+            g { clip_path: "url(#px-mark-clip)",
+                rect { width: "1024", height: "1024", rx: "224", fill: "#1a1b1e" }
+                rect { x: "465", y: "83", width: "492", height: "492", rx: "246", fill: "#D9D9D9" }
+                rect { x: "496", y: "226", width: "44", height: "112", rx: "22", fill: "#D9D9D9" }
+                rect { x: "667", y: "233", width: "70", height: "118", rx: "35", fill: "#D9D9D9" }
+                path { d: "M667 268A35 35 0 0 1 737 268V316L512 1324L-22 1324Z", fill: "#D9D9D9", stroke: "#19191B", stroke_width: "14" }
+                path { d: "M737 316L669 624L704 618L739 316Z", fill: "#19191B", stroke: "#19191B", stroke_width: "8" }
+                path { d: "M518 338L300 450L312 520Z", fill: "#19191B", stroke: "#19191B", stroke_width: "8" }
+                rect { x: "496", y: "226", width: "44", height: "112", rx: "22", fill: "#D9D9D9" }
+                path { d: "M-300 491L518 226A22 22 0 0 1 540 248V316A22 22 0 0 1 518 338L-300 758Z", fill: "#D9D9D9", stroke: "#19191B", stroke_width: "14" }
+            }
+        }
+    }
+}
+
+/// Bead on his own: the sphere and his two eyes, no tile and no beams. Takes the ink colour,
+/// so it follows the theme.
+#[component]
+pub fn BeadSolo(size: u32) -> Element {
+    rsx! {
+        svg {
+            width: "{size}",
+            height: "{size}",
+            view_box: "455 73 512 512",
+            "aria-hidden": "true",
+            class: "text-px-ink",
+            circle { cx: "711", cy: "329", r: "246", fill: "currentColor" }
+            rect { x: "496", y: "226", width: "44", height: "112", rx: "22", fill: "var(--px-rail)" }
+            rect { x: "667", y: "233", width: "70", height: "118", rx: "35", fill: "var(--px-rail)" }
+        }
+    }
+}
+
+/// A Kubai line icon (icons.kubai.design, MIT) that acts out its object when its button is
+/// hovered (`trigger="parent"`). Until the element script loads, the span holds its size.
+#[component]
+pub fn Kubai(name: &'static str, #[props(default)] active: bool) -> Element {
+    // the current page's icon is solid; the rest are lines
+    let variant = if active { "fill" } else { "outline" };
+    let html = format!(
+        r#"<kubai-icon name="{name}" icon-style="line" variant="{variant}" stroke-width="1.75" size="18" trigger="parent"></kubai-icon>"#
+    );
+    rsx! {
+        span {
+            class: "inline-flex size-[18px] items-center justify-center",
+            "aria-hidden": "true",
+            dangerous_inner_html: "{html}",
         }
     }
 }
@@ -135,6 +182,16 @@ pub fn IconAlert() -> Element {
         svg { width: "15", height: "15", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.9",
             path { d: "M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" }
             path { d: "M12 9v4M12 17h.01" }
+        }
+    }
+}
+
+/// "Goes there": an arrow in the sidebar icons' line weight. It nudges right when its button is hovered.
+#[component]
+pub fn IconArrowRight() -> Element {
+    rsx! {
+        svg { class: "px-arrow", width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.75", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true",
+            path { d: "M5 12h14M13 6l6 6-6 6" }
         }
     }
 }

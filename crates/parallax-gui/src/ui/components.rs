@@ -59,32 +59,33 @@ pub fn Badge(label: String, tone: BadgeTone) -> Element {
         BadgeTone::Amber => "bg-px-amber-soft text-px-amber",
     };
     rsx! {
-        span { class: "text-[10px] font-medium px-2 py-0.5 rounded-full {cls}", "{label}" }
+        span { class: "px-pill {cls}", "{label}" }
     }
 }
 
 #[component]
 pub fn MetricCard(label: &'static str, value: String, sub: String) -> Element {
     rsx! {
-        div { class: "bg-px-surface border border-px-border rounded-xl p-3.5",
-            div { class: "text-[10px] font-semibold uppercase tracking-wider text-px-muted", "{label}" }
-            div { class: "text-xl font-semibold mt-1 tracking-tight text-px-ink", "{value}" }
-            div { class: "text-[11px] text-px-ink-2 mt-0.5 truncate", "{sub}" }
+        div { class: "px-panel p-3.5",
+            div { class: "px-label", "{label}" }
+            div { class: "text-xl font-semibold mt-1 px-figure text-px-ink", "{value}" }
+            div { class: "text-xs text-px-ink-2 mt-0.5 truncate", "{sub}" }
         }
     }
 }
 
 #[component]
 pub fn FilterChip(label: &'static str, active: bool, onclick: EventHandler<MouseEvent>) -> Element {
+    // like the sidebar's buttons: only the current one has a background
     let cls = if active {
-        "bg-px-crimson-soft border-px-crimson-ring text-px-ink font-semibold"
+        "px-rail-active text-px-ink"
     } else {
-        "bg-px-surface border-px-border text-px-ink-2 hover:bg-px-hover"
+        "text-px-muted hover:bg-px-hover hover:text-px-ink"
     };
     rsx! {
         button {
             r#type: "button",
-            class: "text-xs px-3 py-1 rounded-full border transition cursor-pointer {cls}",
+            class: "text-xs px-3 py-1.5 rounded-lg px-press cursor-pointer transition-colors {cls}",
             onclick: move |e| onclick.call(e),
             "{label}"
         }
@@ -99,20 +100,19 @@ pub fn RailButton(
     children: Element,
 ) -> Element {
     let cls = if active {
-        "bg-px-crimson-soft text-px-crimson border-px-crimson-ring"
+        "px-rail-active text-px-ink border-transparent"
     } else {
         "text-px-muted border-transparent hover:bg-px-hover hover:text-px-ink"
     };
     rsx! {
         button {
             r#type: "button",
-            title: "{label}",
+            // its name shows in the app's own tooltip (.px-tip), not the browser's
+            "data-tip": "{label}",
             "aria-label": "{label}",
-            class: "relative w-9 h-9 rounded-lg border flex items-center justify-center transition cursor-pointer {cls}",
+            "aria-current": if active { "page" } else { "false" },
+            class: "px-tip relative w-9 h-9 rounded-lg border flex items-center justify-center px-press cursor-pointer {cls}",
             onclick: move |e| onclick.call(e),
-            if active {
-                span { class: "absolute -left-2 top-1.5 bottom-1.5 w-0.5 rounded-r bg-px-crimson" }
-            }
             {children}
         }
     }
@@ -129,7 +129,7 @@ pub fn ActionButton(
 ) -> Element {
     let style = match variant {
         ButtonVariant::Primary => {
-            "bg-px-crimson text-white border border-transparent hover:brightness-110"
+            "px-btn"
         }
         ButtonVariant::Secondary => {
             "bg-px-elevated text-px-ink border border-px-border hover:bg-px-hover"
@@ -146,7 +146,7 @@ pub fn ActionButton(
         button {
             r#type: "{btn_type}",
             disabled: disabled || busy,
-            class: "inline-flex items-center justify-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed {style}",
+            class: "inline-flex items-center justify-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg px-press cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed {style}",
             onclick: move |e| {
                 if let Some(cb) = &onclick {
                     cb.call(e);
@@ -195,7 +195,7 @@ pub fn InlineAlert(
                 button {
                     r#type: "button",
                     "aria-label": "Dismiss",
-                    class: "shrink-0 text-px-ink-2 hover:text-px-ink cursor-pointer",
+                    class: "px-icon-btn shrink-0",
                     onclick: move |_| dismiss.call(()),
                     IconClose {}
                 }
@@ -221,9 +221,9 @@ pub fn FieldGroup(
             }
             {children}
             if let Some(err) = error {
-                p { class: "text-[11px] text-px-crimson", "{err}" }
+                p { class: "text-xs text-px-crimson", "{err}" }
             } else if let Some(h) = hint {
-                p { class: "text-[11px] text-px-muted", "{h}" }
+                p { class: "text-xs text-px-muted", "{h}" }
             }
         }
     }
@@ -270,22 +270,12 @@ pub fn ToggleSwitch(
     #[props(default)] disabled: bool,
     onchange: EventHandler<bool>,
 ) -> Element {
-    let track = if checked {
-        "bg-px-crimson border-px-crimson"
-    } else {
-        "bg-px-canvas border-px-border-strong"
-    };
-    let knob = if checked {
-        "translate-x-4 bg-white"
-    } else {
-        "translate-x-0.5 bg-px-muted"
-    };
     rsx! {
         div { class: "flex items-center justify-between gap-3 py-1",
             div { class: "min-w-0",
                 div { class: "text-xs font-medium text-px-ink", "{label}" }
                 if let Some(h) = hint {
-                    div { class: "text-[11px] text-px-muted", "{h}" }
+                    div { class: "text-xs text-px-muted", "{h}" }
                 }
             }
             button {
@@ -293,9 +283,10 @@ pub fn ToggleSwitch(
                 role: "switch",
                 "aria-checked": if checked { "true" } else { "false" },
                 disabled: disabled,
-                class: "relative shrink-0 w-9 h-5 rounded-full border transition cursor-pointer disabled:opacity-50 {track}",
+                "aria-label": "{label}",
+                class: "px-switch",
                 onclick: move |_| onchange.call(!checked),
-                span { class: "block w-3.5 h-3.5 rounded-full transition-transform {knob}" }
+                span { class: "px-switch-knob" }
             }
         }
     }
@@ -353,7 +344,7 @@ pub fn CopyButton(text: String, #[props(default)] label: Option<String>) -> Elem
     rsx! {
         button {
             r#type: "button",
-            class: "inline-flex items-center gap-1 text-[11px] font-medium px-2 py-1 rounded-md bg-px-elevated border border-px-border text-px-ink-2 hover:text-px-ink hover:bg-px-hover transition cursor-pointer",
+            class: "inline-flex items-center gap-1 text-xs font-medium px-2 py-1 rounded-md bg-px-elevated border border-px-border text-px-ink-2 hover:text-px-ink hover:bg-px-hover px-press cursor-pointer",
             onclick: copy_now,
             if is_copied {
                 IconCheck {}
@@ -366,12 +357,46 @@ pub fn CopyButton(text: String, #[props(default)] label: Option<String>) -> Elem
     }
 }
 
+/// A peer's device icon, small, beside its name. `key` is what the peer was given (`None`: the default).
 #[component]
-pub fn EmptyState(title: String, detail: String) -> Element {
+pub fn DeviceIcon(icon: Option<String>) -> Element {
     rsx! {
-        div { class: "bg-px-surface border border-px-border rounded-xl p-6 text-center space-y-1",
-            div { class: "text-xs font-semibold text-px-ink", "{title}" }
-            div { class: "text-xs text-px-muted", "{detail}" }
+        span {
+            class: "px-device",
+            aria_hidden: "true",
+            dangerous_inner_html: super::device_icons::device_icon(icon.as_deref()),
+        }
+    }
+}
+
+/// One of the line drawings in [`super::figures`], at a fixed width (`wide`: 260px, otherwise 150px).
+#[component]
+pub fn Figure(svg: &'static str, #[props(default)] wide: bool) -> Element {
+    rsx! {
+        div {
+            class: if wide { "px-fig px-fig-wide" } else { "px-fig" },
+            aria_hidden: "true",
+            dangerous_inner_html: svg,
+        }
+    }
+}
+
+/// What a page shows when it has nothing to list yet: a drawing, what is missing, and how to change that.
+#[component]
+pub fn EmptyState(
+    title: String,
+    detail: String,
+    svg: &'static str,
+    #[props(default)] wide: bool,
+    /// The way out, if there is one: a button, or the command to run on the gateway.
+    children: Element,
+) -> Element {
+    rsx! {
+        div { class: "px-empty",
+            Figure { svg, wide }
+            div { class: "text-sm font-semibold text-px-ink", "{title}" }
+            div { class: "text-xs text-px-muted max-w-[44ch]", "{detail}" }
+            div { class: "px-empty-action", {children} }
         }
     }
 }
@@ -386,12 +411,12 @@ pub fn ModalShell(
 ) -> Element {
     rsx! {
         div {
-            class: "fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-[2px]",
+            class: "fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-[2px] px-scrim",
             role: "dialog",
             "aria-modal": "true",
             onclick: move |_| on_close.call(()),
             div {
-                class: "w-full max-w-2xl max-h-[88vh] bg-px-surface border border-px-border rounded-xl shadow-2xl flex flex-col overflow-hidden",
+                class: "w-full max-w-2xl max-h-[88vh] px-panel shadow-px-overlay flex flex-col overflow-hidden px-modal",
                 onclick: move |e| e.stop_propagation(),
                 div { class: "px-5 py-3.5 border-b border-px-border flex items-start justify-between gap-3 shrink-0",
                     div { class: "min-w-0",
@@ -403,7 +428,7 @@ pub fn ModalShell(
                     button {
                         r#type: "button",
                         "aria-label": "Close dialog",
-                        class: "p-1 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover cursor-pointer",
+                        class: "px-icon-btn",
                         onclick: move |_| on_close.call(()),
                         IconClose {}
                     }
@@ -446,7 +471,7 @@ pub fn ToastStack(toasts: Vec<ToastItem>, on_dismiss: EventHandler<u64>) -> Elem
                     rsx! {
                         div {
                             key: "toast-{id}",
-                            class: "pointer-events-auto px-3.5 py-2.5 rounded-lg border shadow-xl text-xs flex items-start justify-between gap-2.5 {cls}",
+                            class: "pointer-events-auto px-toast px-3.5 py-2.5 rounded-lg border shadow-px-raised text-xs flex items-start justify-between gap-2.5 {cls}",
                             div { class: "flex items-start gap-2 min-w-0",
                                 span { class: "w-2 h-2 rounded-full mt-1 shrink-0 {dot}" }
                                 span { class: "break-words", "{toast.message}" }
@@ -454,7 +479,7 @@ pub fn ToastStack(toasts: Vec<ToastItem>, on_dismiss: EventHandler<u64>) -> Elem
                             button {
                                 r#type: "button",
                                 "aria-label": "Dismiss notification",
-                                class: "shrink-0 text-px-muted hover:text-px-ink cursor-pointer",
+                                class: "px-icon-btn shrink-0",
                                 onclick: move |_| on_dismiss.call(id),
                                 IconClose {}
                             }
@@ -462,6 +487,143 @@ pub fn ToastStack(toasts: Vec<ToastItem>, on_dismiss: EventHandler<u64>) -> Elem
                     }
                 }
             }
+        }
+    }
+}
+
+/// Design system: floating-label field. A password field whose label sits inside it and floats up into the top edge once the
+/// field has focus or text in it (CSS only, via `peer` and `:placeholder-shown`).
+#[component]
+pub fn FloatField(
+    id: String,
+    label: String,
+    autocomplete: String,
+    mono: bool,
+    value: String,
+    on_input: EventHandler<String>,
+) -> Element {
+    let text = if mono {
+        "text-sm tabular-mono"
+    } else {
+        "text-sm"
+    };
+    rsx! {
+        div { class: "relative",
+            input {
+                id: "{id}",
+                r#type: "password",
+                autocomplete: "{autocomplete}",
+                // a blank placeholder, so `:placeholder-shown` says whether the field is empty
+                placeholder: " ",
+                class: "peer w-full h-14 px-3.5 pt-5 pb-1.5 rounded-xl bg-px-surface/70 border border-px-border {text} text-px-ink focus:outline-none focus:border-px-ink-2 transition-colors",
+                value: "{value}",
+                oninput: move |e| on_input.call(e.value()),
+            }
+            label {
+                r#for: "{id}",
+                class: "pointer-events-none absolute left-3.5 top-2 text-xs text-px-ink-2 transition-[top,transform,font-size] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] peer-placeholder-shown:top-1/2 peer-placeholder-shown:-translate-y-1/2 peer-placeholder-shown:text-sm peer-focus:top-2 peer-focus:translate-y-0 peer-focus:text-xs peer-focus:text-px-ink-2",
+                "{label}"
+            }
+        }
+    }
+}
+
+// ── Design system: layout and text primitives (classes live in assets/input.css) ──
+
+/// Small uppercase heading over a group. `large` is the 12px variant.
+#[component]
+pub fn SectionLabel(#[props(default)] large: bool, children: Element) -> Element {
+    let cls = if large { "px-label-lg" } else { "px-label" };
+    rsx! { div { class: "{cls}", {children} } }
+}
+
+/// The standard surface: background, border, panel radius.
+#[component]
+pub fn Panel(#[props(default)] class: String, children: Element) -> Element {
+    rsx! { div { class: "px-panel {class}", {children} } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PillTone {
+    Neutral,
+    Accent,
+    Mono,
+}
+
+/// Small rounded tag.
+#[component]
+pub fn Pill(tone: PillTone, children: Element) -> Element {
+    let cls = match tone {
+        PillTone::Neutral => "px-pill px-pill-neutral",
+        PillTone::Accent => "px-pill px-pill-accent",
+        PillTone::Mono => "px-pill px-pill-neutral tabular-mono",
+    };
+    rsx! { span { class: "{cls}", {children} } }
+}
+
+/// A monospace value in a bordered chip (names, addresses, revisions).
+#[component]
+pub fn MonoChip(children: Element) -> Element {
+    rsx! { div { class: "px-chip-mono", {children} } }
+}
+
+/// Label on the left, value on the right.
+#[component]
+pub fn KeyValue(label: String, children: Element) -> Element {
+    rsx! { div { class: "px-kv", span { class: "text-px-muted", "{label}" } span { class: "text-px-ink", {children} } } }
+}
+
+/// The right-hand inspector column.
+#[component]
+pub fn InspectorPanel(children: Element) -> Element {
+    rsx! { aside { class: "px-inspector", {children} } }
+}
+
+/// A button that reads as a link.
+#[component]
+pub fn TextButton(
+    label: String,
+    #[props(default)] quiet: bool,
+    onclick: EventHandler<MouseEvent>,
+) -> Element {
+    let cls = if quiet { "px-link-quiet" } else { "px-link" };
+    rsx! { button { r#type: "button", class: "{cls}", onclick: move |e| onclick.call(e), "{label}" } }
+}
+
+/// A square icon-only button (close, dismiss).
+#[component]
+pub fn IconButton(label: String, onclick: EventHandler<MouseEvent>, children: Element) -> Element {
+    rsx! { button { r#type: "button", class: "px-icon-btn", "aria-label": "{label}", onclick: move |e| onclick.call(e), {children} } }
+}
+
+/// "1 node", "2 nodes": a count with the right word form.
+pub fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A shell command shown inline that copies itself when clicked, so nobody has to type it.
+/// (The GUI only reads the gateway's configuration; changing it takes access to the gateway itself.)
+#[component]
+pub fn CopyCommand(cmd: &'static str) -> Element {
+    #[allow(unused_mut)]
+    let mut copied = use_signal(|| false);
+    let copy = move |_| {
+        #[cfg(feature = "web")]
+        spawn(async move {
+            if crate::client::copy_to_clipboard(cmd).await.is_ok() {
+                copied.set(true);
+            }
+        });
+    };
+    rsx! {
+        button {
+            r#type: "button",
+            class: "px-cmd",
+            title: "Copy the command",
+            "aria-label": if *copied.read() { "Copied {cmd}" } else { "Copy {cmd}" },
+            onclick: copy,
+            code { class: "tabular-mono", "{cmd}" }
+            span { class: "px-cmd-icon", if *copied.read() { IconCheck {} } else { IconCopy {} } }
         }
     }
 }

@@ -8,10 +8,7 @@ use crate::types::{AuthStatus, DashboardSnapshot, LogsResponse};
 use super::auth::AuthScreen;
 use super::components::{AlertKind, RailButton, ToastItem, ToastStack};
 use super::grants::GrantsPanel;
-use super::icons::{
-    ApertureLogo, IconActivity, IconDevices, IconGlobe, IconGrid, IconLogout, IconShield,
-    IconTheme, IconTopology,
-};
+use super::icons::{BeadSolo, IconAlert, IconClose, Kubai};
 use super::inspector::InspectorDrawer;
 use super::logs::LogsPanel;
 use super::networks::NetworksServicesPanel;
@@ -89,9 +86,23 @@ pub fn AppShell(
             false
         }
     });
-    let mut error_banner = use_signal(|| Option::<String>::None);
+    let mut settings_open = use_signal(|| false);
     #[allow(unused_mut)]
-    let mut loading = use_signal(|| false);
+    let mut theme_mode = use_signal(|| {
+        #[cfg(feature = "web")]
+        {
+            crate::client::load_theme_mode()
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            "system"
+        }
+    });
+    let mut error_banner = use_signal(|| Option::<String>::None);
+    // The device icon chosen for each peer, shared with the panels that draw peers (context).
+    // (only the browser build reads it back here; the server render just provides it)
+    #[allow(unused_mut, unused_variables)]
+    let mut peer_icons = use_context_provider(|| Signal::new(crate::types::PeerIcons::new()));
     #[allow(unused_mut)]
     let mut apply_busy = use_signal(|| false);
     #[allow(unused_mut)]
@@ -217,7 +228,6 @@ pub fn AppShell(
         }
 
         spawn(async move {
-            loading.set(true);
             match crate::client::get_json::<AuthStatus>("/api/auth/status").await {
                 Ok(status) => {
                     let authed = status.authenticated;
@@ -239,6 +249,13 @@ pub fn AppShell(
                             }
                             Err(e) => error_banner.set(Some(e.message)),
                         }
+                        // decoration only: without it every peer shows the default icon
+                        if let Ok(icons) =
+                            crate::client::get_json::<crate::types::PeerIcons>("/api/peer-icons")
+                                .await
+                        {
+                            peer_icons.set(icons);
+                        }
                         if path_view == NavView::Logs {
                             fetch_logs(None);
                         }
@@ -246,7 +263,6 @@ pub fn AppShell(
                 }
                 Err(e) => error_banner.set(Some(e.message)),
             }
-            loading.set(false);
         });
     });
 
@@ -277,10 +293,38 @@ pub fn AppShell(
         let scope = runtime.current_scope_id();
 
         let mut live_open = live_connected;
+        let mut banner_open = error_banner;
+        let view_open = active_view;
+        let peer_open = log_peer_filter;
+        let mut logs_open = logs;
+        let mut log_seq_open = log_req_seq;
         let rt_open = runtime.clone();
         let on_open = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             rt_open.in_scope(scope, || {
                 live_open.set(true);
+                // back in touch with the gateway: a "can't reach" message is out of date
+                banner_open.set(None);
+                // a log that failed to load while the gateway was away would sit on "Loading" for good: ask again
+                if *view_open.peek() == NavView::Logs && logs_open.peek().is_none() {
+                    let next_seq = (*log_seq_open.peek()).wrapping_add(1);
+                    log_seq_open.set(next_seq);
+                    let peer = peer_open.peek().clone();
+                    spawn(async move {
+                        let url = if peer.is_empty() {
+                            "/api/logs?limit=100".to_string()
+                        } else {
+                            format!(
+                                "/api/logs?limit=100&peer={}",
+                                super::logs::url_encode(&peer)
+                            )
+                        };
+                        if let Ok(res) = crate::client::get_json::<LogsResponse>(&url).await {
+                            if *log_seq_open.peek() == next_seq {
+                                logs_open.set(Some(res));
+                            }
+                        }
+                    });
+                }
             });
         });
         let _ = source.add_event_listener_with_callback("open", on_open.as_ref().unchecked_ref());
@@ -461,7 +505,7 @@ pub fn AppShell(
         None => rsx! {
             div { class: "min-h-screen bg-px-canvas text-px-ink flex items-center justify-center p-6",
                 div { class: "flex items-center gap-3 text-sm text-px-ink-2",
-                    ApertureLogo { size: 28 }
+                    BeadSolo { size: 24 }
                     span { "Loading Parallax..." }
                 }
             }
@@ -523,30 +567,6 @@ pub fn AppShell(
                     crate::client::set_document_title("Activity Logs · Parallax");
                 }
                 fetch_logs(peer_name);
-            };
-
-            let refresh_all = move |_| {
-                #[cfg(feature = "web")]
-                spawn(async move {
-                    loading.set(true);
-                    error_banner.set(None);
-                    let req_id = (*snap_req_seq.peek()).wrapping_add(1);
-                    snap_req_seq.set(req_id);
-                    match crate::client::get_json::<DashboardSnapshot>("/api/snapshot").await {
-                        Ok(snap) => {
-                            if *snap_req_seq.peek() == req_id {
-                                snapshot.set(Some(snap));
-                            }
-                        }
-                        Err(e) => error_banner.set(Some(e.message)),
-                    }
-                    if *active_view.peek() == NavView::Logs {
-                        let peer = log_peer_filter.peek().clone();
-                        let filter = (!peer.is_empty()).then_some(peer);
-                        fetch_logs(filter);
-                    }
-                    loading.set(false);
-                });
             };
 
             let retry_apply = move |_| {
@@ -613,14 +633,15 @@ pub fn AppShell(
             let toggle_theme = move |_| {
                 let next = !*light_mode.read();
                 light_mode.set(next);
+                theme_mode.set(if next { "light" } else { "dark" });
                 #[cfg(feature = "web")]
                 crate::client::apply_theme_class(next);
             };
 
             let theme_label = if is_light {
-                "Switch to Dark Slate"
+                "Switch to dark"
             } else {
-                "Switch to Light Pearl"
+                "Switch to light"
             };
             let dot_cls = if has_apply_err {
                 "w-1.5 h-1.5 rounded-full bg-px-crimson"
@@ -628,11 +649,6 @@ pub fn AppShell(
                 "w-1.5 h-1.5 rounded-full bg-px-wg"
             } else {
                 "w-1.5 h-1.5 rounded-full bg-px-amber"
-            };
-            let refresh_label = if *loading.read() {
-                "Refreshing…"
-            } else {
-                "Refresh"
             };
             let page_title = view.title();
             let listen_label = status.listen_label.clone();
@@ -642,59 +658,72 @@ pub fn AppShell(
                     // UniFi-inspired slim icon rail
                     nav { class: "w-13 shrink-0 bg-px-rail border-r border-px-border flex flex-col items-center justify-between py-3 select-none",
                         div { class: "flex flex-col items-center gap-1.5 w-full",
-                            div { class: "mb-3", title: "Parallax Gateway",
-                                ApertureLogo { size: 30 }
-                            }
                             RailButton {
                                 label: "Overview",
                                 active: view == NavView::Overview,
                                 onclick: move |_| navigate(NavView::Overview),
-                                IconGrid {}
+                                Kubai { name: "layout-grid", active: view == NavView::Overview }
                             }
                             RailButton {
                                 label: "Topology",
                                 active: view == NavView::Topology,
                                 onclick: move |_| navigate(NavView::Topology),
-                                IconTopology {}
+                                Kubai { name: "share-2", active: view == NavView::Topology }
                             }
                             RailButton {
                                 label: "Peers & Users",
                                 active: view == NavView::Peers,
                                 onclick: move |_| navigate(NavView::Peers),
-                                IconDevices {}
+                                Kubai { name: "monitor", active: view == NavView::Peers }
                             }
                             RailButton {
                                 label: "Grants",
                                 active: view == NavView::Grants,
                                 onclick: move |_| navigate(NavView::Grants),
-                                IconShield {}
+                                Kubai { name: "shield", active: view == NavView::Grants }
                             }
                             RailButton {
                                 label: "Networks & Services",
                                 active: view == NavView::Networks,
                                 onclick: move |_| navigate(NavView::Networks),
-                                IconGlobe {}
+                                Kubai { name: "globe", active: view == NavView::Networks }
                             }
                             RailButton {
                                 label: "Activity Logs",
                                 active: view == NavView::Logs,
                                 onclick: move |_| navigate(NavView::Logs),
-                                IconActivity {}
+                                Kubai { name: "activity", active: view == NavView::Logs }
                             }
                         }
 
                         div { class: "flex flex-col items-center gap-1.5 w-full",
                             RailButton {
+                                label: "Settings",
+                                active: *settings_open.read(),
+                                onclick: move |_| settings_open.set(true),
+                                Kubai { name: "settings", active: *settings_open.read() }
+                            }
+                            RailButton {
                                 label: theme_label,
                                 active: false,
                                 onclick: toggle_theme,
-                                IconTheme {}
+                                Kubai { name: "sun" }
                             }
                             RailButton {
                                 label: "Sign out",
                                 active: false,
                                 onclick: do_logout,
-                                IconLogout {}
+                                Kubai { name: "log-out" }
+                            }
+                            // Bead is the logo: he takes you back to the overview (and blinks, see pages.rs)
+                            button {
+                                r#type: "button",
+                                id: "px-rail-bead",
+                                class: "px-tip mt-3 relative size-7 flex items-center justify-center cursor-pointer",
+                                "data-tip": "Parallax Gateway",
+                                "aria-label": "Overview",
+                                onclick: move |_| navigate(NavView::Overview),
+                                BeadSolo { size: 22 }
                             }
                         }
                     }
@@ -704,37 +733,34 @@ pub fn AppShell(
                         // Top bar
                         header { class: "h-12 px-5 bg-px-surface border-b border-px-border flex items-center justify-between gap-3 shrink-0",
                             div { class: "flex items-center gap-2 min-w-0",
-                                span { class: "font-semibold text-sm tracking-tight text-px-ink", "Parallax" }
-                                span { class: "text-px-muted", "/" }
-                                span { class: "text-sm font-medium text-px-ink-2 truncate", "{page_title}" }
+                                // just the page's name: the sidebar already shows where you are, and "Parallax /" in
+                                // front of every page said nothing
+                                h1 { class: "font-semibold text-sm tracking-tight text-px-ink truncate", "{page_title}" }
                             }
                             div { class: "flex items-center gap-2",
                                 span {
-                                    class: "inline-flex items-center gap-1.5 text-[11px] tabular-mono px-2.5 py-1 rounded-full bg-px-elevated border border-px-border text-px-ink-2",
+                                    class: "inline-flex items-center gap-1.5 text-xs tabular-mono px-2.5 py-1 rounded-full bg-px-elevated border border-px-border text-px-ink-2",
                                     title: if *live_connected.read() { "Live updates connected" } else { "Connecting live updates" },
                                     span { class: "{dot_cls}" }
                                     "{rev_text}"
                                 }
-                                span { class: "hidden md:inline-flex text-[11px] tabular-mono px-2.5 py-1 rounded-full bg-px-elevated border border-px-border text-px-muted",
+                                span { class: "hidden md:inline-flex text-xs tabular-mono px-2.5 py-1 rounded-full bg-px-elevated border border-px-border text-px-muted",
                                     "{listen_label}"
-                                }
-                                button {
-                                    r#type: "button",
-                                    class: "text-xs font-medium px-2.5 py-1 rounded-md bg-px-elevated border border-px-border text-px-ink hover:bg-px-hover transition cursor-pointer",
-                                    onclick: refresh_all,
-                                    "{refresh_label}"
                                 }
                             }
                         }
 
                         if let Some(err) = error_banner.read().as_ref() {
-                            div { class: "mx-5 mt-3 px-3.5 py-2 rounded-lg bg-px-crimson-soft border border-px-crimson-ring text-xs text-px-ink flex items-center justify-between",
-                                span { "{err}" }
+                            // the sign-in screen's alert, kept to a readable width
+                            div { role: "alert", class: "px-alert px-alert-bar mx-5 mt-3",
+                                span { class: "shrink-0 mt-px", IconAlert {} }
+                                span { class: "flex-1 min-w-0", "{err}" }
                                 button {
                                     r#type: "button",
-                                    class: "text-px-ink-2 hover:text-px-ink cursor-pointer ml-4",
+                                    "aria-label": "Dismiss",
+                                    class: "px-alert-x",
                                     onclick: move |_| error_banner.set(None),
-                                    "Dismiss"
+                                    IconClose {}
                                 }
                             }
                         }
@@ -756,6 +782,7 @@ pub fn AppShell(
                                                     apply_busy: *apply_busy.read(),
                                                     on_retry_apply: retry_apply,
                                                     on_open_logs: move |_| open_peer_logs(None),
+                                                    on_navigate: move |to: NavView| navigate(to),
                                                 }
                                             },
                                             NavView::Topology => rsx! {
@@ -803,7 +830,8 @@ pub fn AppShell(
                             }
 
                             if show_drawer {
-                                if let Some(snap) = snap_opt.as_ref() {
+                                // nothing to inspect without a peer, and the pages have their own empty states
+                                if let Some(snap) = snap_opt.as_ref().filter(|s| !s.peers.is_empty()) {
                                     InspectorDrawer {
                                         snap: snap.clone(),
                                         selected_node: selected_node.read().clone(),
@@ -815,6 +843,23 @@ pub fn AppShell(
                         }
                     }
 
+                    if *settings_open.read() {
+                        crate::ui::settings::SettingsModal {
+                            auth: status.clone(),
+                            snapshot: snap_opt.clone(),
+                            theme_mode: *theme_mode.read(),
+                            on_theme: move |mode: &'static str| {
+                                theme_mode.set(mode);
+                                #[cfg(feature = "web")]
+                                light_mode.set(crate::client::apply_theme_mode(mode));
+                            },
+                            on_logout: move |e| {
+                                settings_open.set(false);
+                                do_logout(e);
+                            },
+                            on_close: move |_| settings_open.set(false),
+                        }
+                    }
                     ToastStack {
                         toasts: toasts.read().clone(),
                         on_dismiss: move |id: u64| {

@@ -7,37 +7,37 @@ use crate::types::DashboardSnapshot;
 #[component]
 pub fn NetworksServicesPanel(snap: DashboardSnapshot) -> Element {
     rsx! {
-        div { class: "space-y-5 max-w-5xl",
-            div { class: "bg-px-surface border border-px-border rounded-xl overflow-hidden",
+        div { class: "space-y-5 px-page",
+            div { class: "px-panel overflow-hidden",
                 div { class: "px-4 py-2.5 border-b border-px-border flex items-center justify-between",
-                    h2 { class: "text-xs font-semibold uppercase tracking-wider text-px-muted", "Networks" }
+                    h2 { class: "px-label-lg", "Networks" }
                     span { class: "text-xs tabular-mono text-px-muted", "{snap.networks.len()}" }
                 }
-                table { class: "w-full text-left border-collapse text-xs",
-                    thead { class: "bg-px-elevated border-b border-px-border text-[10px] uppercase tracking-wider text-px-muted",
+                table { class: "px-table",
+                    thead { class: "px-thead",
                         tr {
-                            th { class: "py-2 px-3.5", "Name" }
-                            th { class: "py-2 px-3.5", "Interface" }
-                            th { class: "py-2 px-3.5", "Real Subnet" }
-                            th { class: "py-2 px-3.5", "Mapped Prefix" }
-                            th { class: "py-2 px-3.5", "Domains" }
-                            th { class: "py-2 px-3.5", "Mode" }
+                            th { class: "px-th", "Name" }
+                            th { class: "px-th", "Interface" }
+                            th { class: "px-th", "Real Subnet" }
+                            th { class: "px-th", "Mapped Prefix" }
+                            th { class: "px-th", "Domains" }
+                            th { class: "px-th", "Mode" }
                         }
                     }
                     tbody { class: "divide-y divide-px-border",
                         for n in &snap.networks {
                             tr { key: "{n.name}",
-                                td { class: "py-2.5 px-3.5 font-semibold text-px-ink", "{n.name}" }
-                                td { class: "py-2.5 px-3.5 tabular-mono text-px-ink-2", "{n.interface}" }
-                                td { class: "py-2.5 px-3.5 tabular-mono text-px-ink", "{n.subnet}" }
-                                td { class: "py-2.5 px-3.5 tabular-mono text-px-wg",
+                                td { class: "px-td font-semibold text-px-ink", "{n.name}" }
+                                td { class: "px-td tabular-mono text-px-ink-2", "{n.interface}" }
+                                td { class: "px-td tabular-mono text-px-ink", "{n.subnet}" }
+                                td { class: "px-td tabular-mono text-px-wg",
                                     "{n.mapped_to.as_deref().unwrap_or(\"unmapped\")}"
                                 }
-                                td { class: "py-2.5 px-3.5 tabular-mono text-px-ink-2",
+                                td { class: "px-td tabular-mono text-px-ink-2",
                                     if n.domains.is_empty() { "—" } else { "{n.domains.join(\", \")}" }
                                 }
-                                td { class: "py-2.5 px-3.5",
-                                    span { class: "text-[10px] px-2 py-0.5 rounded-full bg-px-elevated border border-px-border text-px-ink-2",
+                                td { class: "px-td",
+                                    span { class: "px-pill px-pill-neutral ",
                                         if n.masquerade { "masquerade" } else { "routed" }
                                     }
                                 }
@@ -47,32 +47,32 @@ pub fn NetworksServicesPanel(snap: DashboardSnapshot) -> Element {
                 }
             }
 
-            div { class: "bg-px-surface border border-px-border rounded-xl overflow-hidden",
+            div { class: "px-panel overflow-hidden",
                 div { class: "px-4 py-2.5 border-b border-px-border flex items-center justify-between",
-                    h2 { class: "text-xs font-semibold uppercase tracking-wider text-px-muted", "Services" }
+                    h2 { class: "px-label-lg", "Services" }
                     span { class: "text-xs tabular-mono text-px-muted", "{snap.services.len()}" }
                 }
-                table { class: "w-full text-left border-collapse text-xs",
-                    thead { class: "bg-px-elevated border-b border-px-border text-[10px] uppercase tracking-wider text-px-muted",
+                table { class: "px-table",
+                    thead { class: "px-thead",
                         tr {
-                            th { class: "py-2 px-3.5", "Name" }
-                            th { class: "py-2 px-3.5", "Host" }
-                            th { class: "py-2 px-3.5", "Ports" }
-                            th { class: "py-2 px-3.5", "Hostnames / Proxy" }
+                            th { class: "px-th", "Name" }
+                            th { class: "px-th", "Host" }
+                            th { class: "px-th", "Ports" }
+                            th { class: "px-th", "Hostnames / Proxy" }
                         }
                     }
                     tbody { class: "divide-y divide-px-border",
                         for s in &snap.services {
                             tr { key: "{s.name}",
-                                td { class: "py-2.5 px-3.5 font-semibold text-px-ink", "{s.name}" }
-                                td { class: "py-2.5 px-3.5 tabular-mono text-px-ink-2", "{s.host}" }
-                                td { class: "py-2.5 px-3.5 tabular-mono text-px-ink", "{s.ports.join(\", \")}" }
-                                td { class: "py-2.5 px-3.5",
+                                td { class: "px-td font-semibold text-px-ink", "{s.name}" }
+                                td { class: "px-td tabular-mono text-px-ink-2", "{s.host}" }
+                                td { class: "px-td tabular-mono text-px-ink", "{s.ports.join(\", \")}" }
+                                td { class: "px-td",
                                     if s.proxied {
                                         div { class: "flex flex-wrap gap-1 items-center",
-                                            span { class: "text-[10px] px-2 py-0.5 rounded-full bg-px-crimson-soft text-px-crimson", "HTTPS proxy" }
+                                            span { class: "px-pill px-pill-accent ", "HTTPS proxy" }
                                             for h in &s.hostnames {
-                                                span { class: "text-[11px] tabular-mono text-px-ink", "{h}" }
+                                                span { class: "text-xs tabular-mono text-px-ink", "{h}" }
                                             }
                                         }
                                     } else {

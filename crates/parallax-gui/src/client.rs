@@ -56,7 +56,9 @@ pub async fn post_empty(url: &str) -> Result<(), ApiError> {
         .map_err(|_| net_err("building POST request failed"))?;
     let resp_val = JsFuture::from(window.fetch_with_request(&req))
         .await
-        .map_err(|_| net_err("network request failed"))?;
+        .map_err(|_| {
+            net_err("Can't reach the gateway. It may be restarting; this clears when it's back.")
+        })?;
     let resp: Response = resp_val
         .dyn_into()
         .map_err(|_| net_err("unexpected fetch response"))?;
@@ -92,7 +94,9 @@ async fn send_json<B: Serialize, T: DeserializeOwned>(
         .map_err(|_| net_err("building request failed"))?;
     let resp_val = JsFuture::from(window.fetch_with_request(&req))
         .await
-        .map_err(|_| net_err("network request failed"))?;
+        .map_err(|_| {
+            net_err("Can't reach the gateway. It may be restarting; this clears when it's back.")
+        })?;
     let resp: Response = resp_val
         .dyn_into()
         .map_err(|_| net_err("unexpected fetch response"))?;
@@ -181,38 +185,57 @@ pub fn load_theme_light() -> bool {
     let Some(window) = web_sys::window() else {
         return false;
     };
-    if let Ok(Some(storage)) = window.local_storage() {
-        if let Ok(Some(val)) = storage.get_item(THEME_STORAGE_KEY) {
-            return val == "light";
-        }
-    }
     window
         .document()
         .and_then(|d| d.document_element())
         .is_some_and(|el| el.class_list().contains("light"))
 }
 
-/// Toggle the `.light` class on `<html>` and persist the selection in
-/// `localStorage`.
-pub fn apply_theme_class(light: bool) {
+/// The saved theme choice: "light", "dark" or "system" (nothing saved means system).
+pub fn load_theme_mode() -> &'static str {
+    let stored = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(THEME_STORAGE_KEY).ok().flatten());
+    match stored.as_deref() {
+        Some("light") => "light",
+        Some("dark") => "dark",
+        _ => "system",
+    }
+}
+
+/// Save a theme choice ("light", "dark" or "system") and set the `.light` class on `<html>`
+/// to match. Returns whether the page is now light.
+pub fn apply_theme_mode(mode: &str) -> bool {
     let Some(window) = web_sys::window() else {
-        return;
+        return false;
     };
     if let Ok(Some(storage)) = window.local_storage() {
-        let _ = storage.set_item(THEME_STORAGE_KEY, if light { "light" } else { "dark" });
+        let _ = storage.set_item(THEME_STORAGE_KEY, mode);
     }
-    let Some(doc) = window.document() else {
-        return;
+    let light = match mode {
+        "light" => true,
+        "dark" => false,
+        _ => window
+            .match_media("(prefers-color-scheme: light)")
+            .ok()
+            .flatten()
+            .is_some_and(|q| q.matches()),
     };
-    let Some(root) = doc.document_element() else {
-        return;
-    };
-    let list = root.class_list();
-    if light {
-        let _ = list.add_1("light");
-    } else {
-        let _ = list.remove_1("light");
+    if let Some(root) = window.document().and_then(|d| d.document_element()) {
+        let list = root.class_list();
+        if light {
+            let _ = list.add_1("light");
+        } else {
+            let _ = list.remove_1("light");
+        }
     }
+    light
+}
+
+/// Toggle the `.light` class on `<html>` and persist the selection in
+/// localStorage (an explicit choice, so it stops following the system).
+pub fn apply_theme_class(light: bool) {
+    apply_theme_mode(if light { "light" } else { "dark" });
 }
 
 /// Copy `text` to the browser clipboard using the async Clipboard API.

@@ -6,6 +6,8 @@
 
 pub mod auth;
 pub mod components;
+pub mod device_icons;
+pub mod figures;
 pub mod grants;
 pub mod icons;
 pub mod inspector;
@@ -14,6 +16,7 @@ pub mod networks;
 pub mod overview;
 pub mod peers;
 pub mod plan_modal;
+pub mod settings;
 pub mod shell;
 pub mod topology;
 
