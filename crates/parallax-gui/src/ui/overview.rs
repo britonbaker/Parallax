@@ -1,12 +1,12 @@
 //! Overview view: is the gateway working (one line), what it holds (cards that
 //! lead to each page), then its listeners and its logging/backup settings.
-//! Apply failures (with Retry Apply) and validation warnings sit above all of it.
+//! Apply failures and validation warnings surface in the top-bar notification bell.
 
 use dioxus::prelude::*;
 
 use crate::types::{DashboardSnapshot, ListenerRow};
 
-use super::components::{plural, ActionButton, ButtonVariant};
+use super::components::plural;
 use super::NavView;
 
 // Line icons for this page, as one path each on a 24 box.
@@ -125,13 +125,9 @@ fn listener_up(l: &ListenerRow) -> bool {
 }
 
 #[component]
-pub fn OverviewPanel(
-    snap: DashboardSnapshot,
-    #[props(default)] apply_busy: bool,
-    on_retry_apply: EventHandler<()>,
-    on_open_logs: EventHandler<()>,
-    on_navigate: EventHandler<NavView>,
-) -> Element {
+pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) -> Element {
+    // the shell provides navigation by context (see shell.rs), so the cards can open their pages
+    let on_navigate = use_context::<Callback<NavView>>();
     let ov = &snap.overview;
     let total = ov.listeners.len();
     let up = ov.listeners.iter().filter(|l| listener_up(l)).count();
@@ -185,32 +181,6 @@ pub fn OverviewPanel(
 
     rsx! {
         div { class: "space-y-3.5 px-page",
-            if let Some(err) = &ov.apply_error {
-                div { class: "p-3.5 rounded-lg bg-px-crimson-soft border border-px-crimson-ring text-xs text-px-ink flex items-start justify-between gap-3",
-                    div { class: "min-w-0",
-                        strong { class: "block mb-0.5", "Last apply failed" }
-                        span { class: "tabular-mono break-words", "{err}" }
-                    }
-                    ActionButton {
-                        label: "Retry Apply".to_string(),
-                        variant: ButtonVariant::Primary,
-                        busy: apply_busy,
-                        onclick: move |_| on_retry_apply.call(()),
-                    }
-                }
-            }
-
-            if !snap.warnings.is_empty() {
-                div { class: "p-3.5 rounded-lg bg-px-amber-soft border border-px-border text-xs space-y-1",
-                    div { class: "font-semibold text-px-amber uppercase tracking-wider text-xs",
-                        "Validation Warnings ({snap.warnings.len()})"
-                    }
-                    for w in &snap.warnings {
-                        div { class: "text-px-ink-2", "• {w}" }
-                    }
-                }
-            }
-
             // The one-line answer
             div { class: "px-panel px-ov-hero",
                 Glyph { d: G_SHIELD, tone: hero_tone }
@@ -296,7 +266,7 @@ pub fn OverviewPanel(
                         h2 { class: "px-label-lg", "Logging & Backups" }
                         button {
                             r#type: "button",
-                            class: "px-go text-xs text-px-ink-2 hover:text-px-ink cursor-pointer",
+                            class: "px-go min-h-[44px] md:min-h-0 text-xs text-px-ink-2 hover:text-px-ink cursor-pointer",
                             onclick: move |_| on_open_logs.call(()),
                             "Open activity logs"
                             super::icons::IconArrowRight {}

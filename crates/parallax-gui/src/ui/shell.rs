@@ -1,38 +1,58 @@
-//! Main application shell: URL routing (`pushState`/`popstate`), persisted
-//! theme, live SSE daemon sync (`/api/events`), toast stack, and view switching.
+//! Main application shell: URL routing (`pushState`/`popstate`), expandable
+//! desktop icon rail (with Settings replacing the theme button), recursive
+//! Zed/VS Code-style tabbed split-pane workspace (middle-click new tab,
+//! hotkey+click split, drag-and-drop split zones, draggable dividers),
+//! top-bar notification bell (info / warning / error), mobile bottom tab bar +
+//! More sheet, on-demand inspector, live SSE sync, and toast stack.
 
+use std::collections::HashMap;
+
+use dioxus::html::input_data::keyboard_types::{Key, Modifiers};
+use dioxus::html::input_data::MouseButton;
 use dioxus::prelude::*;
 
 use crate::types::{AuthStatus, DashboardSnapshot, LogsResponse};
 
 use super::auth::AuthScreen;
-use super::components::{AlertKind, RailButton, ToastItem, ToastStack};
+use super::components::{
+    ActionButton, AlertKind, ButtonVariant, RailButton, ToastItem, ToastStack,
+};
 use super::grants::GrantsPanel;
-use super::icons::{BeadSolo, IconAlert, IconClose, Kubai};
+use super::icons::{
+    BeadSolo, IconArrowLeft, IconArrowRight, IconBell, IconBookmark, IconChevronRight, IconClose,
+    IconLogout, IconMore, IconPlus, IconSettings, IconSidebarToggle, IconSinglePane,
+    IconSplitHorizontal, IconSplitVertical, Kubai, ParallaxMark, ParallaxWordmark,
+};
 use super::inspector::InspectorDrawer;
 use super::logs::LogsPanel;
 use super::networks::NetworksServicesPanel;
 use super::overview::OverviewPanel;
 use super::peers::{PeerFilter, PeersPanel};
+use super::settings::{SettingsPanel, SidebarAutoExpandConfig};
 use super::topology::TopologyPanel;
-use super::NavView;
+use super::workspace::{
+    DragPayload, DropZone, PaneGroup, PaneId, SavedLayout, SplitAxis, SplitId, SplitNode, TabId,
+    TabInstance, WorkspaceState,
+};
+use super::{NavSection, NavView};
 
 #[cfg(feature = "web")]
 type EventClosure = wasm_bindgen::closure::Closure<dyn FnMut(web_sys::Event)>;
 
 #[cfg(feature = "web")]
-struct PopStateGuard {
+struct WindowEventGuard {
     window: web_sys::Window,
+    event: &'static str,
     closure: EventClosure,
 }
 
 #[cfg(feature = "web")]
-impl Drop for PopStateGuard {
+impl Drop for WindowEventGuard {
     fn drop(&mut self) {
         use wasm_bindgen::JsCast;
         let _ = self
             .window
-            .remove_event_listener_with_callback("popstate", self.closure.as_ref().unchecked_ref());
+            .remove_event_listener_with_callback(self.event, self.closure.as_ref().unchecked_ref());
     }
 }
 
@@ -55,6 +75,118 @@ impl Drop for SseGuard {
     }
 }
 
+/// Severity for top-bar notification bell items. Ordered from lowest to highest
+/// so `.max()` selects the indicator dot color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NotificationSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NotificationItem {
+    id: String,
+    severity: NotificationSeverity,
+    title: String,
+    detail: String,
+    action_retry_apply: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DividerDrag {
+    split_id: SplitId,
+    axis: SplitAxis,
+    start_coord: f64,
+    start_ratio: f32,
+    container_extent: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TabContextMenu {
+    pane_id: PaneId,
+    tab_idx: usize,
+    x: f64,
+    y: f64,
+}
+
+/// The Kubai line icon for a view (it acts out its object when its button is hovered).
+fn nav_icon(view: NavView) -> Element {
+    let name = match view {
+        NavView::Overview => "layout-grid",
+        NavView::Topology => "share-2",
+        NavView::Peers => "monitor",
+        NavView::Grants => "shield",
+        NavView::Networks => "globe",
+        NavView::Logs => "activity",
+        NavView::Settings => "settings",
+    };
+    rsx! { Kubai { name } }
+}
+
+fn nav_tooltip(view: NavView) -> &'static str {
+    match view {
+        NavView::Overview => "Overview · Middle-click: new tab · Alt/Ctrl+click or drag: split",
+        NavView::Topology => "Topology · Middle-click: new tab · Alt/Ctrl+click or drag: split",
+        NavView::Peers => "Peers & Users · Middle-click: new tab · Alt/Ctrl+click or drag: split",
+        NavView::Grants => "Grants · Middle-click: new tab · Alt/Ctrl+click or drag: split",
+        NavView::Networks => {
+            "Networks & Services · Middle-click: new tab · Alt/Ctrl+click or drag: split"
+        }
+        NavView::Logs => "Activity Logs · Middle-click: new tab · Alt/Ctrl+click or drag: split",
+        NavView::Settings => "Settings · Middle-click: new tab · Alt/Ctrl+click or drag: split",
+    }
+}
+
+fn split_hotkey_axis(mods: Modifiers) -> Option<SplitAxis> {
+    if mods.alt() || mods.ctrl() || mods.meta() {
+        if mods.shift() {
+            Some(SplitAxis::Vertical)
+        } else {
+            Some(SplitAxis::Horizontal)
+        }
+    } else {
+        None
+    }
+}
+
+fn build_notifications(
+    snap: Option<&DashboardSnapshot>,
+    error_banner: Option<&str>,
+) -> Vec<NotificationItem> {
+    let mut items = Vec::new();
+    if let Some(err) = error_banner {
+        items.push(NotificationItem {
+            id: "api-error".to_string(),
+            severity: NotificationSeverity::Error,
+            title: "Request error".to_string(),
+            detail: err.to_string(),
+            action_retry_apply: false,
+        });
+    }
+    if let Some(s) = snap {
+        if let Some(err) = &s.overview.apply_error {
+            items.push(NotificationItem {
+                id: "apply-error".to_string(),
+                severity: NotificationSeverity::Error,
+                title: "Last apply failed".to_string(),
+                detail: err.clone(),
+                action_retry_apply: true,
+            });
+        }
+        for (i, w) in s.warnings.iter().enumerate() {
+            items.push(NotificationItem {
+                id: format!("warn-{i}"),
+                severity: NotificationSeverity::Warning,
+                title: "Validation warning".to_string(),
+                detail: w.clone(),
+                action_retry_apply: false,
+            });
+        }
+    }
+    items
+}
+
 #[component]
 pub fn AppShell(
     initial_auth: Option<AuthStatus>,
@@ -66,15 +198,33 @@ pub fn AppShell(
     #[allow(unused_mut)]
     let mut snapshot = use_signal(move || initial_snapshot);
     #[allow(unused_mut)]
-    let mut logs = use_signal(|| Option::<LogsResponse>::None);
-    #[allow(unused_mut)]
-    let mut active_view = use_signal(move || initial_view);
-    let mut selected_node = use_signal(|| Option::<String>::None);
-    let mut selected_peer = use_signal(|| Option::<String>::None);
-    let mut peer_filter = use_signal(|| PeerFilter::All);
-    let log_peer_filter = use_signal(String::new);
+    let mut logs_cache = use_signal(HashMap::<String, LogsResponse>::new);
     #[allow(unused_mut)]
     let log_req_seq = use_signal(|| 0u64);
+    let mut workspace = use_signal(move || WorkspaceState::new(initial_view));
+    let mut nav_history = use_signal(move || vec![initial_view]);
+    let mut nav_history_idx = use_signal(|| 0usize);
+    let mut saved_tabbed_workspace = use_signal(|| Option::<WorkspaceState>::None);
+    let mut saved_layouts = use_signal(Vec::<SavedLayout>::new);
+    let mut active_layout_name = use_signal(|| Option::<String>::None);
+    let mut tabbed_mode = use_signal(|| false);
+    let mut inspector_open = use_signal(|| false);
+    #[allow(unused_mut)]
+    let mut sidebar_expanded = use_signal(|| false);
+    #[allow(unused_mut)]
+    let mut sidebar_auto_expand = use_signal(SidebarAutoExpandConfig::default);
+    #[cfg(feature = "web")]
+    let mut last_viewport_wide = use_signal(|| Option::<bool>::None);
+    let mut more_sheet_open = use_signal(|| false);
+    let mut notifications_open = use_signal(|| false);
+    let mut layouts_open = use_signal(|| false);
+    let mut tab_menu_pane = use_signal(|| Option::<PaneId>::None);
+    let mut tab_context_menu = use_signal(|| Option::<TabContextMenu>::None);
+    let mut dragging = use_signal(|| Option::<DragPayload>::None);
+    let mut drag_hover = use_signal(|| Option::<(PaneId, DropZone)>::None);
+    let mut tab_drop_target = use_signal(|| Option::<(PaneId, usize)>::None);
+    #[allow(unused_mut)]
+    let mut divider_drag = use_signal(|| Option::<DividerDrag>::None);
     #[allow(unused_mut)]
     let mut light_mode = use_signal(|| {
         #[cfg(feature = "web")]
@@ -86,23 +236,13 @@ pub fn AppShell(
             false
         }
     });
-    let mut settings_open = use_signal(|| false);
-    #[allow(unused_mut)]
-    let mut theme_mode = use_signal(|| {
-        #[cfg(feature = "web")]
-        {
-            crate::client::load_theme_mode()
-        }
-        #[cfg(not(feature = "web"))]
-        {
-            "system"
-        }
-    });
     let mut error_banner = use_signal(|| Option::<String>::None);
     // The device icon chosen for each peer, shared with the panels that draw peers (context).
     // (only the browser build reads it back here; the server render just provides it)
     #[allow(unused_mut, unused_variables)]
     let mut peer_icons = use_context_provider(|| Signal::new(crate::types::PeerIcons::new()));
+    #[allow(unused_mut)]
+    let mut logs_loading = use_signal(|| false);
     #[allow(unused_mut)]
     let mut apply_busy = use_signal(|| false);
     #[allow(unused_mut)]
@@ -113,7 +253,15 @@ pub fn AppShell(
     let mut toast_seq = use_signal(|| 0u64);
 
     #[cfg(feature = "web")]
-    let mut popstate_guard = use_signal(|| Option::<PopStateGuard>::None);
+    let mut popstate_guard = use_signal(|| Option::<WindowEventGuard>::None);
+    #[cfg(feature = "web")]
+    let mut keydown_guard = use_signal(|| Option::<WindowEventGuard>::None);
+    #[cfg(feature = "web")]
+    let mut mousemove_guard = use_signal(|| Option::<WindowEventGuard>::None);
+    #[cfg(feature = "web")]
+    let mut mouseup_guard = use_signal(|| Option::<WindowEventGuard>::None);
+    #[cfg(feature = "web")]
+    let mut resize_guard = use_signal(|| Option::<WindowEventGuard>::None);
     #[cfg(feature = "web")]
     let mut sse_guard = use_signal(|| Option::<SseGuard>::None);
     #[cfg(feature = "web")]
@@ -143,18 +291,17 @@ pub fn AppShell(
     };
 
     let fetch_logs = move |peer_name: Option<String>| {
-        let mut log_peer_filter = log_peer_filter;
-        let mut logs = logs;
+        let mut logs_cache = logs_cache;
         let mut log_req_seq = log_req_seq;
         let target = peer_name.unwrap_or_default();
         let next_seq = (*log_req_seq.read()).wrapping_add(1);
         log_req_seq.set(next_seq);
-        log_peer_filter.set(target.clone());
-        logs.set(None);
         #[cfg(feature = "web")]
         {
             let mut error_banner = error_banner;
+            let mut logs_loading = logs_loading;
             spawn(async move {
+                logs_loading.set(true);
                 let url = if target.is_empty() {
                     "/api/logs?limit=100".to_string()
                 } else {
@@ -165,53 +312,317 @@ pub fn AppShell(
                 };
                 match crate::client::get_json::<LogsResponse>(&url).await {
                     Ok(res) => {
-                        if *log_req_seq.read() == next_seq {
-                            logs.set(Some(res));
-                        }
+                        logs_cache.write().insert(target, res);
                     }
                     Err(e) => {
-                        if *log_req_seq.read() == next_seq {
-                            error_banner.set(Some(e.message));
-                        }
+                        error_banner.set(Some(e.message));
                     }
+                }
+                if *log_req_seq.peek() == next_seq {
+                    logs_loading.set(false);
                 }
             });
         }
+        #[cfg(not(feature = "web"))]
+        {
+            let _ = (&mut logs_cache, target);
+        }
     };
 
-    let navigate = move |target: NavView| {
-        let mut active_view = active_view;
-        active_view.set(target);
+    let sync_url_only = move |target: NavView| {
         #[cfg(feature = "web")]
         {
             crate::client::push_path(target.path());
             crate::client::set_document_title(&format!("{} · Parallax", target.title()));
         }
+        #[cfg(not(feature = "web"))]
+        {
+            let _ = target;
+        }
+    };
+
+    let sync_url = move |target: NavView| {
+        let mut nav_history = nav_history;
+        let mut nav_history_idx = nav_history_idx;
+        {
+            let mut hist = nav_history.write();
+            let idx = (*nav_history_idx.peek()).min(hist.len().saturating_sub(1));
+            if hist.get(idx).copied() != Some(target) {
+                hist.truncate(idx + 1);
+                hist.push(target);
+                if hist.len() > 64 {
+                    let drop_n = hist.len() - 64;
+                    hist.drain(0..drop_n);
+                }
+                nav_history_idx.set(hist.len().saturating_sub(1));
+            }
+        }
+        sync_url_only(target);
+    };
+
+    let go_history = move |delta: isize| {
+        let mut nav_history_idx = nav_history_idx;
+        let mut workspace = workspace;
+        let mut more_sheet_open = more_sheet_open;
+        let mut notifications_open = notifications_open;
+        let mut layouts_open = layouts_open;
+        let mut tab_menu_pane = tab_menu_pane;
+        let mut tab_context_menu = tab_context_menu;
+        let mut inspector_open = inspector_open;
+
+        let target = {
+            let hist = nav_history.read();
+            let cur = *nav_history_idx.read();
+            cur.checked_add_signed(delta)
+                .and_then(|next_i| hist.get(next_i).copied().map(|v| (next_i, v)))
+        };
+        let Some((next_idx, view_target)) = target else {
+            return;
+        };
+        nav_history_idx.set(next_idx);
+        more_sheet_open.set(false);
+        notifications_open.set(false);
+        layouts_open.set(false);
+        tab_menu_pane.set(None);
+        tab_context_menu.set(None);
+        if *tabbed_mode.read() {
+            workspace.write().focus_or_open_in_active(view_target);
+        } else {
+            workspace.write().replace_active_view(view_target);
+        }
+        if !matches!(view_target, NavView::Topology | NavView::Peers) {
+            inspector_open.set(false);
+        }
+        sync_url_only(view_target);
+        if view_target == NavView::Logs {
+            let filter = workspace
+                .read()
+                .active_tab()
+                .map(|t| t.log_peer_filter.clone())
+                .unwrap_or_default();
+            fetch_logs((!filter.is_empty()).then_some(filter));
+        }
+    };
+
+    let enter_simple_mode = move || {
+        let mut workspace = workspace;
+        let mut saved_tabbed_workspace = saved_tabbed_workspace;
+        let mut tabbed_mode = tabbed_mode;
+        let mut tab_menu_pane = tab_menu_pane;
+        let mut tab_context_menu = tab_context_menu;
+        let mut layouts_open = layouts_open;
+        if *tabbed_mode.read() {
+            tab_menu_pane.set(None);
+            tab_context_menu.set(None);
+            layouts_open.set(false);
+            let snapshot_ws = workspace.read().clone();
+            if snapshot_ws.pane_count() > 1 || snapshot_ws.tab_count() > 1 {
+                saved_tabbed_workspace.set(Some(snapshot_ws));
+            } else {
+                saved_tabbed_workspace.set(None);
+            }
+            workspace.write().collapse_to_active();
+            tabbed_mode.set(false);
+        }
+    };
+
+    let restore_or_enter_tabs = move || {
+        let mut workspace = workspace;
+        let mut saved_tabbed_workspace = saved_tabbed_workspace;
+        let mut tabbed_mode = tabbed_mode;
+        if !*tabbed_mode.read() {
+            if let Some(prev) = saved_tabbed_workspace.write().take() {
+                workspace.set(prev);
+            }
+            tabbed_mode.set(true);
+        }
+    };
+
+    let navigate_focus = move |target: NavView| {
+        let mut workspace = workspace;
+        let mut more_sheet_open = more_sheet_open;
+        let mut notifications_open = notifications_open;
+        let mut layouts_open = layouts_open;
+        let mut tab_menu_pane = tab_menu_pane;
+        let mut tab_context_menu = tab_context_menu;
+        let mut inspector_open = inspector_open;
+        more_sheet_open.set(false);
+        notifications_open.set(false);
+        layouts_open.set(false);
+        tab_menu_pane.set(None);
+        tab_context_menu.set(None);
+        if *tabbed_mode.read() {
+            workspace.write().focus_or_open_in_active(target);
+        } else {
+            workspace.write().replace_active_view(target);
+        }
+        if !matches!(target, NavView::Topology | NavView::Peers) {
+            inspector_open.set(false);
+        }
+        sync_url(target);
+        if target == NavView::Logs {
+            let filter = workspace
+                .read()
+                .active_tab()
+                .map(|t| t.log_peer_filter.clone())
+                .unwrap_or_default();
+            fetch_logs((!filter.is_empty()).then_some(filter));
+        }
+    };
+    // pages that link to other pages (the overview's cards) reach navigation through context
+    use_context_provider(|| Callback::new(move |target: NavView| navigate_focus(target)));
+
+    let open_new_tab_active = move |target: NavView| {
+        let mut workspace = workspace;
+        let mut more_sheet_open = more_sheet_open;
+        let mut layouts_open = layouts_open;
+        let mut tab_menu_pane = tab_menu_pane;
+        let mut tab_context_menu = tab_context_menu;
+        more_sheet_open.set(false);
+        layouts_open.set(false);
+        tab_menu_pane.set(None);
+        tab_context_menu.set(None);
+        restore_or_enter_tabs();
+        workspace.write().open_new_tab_in_active(target);
+        sync_url(target);
         if target == NavView::Logs {
             fetch_logs(None);
         }
     };
 
-    // Browser mount: sync initial URL path, install popstate listener, and load auth + snapshot.
+    let split_active_with = move |target: NavView, axis: SplitAxis| {
+        let mut workspace = workspace;
+        let mut layouts_open = layouts_open;
+        let mut tab_menu_pane = tab_menu_pane;
+        let mut tab_context_menu = tab_context_menu;
+        layouts_open.set(false);
+        tab_menu_pane.set(None);
+        tab_context_menu.set(None);
+        restore_or_enter_tabs();
+        let pane_id = workspace.read().active_pane;
+        workspace
+            .write()
+            .split_pane_with(pane_id, axis, Some(target), false);
+        sync_url(target);
+        if target == NavView::Logs {
+            fetch_logs(None);
+        }
+    };
+
+    let open_peer_logs = move |peer_name: Option<String>| {
+        let mut workspace = workspace;
+        let mut inspector_open = inspector_open;
+        let mut more_sheet_open = more_sheet_open;
+        inspector_open.set(false);
+        more_sheet_open.set(false);
+        if *tabbed_mode.read() {
+            workspace
+                .write()
+                .open_peer_logs_in_active(peer_name.clone());
+        } else {
+            workspace.write().replace_active_view(NavView::Logs);
+            let pid = workspace.read().active_pane;
+            workspace
+                .write()
+                .set_log_filter(pid, peer_name.clone().unwrap_or_default());
+        }
+        sync_url(NavView::Logs);
+        fetch_logs(peer_name);
+    };
+
+    let set_light_mode = move |next: bool| {
+        let mut light_mode = light_mode;
+        light_mode.set(next);
+        #[cfg(feature = "web")]
+        crate::client::apply_theme_class(next);
+    };
+
+    let set_sidebar_expanded = move |next: bool| {
+        let mut sidebar_expanded = sidebar_expanded;
+        sidebar_expanded.set(next);
+        #[cfg(feature = "web")]
+        crate::client::save_sidebar_expanded(next);
+    };
+
+    let set_sidebar_auto_expand = move |next: SidebarAutoExpandConfig| {
+        let mut sidebar_auto_expand = sidebar_auto_expand;
+        let mut sidebar_expanded = sidebar_expanded;
+        sidebar_auto_expand.set(next);
+        #[cfg(feature = "web")]
+        {
+            let mut last_viewport_wide = last_viewport_wide;
+            crate::client::save_sidebar_auto_expand(next);
+            let vw = crate::client::viewport_width();
+            if next.enabled {
+                if let Some(w) = vw {
+                    let wide = w >= next.breakpoint.min_width_px();
+                    sidebar_expanded.set(wide);
+                    last_viewport_wide.set(Some(wide));
+                }
+            } else {
+                let current = *sidebar_expanded.peek();
+                crate::client::save_sidebar_expanded(current);
+                last_viewport_wide.set(vw.map(|w| w >= next.breakpoint.min_width_px()));
+            }
+        }
+        #[cfg(not(feature = "web"))]
+        let _ = &mut sidebar_expanded;
+    };
+
+    // Browser mount: sync initial URL path, sidebar preference, popstate/Escape/
+    // divider-drag/resize listeners, and load auth + snapshot.
     #[cfg(feature = "web")]
     use_effect(move || {
         use wasm_bindgen::closure::Closure;
         use wasm_bindgen::JsCast;
 
         let path_view = NavView::from_path(&crate::client::current_pathname());
-        active_view.set(path_view);
+        workspace.write().replace_active_view(path_view);
+        nav_history.set(vec![path_view]);
+        nav_history_idx.set(0);
         crate::client::set_document_title(&format!("{} · Parallax", path_view.title()));
 
-        if popstate_guard.peek().is_none() {
-            if let Some(window) = web_sys::window() {
-                let runtime = dioxus::core::Runtime::current();
-                let scope = runtime.current_scope_id();
-                let mut active_view_cb = active_view;
+        let auto_cfg = crate::client::load_sidebar_auto_expand();
+        sidebar_auto_expand.set(auto_cfg);
+        let initial_vw = crate::client::viewport_width();
+        let initial_wide = initial_vw.map(|w| w >= auto_cfg.breakpoint.min_width_px());
+        last_viewport_wide.set(initial_wide);
+        if auto_cfg.enabled {
+            if let Some(wide) = initial_wide {
+                sidebar_expanded.set(wide);
+            } else {
+                sidebar_expanded.set(crate::client::load_sidebar_expanded());
+            }
+        } else {
+            sidebar_expanded.set(crate::client::load_sidebar_expanded());
+        }
+        saved_layouts.set(crate::client::load_saved_layouts());
+
+        if let Some(window) = web_sys::window() {
+            let runtime = dioxus::core::Runtime::current();
+            let scope = runtime.current_scope_id();
+
+            if popstate_guard.peek().is_none() {
+                let mut ws_cb = workspace;
+                let tabbed_cb = tabbed_mode;
+                let mut more_cb = more_sheet_open;
+                let mut notif_cb = notifications_open;
+                let mut insp_cb = inspector_open;
+                let rt_pop = runtime.clone();
                 let closure =
                     Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
-                        runtime.in_scope(scope, || {
+                        rt_pop.in_scope(scope, || {
                             let view = NavView::from_path(&crate::client::current_pathname());
-                            active_view_cb.set(view);
+                            more_cb.set(false);
+                            notif_cb.set(false);
+                            if !matches!(view, NavView::Topology | NavView::Peers) {
+                                insp_cb.set(false);
+                            }
+                            if *tabbed_cb.peek() {
+                                ws_cb.write().focus_or_open_in_active(view);
+                            } else {
+                                ws_cb.write().replace_active_view(view);
+                            }
                             crate::client::set_document_title(&format!(
                                 "{} · Parallax",
                                 view.title()
@@ -223,7 +634,134 @@ pub fn AppShell(
                     });
                 let _ = window
                     .add_event_listener_with_callback("popstate", closure.as_ref().unchecked_ref());
-                popstate_guard.set(Some(PopStateGuard { window, closure }));
+                popstate_guard.set(Some(WindowEventGuard {
+                    window: window.clone(),
+                    event: "popstate",
+                    closure,
+                }));
+            }
+
+            if keydown_guard.peek().is_none() {
+                let mut more_esc = more_sheet_open;
+                let mut notif_esc = notifications_open;
+                let mut lay_esc = layouts_open;
+                let mut menu_esc = tab_menu_pane;
+                let mut ctx_esc = tab_context_menu;
+                let mut insp_esc = inspector_open;
+                let rt_key = runtime.clone();
+                let closure =
+                    Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
+                        let Ok(ke) = ev.dyn_into::<web_sys::KeyboardEvent>() else {
+                            return;
+                        };
+                        if ke.key() != "Escape" {
+                            return;
+                        }
+                        rt_key.in_scope(scope, || {
+                            if ctx_esc.peek().is_some() {
+                                ctx_esc.set(None);
+                            } else if menu_esc.peek().is_some() {
+                                menu_esc.set(None);
+                            } else if *lay_esc.peek() {
+                                lay_esc.set(false);
+                            } else if *notif_esc.peek() {
+                                notif_esc.set(false);
+                            } else if *more_esc.peek() {
+                                more_esc.set(false);
+                            } else if *insp_esc.peek() {
+                                insp_esc.set(false);
+                            }
+                        });
+                    });
+                let _ = window
+                    .add_event_listener_with_callback("keydown", closure.as_ref().unchecked_ref());
+                keydown_guard.set(Some(WindowEventGuard {
+                    window: window.clone(),
+                    event: "keydown",
+                    closure,
+                }));
+            }
+
+            if mousemove_guard.peek().is_none() {
+                let drag_sig = divider_drag;
+                let mut ws_sig = workspace;
+                let rt_mm = runtime.clone();
+                let closure =
+                    Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
+                        let Ok(me) = ev.dyn_into::<web_sys::MouseEvent>() else {
+                            return;
+                        };
+                        rt_mm.in_scope(scope, || {
+                            let Some(drag) = *drag_sig.peek() else {
+                                return;
+                            };
+                            let coord = match drag.axis {
+                                SplitAxis::Horizontal => f64::from(me.client_x()),
+                                SplitAxis::Vertical => f64::from(me.client_y()),
+                            };
+                            let delta = (coord - drag.start_coord) / drag.container_extent;
+                            let next = (f64::from(drag.start_ratio) + delta) as f32;
+                            ws_sig.write().set_split_ratio(drag.split_id, next);
+                        });
+                    });
+                let _ = window.add_event_listener_with_callback(
+                    "mousemove",
+                    closure.as_ref().unchecked_ref(),
+                );
+                mousemove_guard.set(Some(WindowEventGuard {
+                    window: window.clone(),
+                    event: "mousemove",
+                    closure,
+                }));
+            }
+
+            if mouseup_guard.peek().is_none() {
+                let mut drag_sig = divider_drag;
+                let rt_mu = runtime.clone();
+                let closure =
+                    Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                        rt_mu.in_scope(scope, || {
+                            if drag_sig.peek().is_some() {
+                                drag_sig.set(None);
+                            }
+                        });
+                    });
+                let _ = window
+                    .add_event_listener_with_callback("mouseup", closure.as_ref().unchecked_ref());
+                mouseup_guard.set(Some(WindowEventGuard {
+                    window: window.clone(),
+                    event: "mouseup",
+                    closure,
+                }));
+            }
+
+            if resize_guard.peek().is_none() {
+                let auto_sig = sidebar_auto_expand;
+                let mut exp_sig = sidebar_expanded;
+                let mut wide_sig = last_viewport_wide;
+                let rt_rs = runtime;
+                let closure =
+                    Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
+                        rt_rs.in_scope(scope, || {
+                            let cfg = *auto_sig.peek();
+                            let Some(w) = crate::client::viewport_width() else {
+                                return;
+                            };
+                            let now_wide = w >= cfg.breakpoint.min_width_px();
+                            let prev_wide = *wide_sig.peek();
+                            wide_sig.set(Some(now_wide));
+                            if cfg.enabled && prev_wide != Some(now_wide) {
+                                exp_sig.set(now_wide);
+                            }
+                        });
+                    });
+                let _ = window
+                    .add_event_listener_with_callback("resize", closure.as_ref().unchecked_ref());
+                resize_guard.set(Some(WindowEventGuard {
+                    window,
+                    event: "resize",
+                    closure,
+                }));
             }
         }
 
@@ -238,12 +776,6 @@ pub fn AppShell(
                         match crate::client::get_json::<DashboardSnapshot>("/api/snapshot").await {
                             Ok(snap) => {
                                 if *snap_req_seq.peek() == req_id {
-                                    if selected_peer.peek().is_none() {
-                                        if let Some(first) = snap.peers.first() {
-                                            selected_peer.set(Some(first.name.clone()));
-                                            selected_node.set(Some(format!("peer:{}", first.name)));
-                                        }
-                                    }
                                     snapshot.set(Some(snap));
                                 }
                             }
@@ -293,38 +825,10 @@ pub fn AppShell(
         let scope = runtime.current_scope_id();
 
         let mut live_open = live_connected;
-        let mut banner_open = error_banner;
-        let view_open = active_view;
-        let peer_open = log_peer_filter;
-        let mut logs_open = logs;
-        let mut log_seq_open = log_req_seq;
         let rt_open = runtime.clone();
         let on_open = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             rt_open.in_scope(scope, || {
                 live_open.set(true);
-                // back in touch with the gateway: a "can't reach" message is out of date
-                banner_open.set(None);
-                // a log that failed to load while the gateway was away would sit on "Loading" for good: ask again
-                if *view_open.peek() == NavView::Logs && logs_open.peek().is_none() {
-                    let next_seq = (*log_seq_open.peek()).wrapping_add(1);
-                    log_seq_open.set(next_seq);
-                    let peer = peer_open.peek().clone();
-                    spawn(async move {
-                        let url = if peer.is_empty() {
-                            "/api/logs?limit=100".to_string()
-                        } else {
-                            format!(
-                                "/api/logs?limit=100&peer={}",
-                                super::logs::url_encode(&peer)
-                            )
-                        };
-                        if let Ok(res) = crate::client::get_json::<LogsResponse>(&url).await {
-                            if *log_seq_open.peek() == next_seq {
-                                logs_open.set(Some(res));
-                            }
-                        }
-                    });
-                }
             });
         });
         let _ = source.add_event_listener_with_callback("open", on_open.as_ref().unchecked_ref());
@@ -341,11 +845,7 @@ pub fn AppShell(
         let on_err = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             rt_err.in_scope(scope, || {
                 live_err.set(false);
-                // Reset last_sse_seq so a reconnect (including after daemon restart)
-                // always fetches a fresh snapshot on the next state frame.
                 seq_err.set(0);
-                // Non-200 responses (e.g. 401 session expiry or 503 slot limit) leave
-                // EventSource permanently CLOSED; re-check auth and schedule reconnect.
                 if source_err.ready_state() == web_sys::EventSource::CLOSED {
                     sse_err.set(None);
                     if !*pending_err.peek() {
@@ -381,10 +881,8 @@ pub fn AppShell(
         let mut sse_sig = sse_guard;
         let mut seq_sig = last_sse_seq;
         let mut live_state = live_connected;
-        let view_sig = active_view;
-        let peer_sig = log_peer_filter;
-        let mut logs_sig = logs;
-        let mut log_seq_sig = log_req_seq;
+        let ws_sig = workspace;
+        let mut logs_sig = logs_cache;
         let rt_state = runtime.clone();
         let on_state = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
             rt_state.in_scope(scope, || {
@@ -417,10 +915,12 @@ pub fn AppShell(
                                 return;
                             }
                             snap_sig.set(Some(fresh));
-                            if *view_sig.peek() == NavView::Logs {
-                                let next_seq = (*log_seq_sig.peek()).wrapping_add(1);
-                                log_seq_sig.set(next_seq);
-                                let peer = peer_sig.peek().clone();
+                            let active_log_filter = ws_sig
+                                .peek()
+                                .active_tab()
+                                .filter(|t| t.view == NavView::Logs)
+                                .map(|t| t.log_peer_filter.clone());
+                            if let Some(peer) = active_log_filter {
                                 let url = if peer.is_empty() {
                                     "/api/logs?limit=100".to_string()
                                 } else {
@@ -431,9 +931,7 @@ pub fn AppShell(
                                 };
                                 if let Ok(res) = crate::client::get_json::<LogsResponse>(&url).await
                                 {
-                                    if *log_seq_sig.peek() == next_seq {
-                                        logs_sig.set(Some(res));
-                                    }
+                                    logs_sig.write().insert(peer, res);
                                 }
                             }
                         }
@@ -500,12 +998,34 @@ pub fn AppShell(
         }));
     });
 
+    // Keep the browser tab favicon synced with live gateway state (Bead state
+    // variants from `assets/gateway/favicon-<state>.{svg,png}`).
+    #[cfg(feature = "web")]
+    use_effect(move || {
+        let authed = auth.read().as_ref().is_some_and(|st| st.authenticated);
+        let connected = *live_connected.read();
+        let has_apply_err = snapshot
+            .read()
+            .as_ref()
+            .and_then(|s| s.overview.apply_error.as_ref())
+            .is_some();
+        let has_err = error_banner.read().is_some();
+        let state = if !authed || (connected && !has_apply_err && !has_err) {
+            None
+        } else if has_apply_err || has_err {
+            Some("attention")
+        } else {
+            Some("connecting")
+        };
+        crate::client::set_gateway_favicon(state);
+    });
+
     let current_auth = auth.read().clone();
     match current_auth {
         None => rsx! {
-            div { class: "min-h-screen bg-px-canvas text-px-ink flex items-center justify-center p-6",
+            div { class: "min-h-[100dvh] bg-px-canvas text-px-ink flex items-center justify-center p-6",
                 div { class: "flex items-center gap-3 text-sm text-px-ink-2",
-                    BeadSolo { size: 24 }
+                    ParallaxMark { size: 28 }
                     span { "Loading Parallax..." }
                 }
             }
@@ -524,11 +1044,6 @@ pub fn AppShell(
                             {
                                 Ok(snap) => {
                                     if *snap_req_seq.peek() == req_id {
-                                        if let Some(first) = snap.peers.first() {
-                                            selected_peer.set(Some(first.name.clone()));
-                                            selected_node
-                                                .set(Some(format!("peer:{}", first.name)));
-                                        }
                                         snapshot.set(Some(snap));
                                     }
                                 }
@@ -541,9 +1056,26 @@ pub fn AppShell(
         },
         Some(status) => {
             let snap_opt = snapshot.read().clone();
-            let view = *active_view.read();
+            let ws_snap = workspace.read().clone();
+            let active_tab_opt = ws_snap.active_tab().cloned();
+            let view = ws_snap.active_view();
             let is_light = *light_mode.read();
-            let show_drawer = matches!(view, NavView::Topology | NavView::Peers);
+            let is_expanded = *sidebar_expanded.read();
+            let auto_expand_cfg = *sidebar_auto_expand.read();
+            let is_tabbed = *tabbed_mode.read();
+            let is_more_open = *more_sheet_open.read();
+            let is_notif_open = *notifications_open.read();
+            let is_inspector_open = *inspector_open.read();
+            let active_sel_node = active_tab_opt
+                .as_ref()
+                .and_then(|t| t.selected_node.clone());
+            let active_sel_peer = active_tab_opt
+                .as_ref()
+                .and_then(|t| t.selected_peer.clone());
+            let show_drawer = is_inspector_open
+                && matches!(view, NavView::Topology | NavView::Peers)
+                && (active_sel_node.is_some() || active_sel_peer.is_some());
+
             let rev_text = snap_opt
                 .as_ref()
                 .map(|s| {
@@ -553,21 +1085,18 @@ pub fn AppShell(
                     )
                 })
                 .unwrap_or_else(|| "connecting…".into());
+            let rev_short = snap_opt
+                .as_ref()
+                .map(|s| format!("r{}", s.overview.revision))
+                .unwrap_or_else(|| "…".into());
             let has_apply_err = snap_opt
                 .as_ref()
                 .and_then(|s| s.overview.apply_error.as_ref())
                 .is_some();
 
-            let open_peer_logs = move |peer_name: Option<String>| {
-                let mut active_view = active_view;
-                active_view.set(NavView::Logs);
-                #[cfg(feature = "web")]
-                {
-                    crate::client::push_path(NavView::Logs.path());
-                    crate::client::set_document_title("Activity Logs · Parallax");
-                }
-                fetch_logs(peer_name);
-            };
+            let notifications =
+                build_notifications(snap_opt.as_ref(), error_banner.read().as_deref());
+            let top_severity = notifications.iter().map(|n| n.severity).max();
 
             let retry_apply = move |_| {
                 #[cfg(feature = "web")]
@@ -608,6 +1137,18 @@ pub fn AppShell(
             };
 
             let do_logout = move |_| {
+                more_sheet_open.set(false);
+                notifications_open.set(false);
+                layouts_open.set(false);
+                inspector_open.set(false);
+                tab_menu_pane.set(None);
+                tab_context_menu.set(None);
+                tabbed_mode.set(false);
+                saved_tabbed_workspace.set(None);
+                active_layout_name.set(None);
+                workspace.write().reset(NavView::Overview);
+                nav_history.set(vec![NavView::Overview]);
+                nav_history_idx.set(0);
                 #[cfg(feature = "web")]
                 spawn(async move {
                     sse_guard.set(None);
@@ -615,7 +1156,7 @@ pub fn AppShell(
                     sse_reconnect_pending.set(false);
                     let _ = crate::client::post_empty("/api/auth/logout").await;
                     snapshot.set(None);
-                    logs.set(None);
+                    logs_cache.write().clear();
                     if let Ok(st) = crate::client::get_json::<AuthStatus>("/api/auth/status").await
                     {
                         auth.set(Some(st));
@@ -630,212 +1171,710 @@ pub fn AppShell(
                 });
             };
 
-            let toggle_theme = move |_| {
-                let next = !*light_mode.read();
-                light_mode.set(next);
-                theme_mode.set(if next { "light" } else { "dark" });
-                #[cfg(feature = "web")]
-                crate::client::apply_theme_class(next);
-            };
-
-            let theme_label = if is_light {
-                "Switch to dark"
+            let sidebar_toggle_label = if is_expanded {
+                "Collapse sidebar"
             } else {
-                "Switch to light"
+                "Expand sidebar"
             };
             let dot_cls = if has_apply_err {
-                "w-1.5 h-1.5 rounded-full bg-px-crimson"
+                "w-1.5 h-1.5 rounded-full bg-px-crimson shrink-0"
             } else if *live_connected.read() {
-                "w-1.5 h-1.5 rounded-full bg-px-wg"
+                "w-1.5 h-1.5 rounded-full bg-px-wg shrink-0"
             } else {
-                "w-1.5 h-1.5 rounded-full bg-px-amber"
+                "w-1.5 h-1.5 rounded-full bg-px-amber shrink-0"
             };
+            let is_logs_loading = *logs_loading.read();
             let page_title = view.title();
             let listen_label = status.listen_label.clone();
+            let rail_cls = if is_expanded {
+                "hidden md:flex h-full w-56 shrink-0 bg-px-rail flex-col justify-between pt-0.5 pb-2.5 select-none transition-[width] duration-150 ease-out"
+            } else {
+                "hidden md:flex h-full w-14 shrink-0 bg-px-rail flex-col items-center justify-between pt-0.5 pb-2.5 select-none transition-[width] duration-150 ease-out"
+            };
+
+            let bell_dot_cls = match top_severity {
+                Some(NotificationSeverity::Error) => Some("bg-px-crimson ring-2 ring-px-surface"),
+                Some(NotificationSeverity::Warning) => Some("bg-px-amber ring-2 ring-px-surface"),
+                Some(NotificationSeverity::Info) => Some("bg-px-ts ring-2 ring-px-surface"),
+                None => None,
+            };
+            let bell_label = match (top_severity, notifications.len()) {
+                (Some(NotificationSeverity::Error), n) => format!("Notifications ({n}, error)"),
+                (Some(NotificationSeverity::Warning), n) => format!("Notifications ({n}, warning)"),
+                (Some(NotificationSeverity::Info), n) => format!("Notifications ({n})"),
+                (None, _) => "Notifications".to_string(),
+            };
+
+            let handle_nav_click = move |target: NavView, ev: MouseEvent| {
+                if let Some(axis) = split_hotkey_axis(ev.modifiers()) {
+                    split_active_with(target, axis);
+                } else {
+                    navigate_focus(target);
+                }
+            };
+
+            let handle_nav_mousedown = move |target: NavView, ev: MouseEvent| {
+                if ev.trigger_button() == Some(MouseButton::Auxiliary) {
+                    ev.prevent_default();
+                    open_new_tab_active(target);
+                }
+            };
+
+            let handle_nav_dragstart = move |target: NavView, ev: DragEvent| {
+                let mut dragging = dragging;
+                let mut drag_hover = drag_hover;
+                let mut tab_drop_target = tab_drop_target;
+                let mut tab_menu_pane = tab_menu_pane;
+                let mut tab_context_menu = tab_context_menu;
+                let _ = ev.data_transfer().set_data("text/plain", target.path());
+                dragging.set(Some(DragPayload::NavItem(target)));
+                drag_hover.set(None);
+                tab_drop_target.set(None);
+                tab_menu_pane.set(None);
+                tab_context_menu.set(None);
+            };
+
+            let handle_dragend = move |_ev: DragEvent| {
+                let mut dragging = dragging;
+                let mut drag_hover = drag_hover;
+                let mut tab_drop_target = tab_drop_target;
+                dragging.set(None);
+                drag_hover.set(None);
+                tab_drop_target.set(None);
+            };
+
+            let has_saved_split = saved_tabbed_workspace.read().is_some();
+            let is_layouts_open = *layouts_open.read();
+            let layouts_list = saved_layouts.read().clone();
+            let current_ctx_menu = *tab_context_menu.read();
+            let can_go_back = *nav_history_idx.read() > 0;
+            let can_go_forward = *nav_history_idx.read() + 1 < nav_history.read().len();
+
+            let logs_map = logs_cache.read().clone();
 
             rsx! {
-                div { class: "min-h-screen bg-px-canvas text-px-ink flex",
-                    // UniFi-inspired slim icon rail
-                    nav { class: "w-13 shrink-0 bg-px-rail border-r border-px-border flex flex-col items-center justify-between py-3 select-none",
-                        div { class: "flex flex-col items-center gap-1.5 w-full",
-                            RailButton {
-                                label: "Overview",
-                                active: view == NavView::Overview,
-                                onclick: move |_| navigate(NavView::Overview),
-                                Kubai { name: "layout-grid", active: view == NavView::Overview }
-                            }
-                            RailButton {
-                                label: "Topology",
-                                active: view == NavView::Topology,
-                                onclick: move |_| navigate(NavView::Topology),
-                                Kubai { name: "share-2", active: view == NavView::Topology }
-                            }
-                            RailButton {
-                                label: "Peers & Users",
-                                active: view == NavView::Peers,
-                                onclick: move |_| navigate(NavView::Peers),
-                                Kubai { name: "monitor", active: view == NavView::Peers }
-                            }
-                            RailButton {
-                                label: "Grants",
-                                active: view == NavView::Grants,
-                                onclick: move |_| navigate(NavView::Grants),
-                                Kubai { name: "shield", active: view == NavView::Grants }
-                            }
-                            RailButton {
-                                label: "Networks & Services",
-                                active: view == NavView::Networks,
-                                onclick: move |_| navigate(NavView::Networks),
-                                Kubai { name: "globe", active: view == NavView::Networks }
-                            }
-                            RailButton {
-                                label: "Activity Logs",
-                                active: view == NavView::Logs,
-                                onclick: move |_| navigate(NavView::Logs),
-                                Kubai { name: "activity", active: view == NavView::Logs }
-                            }
-                        }
-
-                        div { class: "flex flex-col items-center gap-1.5 w-full",
-                            RailButton {
-                                label: "Settings",
-                                active: *settings_open.read(),
-                                onclick: move |_| settings_open.set(true),
-                                Kubai { name: "settings", active: *settings_open.read() }
-                            }
-                            RailButton {
-                                label: theme_label,
-                                active: false,
-                                onclick: toggle_theme,
-                                Kubai { name: "sun" }
-                            }
-                            RailButton {
-                                label: "Sign out",
-                                active: false,
-                                onclick: do_logout,
-                                Kubai { name: "log-out" }
-                            }
-                            // Bead is the logo: he takes you back to the overview (and blinks, see pages.rs)
+                div { class: "min-h-[100dvh] md:h-[100dvh] md:overflow-hidden bg-px-canvas md:bg-px-rail text-px-ink flex flex-col",
+                    // Full-width compact top bar (matches sidebar rail texture on desktop)
+                    header { class: "sticky top-0 z-20 min-h-11 pt-safe px-3.5 md:pl-2.5 md:pr-1.5 bg-px-surface/95 md:bg-px-rail backdrop-blur-md border-b border-px-border md:border-b-0 flex items-center justify-between gap-2 shrink-0 select-none",
+                        div { class: "flex items-center gap-1.5 min-w-0",
+                            // Desktop sidebar expand/collapse toggle (left of logo & app text)
                             button {
                                 r#type: "button",
-                                id: "px-rail-bead",
-                                class: "px-tip mt-3 relative size-7 flex items-center justify-center cursor-pointer",
-                                "data-tip": "Parallax Gateway",
-                                "aria-label": "Overview",
-                                onclick: move |_| navigate(NavView::Overview),
-                                BeadSolo { size: 22 }
+                                title: "{sidebar_toggle_label}",
+                                "aria-label": "{sidebar_toggle_label}",
+                                "aria-expanded": if is_expanded { "true" } else { "false" },
+                                class: "hidden md:inline-flex w-9 h-8 rounded-lg text-px-ink-2 hover:text-px-ink hover:bg-px-hover items-center justify-center transition cursor-pointer shrink-0",
+                                onclick: move |_| set_sidebar_expanded(!is_expanded),
+                                IconSidebarToggle { expanded: is_expanded }
+                            }
+
+                            // Official Parallax Bead mark (mobile) / horizontal lockup (desktop)
+                            button {
+                                r#type: "button",
+                                title: "Parallax",
+                                "aria-label": "Go to Overview",
+                                class: "px-1.5 py-1 rounded-lg flex items-center hover:bg-px-hover transition cursor-pointer shrink-0",
+                                onclick: move |_| navigate_focus(NavView::Overview),
+                                // Bead, live (pages.rs mounts the WebGL renderer over the flat mark), then the
+                                // wordmark on desktop
+                                span { id: "px-rail-bead", class: "relative size-7 flex items-center justify-center shrink-0",
+                                    BeadSolo { size: 22 }
+                                }
+                                span { class: "hidden md:flex items-center ml-1.5",
+                                    ParallaxWordmark { height: 16 }
+                                }
+                            }
+
+                            // Back / Forward navigation buttons (after logo & app text)
+                            div { class: "hidden md:inline-flex items-center gap-0.5 shrink-0",
+                                button {
+                                    r#type: "button",
+                                    title: "Back",
+                                    "aria-label": "Go back",
+                                    disabled: !can_go_back,
+                                    class: "w-7 h-7 rounded-md text-px-ink-2 hover:text-px-ink hover:bg-px-hover disabled:opacity-30 disabled:pointer-events-none inline-flex items-center justify-center transition cursor-pointer",
+                                    onclick: move |_| go_history(-1),
+                                    IconArrowLeft {}
+                                }
+                                button {
+                                    r#type: "button",
+                                    title: "Forward",
+                                    "aria-label": "Go forward",
+                                    disabled: !can_go_forward,
+                                    class: "w-7 h-7 rounded-md text-px-ink-2 hover:text-px-ink hover:bg-px-hover disabled:opacity-30 disabled:pointer-events-none inline-flex items-center justify-center transition cursor-pointer",
+                                    onclick: move |_| go_history(1),
+                                    IconArrowRight {}
+                                }
+                            }
+
+                            span { class: "md:ml-3 pr-0.5 text-sm font-semibold md:font-medium tracking-tight text-px-ink md:text-px-ink-2 truncate", "{page_title}" }
+                            if is_tabbed && ws_snap.pane_count() > 1 {
+                                span { class: "hidden md:inline-flex items-center h-5 text-xs tabular-mono px-1.5 rounded bg-px-elevated border border-px-border text-px-muted shrink-0",
+                                    "{ws_snap.pane_count()} panes"
+                                }
+                            }
+                        }
+                        div { class: "flex items-center gap-1 sm:gap-2 shrink-0",
+                            span {
+                                class: "inline-flex items-center gap-1.5 text-xs tabular-mono px-2 sm:px-2.5 py-1 rounded-full bg-px-elevated border border-px-border text-px-ink-2",
+                                title: if *live_connected.read() { "Live updates connected" } else { "Connecting live updates" },
+                                span { class: "{dot_cls}" }
+                                span { class: "sm:hidden", "{rev_short}" }
+                                span { class: "hidden sm:inline", "{rev_text}" }
+                            }
+                            span { class: "hidden lg:inline-flex text-xs tabular-mono px-2.5 py-1 rounded-full bg-px-elevated border border-px-border text-px-muted",
+                                "{listen_label}"
+                            }
+
+                            // Top-bar Notification Bell
+                            div { class: "relative flex items-center",
+                                button {
+                                    r#type: "button",
+                                    title: "{bell_label}",
+                                    "aria-label": "{bell_label}",
+                                    "aria-expanded": if is_notif_open { "true" } else { "false" },
+                                    "aria-haspopup": "dialog",
+                                    class: if is_notif_open {
+                                        "relative min-w-[44px] min-h-[44px] sm:min-w-[34px] sm:min-h-[30px] inline-flex items-center justify-center rounded-lg sm:rounded-md bg-px-hover border border-px-border-strong text-px-ink transition cursor-pointer"
+                                    } else {
+                                        "relative min-w-[44px] min-h-[44px] sm:min-w-[34px] sm:min-h-[30px] inline-flex items-center justify-center rounded-lg sm:rounded-md bg-transparent sm:bg-px-elevated sm:border sm:border-px-border text-px-ink-2 hover:text-px-ink hover:bg-px-hover transition cursor-pointer"
+                                    },
+                                    onclick: move |_| {
+                                        more_sheet_open.set(false);
+                                        tab_menu_pane.set(None);
+                                        tab_context_menu.set(None);
+                                        layouts_open.set(false);
+                                        notifications_open.set(!is_notif_open);
+                                    },
+                                    IconBell {}
+                                    if let Some(dot) = bell_dot_cls {
+                                        span { class: "absolute top-2 right-2 sm:top-1 sm:right-1 w-2 h-2 rounded-full {dot}" }
+                                    }
+                                }
+
+                                if is_notif_open {
+                                    NotificationPopover {
+                                        items: notifications.clone(),
+                                        apply_busy: *apply_busy.read(),
+                                        on_retry_apply: retry_apply,
+                                        on_dismiss_error: move |_| error_banner.set(None),
+                                        on_close: move |_| notifications_open.set(false),
+                                    }
+                                }
                             }
                         }
                     }
 
-                    // Main workspace column
-                    div { class: "flex-1 min-w-0 flex flex-col",
-                        // Top bar
-                        header { class: "h-12 px-5 bg-px-surface border-b border-px-border flex items-center justify-between gap-3 shrink-0",
-                            div { class: "flex items-center gap-2 min-w-0",
-                                // just the page's name: the sidebar already shows where you are, and "Parallax /" in
-                                // front of every page said nothing
-                                h1 { class: "font-semibold text-sm tracking-tight text-px-ink truncate", "{page_title}" }
-                            }
-                            div { class: "flex items-center gap-2",
-                                span {
-                                    class: "inline-flex items-center gap-1.5 text-xs tabular-mono px-2.5 py-1 rounded-full bg-px-elevated border border-px-border text-px-ink-2",
-                                    title: if *live_connected.read() { "Live updates connected" } else { "Connecting live updates" },
-                                    span { class: "{dot_cls}" }
-                                    "{rev_text}"
-                                }
-                                span { class: "hidden md:inline-flex text-xs tabular-mono px-2.5 py-1 rounded-full bg-px-elevated border border-px-border text-px-muted",
-                                    "{listen_label}"
-                                }
-                            }
-                        }
-
-                        if let Some(err) = error_banner.read().as_ref() {
-                            // the sign-in screen's alert, kept to a readable width
-                            div { role: "alert", class: "px-alert px-alert-bar mx-5 mt-3",
-                                span { class: "shrink-0 mt-px", IconAlert {} }
-                                span { class: "flex-1 min-w-0", "{err}" }
-                                button {
-                                    r#type: "button",
-                                    "aria-label": "Dismiss",
-                                    class: "px-alert-x",
-                                    onclick: move |_| error_banner.set(None),
-                                    IconClose {}
-                                }
-                            }
-                        }
-
-                        // Body + optional UniFi right-hand slide-over inspector
-                        div { class: "flex-1 min-h-0 flex",
-                            main { class: "flex-1 min-w-0 p-5 overflow-y-auto",
-                                {
-                                    match snap_opt.as_ref() {
-                                        None => rsx! {
-                                            div { class: "text-sm text-px-ink-2 py-8",
-                                                "Waiting for gateway snapshot…"
+                    // Below top bar: desktop sidebar + workspace + on-demand inspector
+                    div { class: "flex-1 min-h-0 flex",
+                        // Desktop expandable icon rail
+                        nav {
+                            class: "{rail_cls}",
+                            "aria-label": "Primary navigation",
+                            // Workspace mode toggle group (Simple | Tabs)
+                            if is_expanded {
+                                div { class: "w-full px-2.5 pb-1.5 shrink-0",
+                                    div {
+                                        role: "group",
+                                        "aria-label": "Workspace mode",
+                                        class: "p-0.5 rounded-lg bg-px-canvas/80 border border-px-border grid grid-cols-2 gap-0.5",
+                                        button {
+                                            r#type: "button",
+                                            title: "Simple single-view mode (keeps your split layout ready to restore)",
+                                            "aria-pressed": if !is_tabbed { "true" } else { "false" },
+                                            class: if !is_tabbed {
+                                                "h-7 px-2 rounded-md bg-px-elevated border border-px-border-strong text-px-ink text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer"
+                                            } else {
+                                                "h-7 px-2 rounded-md border border-transparent text-px-muted hover:text-px-ink text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer"
+                                            },
+                                            onclick: move |_| enter_simple_mode(),
+                                            IconSinglePane {}
+                                            span { "Simple" }
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            title: if has_saved_split && !is_tabbed {
+                                                "Restore previous tabs & split layout"
+                                            } else {
+                                                "Convert to tabs & split view"
+                                            },
+                                            "aria-pressed": if is_tabbed { "true" } else { "false" },
+                                            class: if is_tabbed {
+                                                "relative h-7 px-2 rounded-md bg-px-crimson-soft border border-px-crimson-ring text-px-ink text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer"
+                                            } else {
+                                                "relative h-7 px-2 rounded-md border border-transparent text-px-muted hover:text-px-ink text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer"
+                                            },
+                                            onclick: move |_| {
+                                                if !*tabbed_mode.read() {
+                                                    restore_or_enter_tabs();
+                                                    let v = workspace.read().active_view();
+                                                    sync_url(v);
+                                                }
+                                            },
+                                            span { class: if is_tabbed { "text-px-crimson flex" } else { "flex" },
+                                                IconSplitHorizontal {}
                                             }
-                                        },
-                                        Some(snap) => match view {
-                                            NavView::Overview => rsx! {
-                                                OverviewPanel {
-                                                    snap: snap.clone(),
-                                                    apply_busy: *apply_busy.read(),
-                                                    on_retry_apply: retry_apply,
-                                                    on_open_logs: move |_| open_peer_logs(None),
-                                                    on_navigate: move |to: NavView| navigate(to),
+                                            span { "Tabs" }
+                                            if has_saved_split && !is_tabbed {
+                                                span { class: "w-1.5 h-1.5 rounded-full bg-px-crimson shrink-0" }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                div { class: "w-full px-2 pb-1.5 flex justify-center shrink-0",
+                                    div {
+                                        role: "group",
+                                        "aria-label": "Workspace mode",
+                                        class: "p-0.5 rounded-lg bg-px-canvas/80 border border-px-border flex flex-col gap-0.5 w-9",
+                                        button {
+                                            r#type: "button",
+                                            title: "Simple view",
+                                            "aria-label": "Simple view",
+                                            "aria-pressed": if !is_tabbed { "true" } else { "false" },
+                                            class: if !is_tabbed {
+                                                "h-7 w-full rounded-md bg-px-elevated border border-px-border-strong text-px-ink flex items-center justify-center transition cursor-pointer"
+                                            } else {
+                                                "h-7 w-full rounded-md border border-transparent text-px-muted hover:text-px-ink flex items-center justify-center transition cursor-pointer"
+                                            },
+                                            onclick: move |_| enter_simple_mode(),
+                                            IconSinglePane {}
+                                        }
+                                        button {
+                                            r#type: "button",
+                                            title: if has_saved_split && !is_tabbed {
+                                                "Restore previous tabs & split layout"
+                                            } else {
+                                                "Convert to tabs & split view"
+                                            },
+                                            "aria-label": if has_saved_split && !is_tabbed { "Restore tabs" } else { "Convert to tabs" },
+                                            "aria-pressed": if is_tabbed { "true" } else { "false" },
+                                            class: if is_tabbed {
+                                                "relative h-7 w-full rounded-md bg-px-crimson-soft border border-px-crimson-ring text-px-crimson flex items-center justify-center transition cursor-pointer"
+                                            } else {
+                                                "relative h-7 w-full rounded-md border border-transparent text-px-muted hover:text-px-ink flex items-center justify-center transition cursor-pointer"
+                                            },
+                                            onclick: move |_| {
+                                                if !*tabbed_mode.read() {
+                                                    restore_or_enter_tabs();
+                                                    let v = workspace.read().active_view();
+                                                    sync_url(v);
                                                 }
                                             },
-                                            NavView::Topology => rsx! {
-                                                TopologyPanel {
-                                                    topology: snap.topology.clone(),
-                                                    selected_node: selected_node.read().clone(),
-                                                    on_select: move |id: Option<String>| {
-                                                        if let Some(ref node_id) = id {
-                                                            if let Some(name) = node_id.strip_prefix("peer:") {
-                                                                selected_peer.set(Some(name.to_string()));
-                                                            }
+                                            IconSplitHorizontal {}
+                                            if has_saved_split && !is_tabbed {
+                                                span { class: "absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-px-crimson" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Saved split layouts autocomplete at top of sidebar
+                            SidebarLayoutsAutocomplete {
+                                expanded: is_expanded,
+                                open: is_layouts_open,
+                                layouts: layouts_list.clone(),
+                                active_name: active_layout_name.read().clone(),
+                                on_open_change: move |next_open: bool| {
+                                    if next_open {
+                                        notifications_open.set(false);
+                                        tab_menu_pane.set(None);
+                                        tab_context_menu.set(None);
+                                    }
+                                    layouts_open.set(next_open);
+                                },
+                                on_save: move |raw_name: String| {
+                                    let name = raw_name.trim().to_string();
+                                    if name.is_empty() {
+                                        return;
+                                    }
+                                    let current = if *tabbed_mode.read() {
+                                        workspace.read().clone()
+                                    } else if let Some(prev) = saved_tabbed_workspace.read().clone() {
+                                        prev
+                                    } else {
+                                        workspace.read().clone()
+                                    };
+                                    let mut next = saved_layouts.read().clone();
+                                    if let Some(existing) = next.iter_mut().find(|l| l.name.eq_ignore_ascii_case(&name)) {
+                                        existing.name = name.clone();
+                                        existing.workspace = current;
+                                    } else {
+                                        next.push(SavedLayout { name: name.clone(), workspace: current });
+                                    }
+                                    #[cfg(feature = "web")]
+                                    crate::client::save_saved_layouts(&next);
+                                    saved_layouts.set(next);
+                                    active_layout_name.set(Some(name.clone()));
+                                    layouts_open.set(false);
+                                    push_toast(AlertKind::Success, format!("Saved layout \"{name}\"."));
+                                },
+                                on_load: move |layout: SavedLayout| {
+                                    let loaded_name = layout.name.clone();
+                                    let mut ws = layout.workspace;
+                                    ws.normalize();
+                                    let v = ws.active_view();
+                                    let active_log_filter = ws
+                                        .active_tab()
+                                        .filter(|t| t.view == NavView::Logs)
+                                        .map(|t| t.log_peer_filter.clone());
+                                    saved_tabbed_workspace.set(None);
+                                    workspace.set(ws);
+                                    tabbed_mode.set(true);
+                                    active_layout_name.set(Some(loaded_name));
+                                    layouts_open.set(false);
+                                    sync_url(v);
+                                    if let Some(f) = active_log_filter {
+                                        fetch_logs((!f.is_empty()).then_some(f));
+                                    }
+                                },
+                                on_delete: move |name: String| {
+                                    let mut next = saved_layouts.read().clone();
+                                    next.retain(|l| l.name != name);
+                                    #[cfg(feature = "web")]
+                                    crate::client::save_saved_layouts(&next);
+                                    saved_layouts.set(next);
+                                    if active_layout_name.read().as_deref() == Some(name.as_str()) {
+                                        active_layout_name.set(None);
+                                    }
+                                },
+                            }
+
+                            div { class: if is_expanded { "flex-1 min-h-0 flex flex-col gap-0.5 w-full px-2.5 overflow-y-auto" } else { "flex-1 min-h-0 flex flex-col items-center gap-1.5 w-full px-2 overflow-y-auto" },
+                                for (sec_idx, section) in NavSection::ALL.iter().enumerate() {
+                                    {
+                                        let section_views = NavView::in_section(*section);
+                                        let sec_label = section.label();
+                                        rsx! {
+                                            if sec_idx > 0 && !is_expanded {
+                                                div {
+                                                    key: "div-{sec_idx}",
+                                                    class: "w-6 border-t border-px-border my-0.5 shrink-0",
+                                                }
+                                            }
+                                            if is_expanded {
+                                                div {
+                                                    key: "hdr-{sec_idx}",
+                                                    class: if sec_idx == 0 {
+                                                        "px-label px-2.5 pt-0.5 pb-0.5"
+                                                    } else {
+                                                        "px-label px-2.5 pt-2 pb-0.5"
+                                                    },
+                                                    "{sec_label}"
+                                                }
+                                            }
+                                            for item in section_views {
+                                                {
+                                                    let target = *item;
+                                                    rsx! {
+                                                        RailButton {
+                                                            key: "{target.path()}",
+                                                            label: target.title(),
+                                                            tooltip: Some(nav_tooltip(target)),
+                                                            active: view == target,
+                                                            expanded: is_expanded,
+                                                            draggable: true,
+                                                            onclick: move |ev| handle_nav_click(target, ev),
+                                                            onmousedown: Some(EventHandler::new(move |ev| handle_nav_mousedown(target, ev))),
+                                                            ondragstart: Some(EventHandler::new(move |ev| handle_nav_dragstart(target, ev))),
+                                                            ondragend: Some(EventHandler::new(handle_dragend)),
+                                                            {nav_icon(target)}
                                                         }
-                                                        selected_node.set(id);
-                                                    },
+                                                    }
                                                 }
-                                            },
-                                            NavView::Peers => rsx! {
-                                                PeersPanel {
-                                                    snap: snap.clone(),
-                                                    filter: *peer_filter.read(),
-                                                    selected_peer: selected_peer.read().clone(),
-                                                    on_filter: move |f| peer_filter.set(f),
-                                                    on_select_peer: move |name: String| {
-                                                        selected_peer.set(Some(name.clone()));
-                                                        selected_node.set(Some(format!("peer:{name}")));
-                                                    },
-                                                }
-                                            },
-                                            NavView::Grants => rsx! {
-                                                GrantsPanel { grants: snap.grants.clone() }
-                                            },
-                                            NavView::Networks => rsx! {
-                                                NetworksServicesPanel { snap: snap.clone() }
-                                            },
-                                            NavView::Logs => rsx! {
-                                                LogsPanel {
-                                                    logs: logs.read().clone(),
-                                                    peer_filter: log_peer_filter.read().clone(),
-                                                    on_clear_filter: move |_| open_peer_logs(None),
-                                                }
-                                            },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            div { class: if is_expanded { "flex flex-col gap-1 w-full px-2.5 pt-2" } else { "flex flex-col items-center gap-1.5 w-full px-2 pt-2" },
+                                RailButton {
+                                    label: "Settings",
+                                    tooltip: Some(nav_tooltip(NavView::Settings)),
+                                    active: view == NavView::Settings,
+                                    expanded: is_expanded,
+                                    draggable: true,
+                                    onclick: move |ev| handle_nav_click(NavView::Settings, ev),
+                                    onmousedown: Some(EventHandler::new(move |ev| handle_nav_mousedown(NavView::Settings, ev))),
+                                    ondragstart: Some(EventHandler::new(move |ev| handle_nav_dragstart(NavView::Settings, ev))),
+                                    ondragend: Some(EventHandler::new(handle_dragend)),
+                                    IconSettings {}
+                                }
+                                RailButton {
+                                    label: "Sign out",
+                                    active: false,
+                                    expanded: is_expanded,
+                                    onclick: do_logout,
+                                    IconLogout {}
+                                }
+                            }
+                        }
+
+                        // Workspace + on-demand inspector (right panel on lg+, bottom sheet on <lg)
+                        div { class: "flex-1 min-w-0 min-h-0 flex",
+                            // Mobile single-pane view (< md)
+                            main { class: "md:hidden flex-1 min-w-0 p-3.5 pb-mobile-nav overflow-y-auto",
+                                if let Some(tab) = active_tab_opt.clone() {
+                                    PaneViewBody {
+                                        pane_id: ws_snap.active_pane,
+                                        tab,
+                                        snap: snap_opt.clone(),
+                                        logs_cache: logs_map.clone(),
+                                        logs_loading: is_logs_loading,
+                                        listen_label: listen_label.clone(),
+                                        light_mode: is_light,
+                                        sidebar_expanded: is_expanded,
+                                        sidebar_auto_expand: auto_expand_cfg,
+                                        inspector_open: show_drawer,
+                                        on_open_logs: open_peer_logs,
+                                        on_set_peer_filter: move |(pid, f)| {
+                                            workspace.write().set_peer_filter(pid, f);
                                         },
+                                        on_select_node: move |(pid, node_id): (PaneId, Option<String>)| {
+                                            let opened = node_id.is_some();
+                                            workspace.write().set_selection(pid, node_id);
+                                            inspector_open.set(opened);
+                                        },
+                                        on_open_inspector: move |pid| {
+                                            workspace.write().focus_pane(pid);
+                                            inspector_open.set(true);
+                                        },
+                                        on_clear_log_filter: move |pid| {
+                                            workspace.write().set_log_filter(pid, String::new());
+                                            fetch_logs(None);
+                                        },
+                                        on_refresh_logs: fetch_logs,
+                                        on_set_light_mode: set_light_mode,
+                                        on_set_sidebar_expanded: set_sidebar_expanded,
+                                        on_set_sidebar_auto_expand: set_sidebar_auto_expand,
+                                    }
+                                }
+                            }
+
+                            // Desktop recursive tabbed split-pane workspace (>= md)
+                            div {
+                                class: "hidden md:flex flex-1 min-w-0 min-h-0 overflow-hidden pr-1.5 pb-1.5 bg-px-rail",
+                                div {
+                                    class: "flex-1 min-w-0 min-h-0 flex rounded-md border border-px-border bg-px-canvas overflow-hidden",
+                                    SplitNodeView {
+                                    node: ws_snap.root.clone(),
+                                    active_pane: ws_snap.active_pane,
+                                    tabbed_mode: is_tabbed,
+                                    snap: snap_opt.clone(),
+                                    logs_cache: logs_map.clone(),
+                                    logs_loading: is_logs_loading,
+                                    listen_label: listen_label.clone(),
+                                    light_mode: is_light,
+                                    sidebar_expanded: is_expanded,
+                                    sidebar_auto_expand: auto_expand_cfg,
+                                    inspector_open: show_drawer,
+                                    tab_menu_pane: *tab_menu_pane.read(),
+                                    dragging: *dragging.read(),
+                                    drag_hover: *drag_hover.read(),
+                                    tab_drop_target: *tab_drop_target.read(),
+                                    on_focus_pane: move |pid| {
+                                        workspace.write().focus_pane(pid);
+                                        let v = workspace.read().active_view();
+                                        sync_url(v);
+                                    },
+                                    on_activate_tab: move |(pid, idx)| {
+                                        tab_menu_pane.set(None);
+                                        tab_context_menu.set(None);
+                                        workspace.write().activate_tab(pid, idx);
+                                        let v = workspace.read().active_view();
+                                        sync_url(v);
+                                        if v == NavView::Logs {
+                                            let f = workspace
+                                                .read()
+                                                .active_tab()
+                                                .map(|t| t.log_peer_filter.clone())
+                                                .unwrap_or_default();
+                                            fetch_logs((!f.is_empty()).then_some(f));
+                                        }
+                                    },
+                                    on_close_tab: move |(pid, idx)| {
+                                        tab_menu_pane.set(None);
+                                        tab_context_menu.set(None);
+                                        let exited = workspace.write().close_tab(pid, idx);
+                                        if exited {
+                                            tabbed_mode.set(false);
+                                            saved_tabbed_workspace.set(None);
+                                        }
+                                        let v = workspace.read().active_view();
+                                        sync_url(v);
+                                    },
+                                    on_open_tab_context: move |(pid, idx, x, y)| {
+                                        tab_menu_pane.set(None);
+                                        layouts_open.set(false);
+                                        notifications_open.set(false);
+                                        tab_context_menu.set(Some(TabContextMenu {
+                                            pane_id: pid,
+                                            tab_idx: idx,
+                                            x,
+                                            y,
+                                        }));
+                                    },
+                                    on_toggle_tab_menu: move |pid| {
+                                        tab_context_menu.set(None);
+                                        let next = if *tab_menu_pane.read() == Some(pid) {
+                                            None
+                                        } else {
+                                            Some(pid)
+                                        };
+                                        tab_menu_pane.set(next);
+                                    },
+                                    on_open_tab_in_pane: move |(pid, target)| {
+                                        tab_menu_pane.set(None);
+                                        workspace.write().open_new_tab(pid, target);
+                                        sync_url(target);
+                                        if target == NavView::Logs {
+                                            fetch_logs(None);
+                                        }
+                                    },
+                                    on_split_pane: move |(pid, axis)| {
+                                        tab_menu_pane.set(None);
+                                        workspace.write().split_pane_with(pid, axis, None, false);
+                                    },
+                                    on_start_tab_drag: move |(pid, tid): (PaneId, TabId)| {
+                                        dragging.set(Some(DragPayload::ExistingTab {
+                                            from_pane: pid,
+                                            tab_id: tid,
+                                        }));
+                                        drag_hover.set(None);
+                                        tab_drop_target.set(None);
+                                        tab_menu_pane.set(None);
+                                        tab_context_menu.set(None);
+                                    },
+                                    on_end_drag: move |_| {
+                                        dragging.set(None);
+                                        drag_hover.set(None);
+                                        tab_drop_target.set(None);
+                                    },
+                                    on_hover_zone: move |target| {
+                                        if *drag_hover.read() != target {
+                                            drag_hover.set(target);
+                                        }
+                                        if target.is_some() && tab_drop_target.read().is_some() {
+                                            tab_drop_target.set(None);
+                                        }
+                                    },
+                                    on_drop_zone: move |(pid, zone)| {
+                                        if let Some(payload) = dragging.read().as_ref().copied() {
+                                            if !*tabbed_mode.read() {
+                                                let restored = saved_tabbed_workspace.write().take();
+                                                if let Some(prev) = restored {
+                                                    let target_pid = prev.active_pane;
+                                                    workspace.set(prev);
+                                                    tabbed_mode.set(true);
+                                                    workspace.write().apply_drop(payload, target_pid, zone);
+                                                } else {
+                                                    tabbed_mode.set(true);
+                                                    workspace.write().apply_drop(payload, pid, zone);
+                                                }
+                                            } else {
+                                                workspace.write().apply_drop(payload, pid, zone);
+                                            }
+                                            let v = workspace.read().active_view();
+                                            sync_url(v);
+                                            if v == NavView::Logs {
+                                                let f = workspace
+                                                    .read()
+                                                    .active_tab()
+                                                    .map(|t| t.log_peer_filter.clone())
+                                                    .unwrap_or_default();
+                                                fetch_logs((!f.is_empty()).then_some(f));
+                                            }
+                                        }
+                                        dragging.set(None);
+                                        drag_hover.set(None);
+                                        tab_drop_target.set(None);
+                                    },
+                                    on_hover_tab_drop: move |target| {
+                                        if *tab_drop_target.read() != target {
+                                            tab_drop_target.set(target);
+                                        }
+                                        if target.is_some() && drag_hover.read().is_some() {
+                                            drag_hover.set(None);
+                                        }
+                                    },
+                                    on_drop_tab_at: move |(pid, idx)| {
+                                        if let Some(payload) = dragging.read().as_ref().copied() {
+                                            workspace.write().insert_or_move_tab_at(payload, pid, idx);
+                                            let v = workspace.read().active_view();
+                                            sync_url(v);
+                                            if v == NavView::Logs {
+                                                let f = workspace
+                                                    .read()
+                                                    .active_tab()
+                                                    .map(|t| t.log_peer_filter.clone())
+                                                    .unwrap_or_default();
+                                                fetch_logs((!f.is_empty()).then_some(f));
+                                            }
+                                        }
+                                        dragging.set(None);
+                                        drag_hover.set(None);
+                                        tab_drop_target.set(None);
+                                    },
+                                    on_start_divider_drag: move |(split_id, axis, ratio, coord): (SplitId, SplitAxis, f32, f64)| {
+                                        #[cfg(feature = "web")]
+                                        {
+                                            let vertical = axis == SplitAxis::Vertical;
+                                            if let Some(extent) =
+                                                crate::client::measure_split_extent(split_id, vertical)
+                                            {
+                                                divider_drag.set(Some(DividerDrag {
+                                                    split_id,
+                                                    axis,
+                                                    start_coord: coord,
+                                                    start_ratio: ratio,
+                                                    container_extent: extent,
+                                                }));
+                                            }
+                                        }
+                                        #[cfg(not(feature = "web"))]
+                                        {
+                                            let _ = (split_id, axis, ratio, coord, &mut divider_drag);
+                                        }
+                                    },
+                                    on_reset_divider: move |split_id| {
+                                        workspace.write().set_split_ratio(split_id, 0.5);
+                                    },
+                                    on_open_logs: open_peer_logs,
+                                    on_set_peer_filter: move |(pid, f)| {
+                                        workspace.write().set_peer_filter(pid, f);
+                                    },
+                                    on_select_node: move |(pid, node_id): (PaneId, Option<String>)| {
+                                        let opened = node_id.is_some();
+                                        workspace.write().set_selection(pid, node_id);
+                                        inspector_open.set(opened);
+                                    },
+                                    on_open_inspector: move |pid| {
+                                        workspace.write().focus_pane(pid);
+                                        inspector_open.set(true);
+                                    },
+                                    on_clear_log_filter: move |pid| {
+                                        workspace.write().set_log_filter(pid, String::new());
+                                        fetch_logs(None);
+                                    },
+                                        on_refresh_logs: fetch_logs,
+                                        on_set_light_mode: set_light_mode,
+                                        on_set_sidebar_expanded: set_sidebar_expanded,
+                                        on_set_sidebar_auto_expand: set_sidebar_auto_expand,
                                     }
                                 }
                             }
 
                             if show_drawer {
-                                // nothing to inspect without a peer, and the pages have their own empty states
-                                if let Some(snap) = snap_opt.as_ref().filter(|s| !s.peers.is_empty()) {
+                                if let Some(snap) = snap_opt.as_ref() {
                                     InspectorDrawer {
                                         snap: snap.clone(),
-                                        selected_node: selected_node.read().clone(),
-                                        selected_peer: selected_peer.read().clone(),
+                                        selected_node: active_sel_node,
+                                        selected_peer: active_sel_peer,
+                                        on_close: move |_| {
+                                            inspector_open.set(false);
+                                        },
                                         on_jump_logs: move |peer: String| open_peer_logs(Some(peer)),
                                     }
                                 }
@@ -843,23 +1882,145 @@ pub fn AppShell(
                         }
                     }
 
-                    if *settings_open.read() {
-                        crate::ui::settings::SettingsModal {
-                            auth: status.clone(),
-                            snapshot: snap_opt.clone(),
-                            theme_mode: *theme_mode.read(),
-                            on_theme: move |mode: &'static str| {
-                                theme_mode.set(mode);
-                                #[cfg(feature = "web")]
-                                light_mode.set(crate::client::apply_theme_mode(mode));
-                            },
-                            on_logout: move |e| {
-                                settings_open.set(false);
-                                do_logout(e);
-                            },
-                            on_close: move |_| settings_open.set(false),
+                    // Mobile bottom navigation bar (4 primary tabs + More sheet)
+                    nav {
+                        class: "md:hidden fixed bottom-0 inset-x-0 z-30 bg-px-rail/95 backdrop-blur-md border-t border-px-border pb-safe select-none",
+                        "aria-label": "Mobile navigation",
+                        div { class: "grid grid-cols-5 h-14",
+                            for item in NavView::PRIMARY_MOBILE {
+                                {
+                                    let active = !is_more_open && view == item;
+                                    let tab_cls = if active {
+                                        "text-px-crimson"
+                                    } else {
+                                        "text-px-muted hover:text-px-ink"
+                                    };
+                                    rsx! {
+                                        button {
+                                            key: "mob-{item.path()}",
+                                            r#type: "button",
+                                            "aria-current": if active { "page" } else { "false" },
+                                            class: "relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition cursor-pointer {tab_cls}",
+                                            onclick: move |_| navigate_focus(item),
+                                            if active {
+                                                span { class: "absolute top-0 left-3 right-3 h-0.5 rounded-b bg-px-crimson" }
+                                            }
+                                            {nav_icon(item)}
+                                            span { class: "text-xs font-medium leading-none", "{item.short_title()}" }
+                                        }
+                                    }
+                                }
+                            }
+                            {
+                                let more_active = is_more_open || view.is_in_mobile_more();
+                                let more_cls = if more_active {
+                                    "text-px-crimson"
+                                } else {
+                                    "text-px-muted hover:text-px-ink"
+                                };
+                                rsx! {
+                                    button {
+                                        r#type: "button",
+                                        "aria-expanded": if is_more_open { "true" } else { "false" },
+                                        "aria-haspopup": "dialog",
+                                        class: "relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition cursor-pointer {more_cls}",
+                                        onclick: move |_| {
+                                            inspector_open.set(false);
+                                            notifications_open.set(false);
+                                            more_sheet_open.set(!is_more_open);
+                                        },
+                                        if more_active {
+                                            span { class: "absolute top-0 left-3 right-3 h-0.5 rounded-b bg-px-crimson" }
+                                        }
+                                        span { class: "relative flex items-center justify-center",
+                                            IconMore {}
+                                            if view.is_in_mobile_more() && !is_more_open {
+                                                span { class: "absolute -top-0.5 -right-1.5 w-1.5 h-1.5 rounded-full bg-px-crimson" }
+                                            }
+                                        }
+                                        span { class: "text-xs font-medium leading-none", "More" }
+                                    }
+                                }
+                            }
                         }
                     }
+
+                    // Mobile "More" bottom sheet (Settings replaces theme switcher)
+                    if is_more_open {
+                        MobileMoreSheet {
+                            active_view: view,
+                            listen_label: listen_label.clone(),
+                            rev_text: rev_text.clone(),
+                            on_navigate: navigate_focus,
+                            on_logout: do_logout,
+                            on_close: move |_| more_sheet_open.set(false),
+                        }
+                    }
+
+                    // Right-click tab context menu
+                    if let Some(ctx) = current_ctx_menu {
+                        if let Some(pane) = ws_snap.root.find_pane(ctx.pane_id) {
+                            if let Some(tab) = pane.tabs.get(ctx.tab_idx) {
+                                TabContextMenuPopover {
+                                    x: ctx.x,
+                                    y: ctx.y,
+                                    tab_title: tab.view.short_title(),
+                                    has_other_tabs: pane.tabs.len() > 1,
+                                    has_tabs_right: ctx.tab_idx + 1 < pane.tabs.len(),
+                                    on_duplicate: move |_| {
+                                        tab_context_menu.set(None);
+                                        workspace.write().duplicate_tab_at(ctx.pane_id, ctx.tab_idx);
+                                    },
+                                    on_split_right: move |_| {
+                                        tab_context_menu.set(None);
+                                        workspace.write().split_pane_from_tab(
+                                            ctx.pane_id,
+                                            ctx.tab_idx,
+                                            SplitAxis::Horizontal,
+                                        );
+                                    },
+                                    on_split_down: move |_| {
+                                        tab_context_menu.set(None);
+                                        workspace.write().split_pane_from_tab(
+                                            ctx.pane_id,
+                                            ctx.tab_idx,
+                                            SplitAxis::Vertical,
+                                        );
+                                    },
+                                    on_close_tab: move |_| {
+                                        tab_context_menu.set(None);
+                                        let exited = workspace.write().close_tab(ctx.pane_id, ctx.tab_idx);
+                                        if exited {
+                                            tabbed_mode.set(false);
+                                            saved_tabbed_workspace.set(None);
+                                        }
+                                        let v = workspace.read().active_view();
+                                        sync_url(v);
+                                    },
+                                    on_close_others: move |_| {
+                                        tab_context_menu.set(None);
+                                        workspace.write().close_other_tabs(ctx.pane_id, ctx.tab_idx);
+                                    },
+                                    on_close_right: move |_| {
+                                        tab_context_menu.set(None);
+                                        workspace.write().close_tabs_to_right(ctx.pane_id, ctx.tab_idx);
+                                    },
+                                    on_close_group: move |_| {
+                                        tab_context_menu.set(None);
+                                        let exited = workspace.write().close_pane(ctx.pane_id);
+                                        if exited {
+                                            tabbed_mode.set(false);
+                                            saved_tabbed_workspace.set(None);
+                                        }
+                                        let v = workspace.read().active_view();
+                                        sync_url(v);
+                                    },
+                                    on_dismiss: move |_| tab_context_menu.set(None),
+                                }
+                            }
+                        }
+                    }
+
                     ToastStack {
                         toasts: toasts.read().clone(),
                         on_dismiss: move |id: u64| {
@@ -867,6 +2028,1399 @@ pub fn AppShell(
                         },
                     }
                 }
+            }
+        }
+    }
+}
+
+#[component]
+fn SplitNodeView(
+    node: SplitNode,
+    active_pane: PaneId,
+    tabbed_mode: bool,
+    snap: Option<DashboardSnapshot>,
+    logs_cache: HashMap<String, LogsResponse>,
+    logs_loading: bool,
+    listen_label: String,
+    light_mode: bool,
+    sidebar_expanded: bool,
+    sidebar_auto_expand: SidebarAutoExpandConfig,
+    inspector_open: bool,
+    tab_menu_pane: Option<PaneId>,
+    dragging: Option<DragPayload>,
+    drag_hover: Option<(PaneId, DropZone)>,
+    tab_drop_target: Option<(PaneId, usize)>,
+    on_focus_pane: EventHandler<PaneId>,
+    on_activate_tab: EventHandler<(PaneId, usize)>,
+    on_close_tab: EventHandler<(PaneId, usize)>,
+    on_open_tab_context: EventHandler<(PaneId, usize, f64, f64)>,
+    on_toggle_tab_menu: EventHandler<PaneId>,
+    on_open_tab_in_pane: EventHandler<(PaneId, NavView)>,
+    on_split_pane: EventHandler<(PaneId, SplitAxis)>,
+    on_start_tab_drag: EventHandler<(PaneId, TabId)>,
+    on_end_drag: EventHandler<()>,
+    on_hover_zone: EventHandler<Option<(PaneId, DropZone)>>,
+    on_drop_zone: EventHandler<(PaneId, DropZone)>,
+    on_hover_tab_drop: EventHandler<Option<(PaneId, usize)>>,
+    on_drop_tab_at: EventHandler<(PaneId, usize)>,
+    on_start_divider_drag: EventHandler<(SplitId, SplitAxis, f32, f64)>,
+    on_reset_divider: EventHandler<SplitId>,
+    on_open_logs: EventHandler<Option<String>>,
+    on_set_peer_filter: EventHandler<(PaneId, PeerFilter)>,
+    on_select_node: EventHandler<(PaneId, Option<String>)>,
+    on_open_inspector: EventHandler<PaneId>,
+    on_clear_log_filter: EventHandler<PaneId>,
+    on_refresh_logs: EventHandler<Option<String>>,
+    on_set_light_mode: EventHandler<bool>,
+    on_set_sidebar_expanded: EventHandler<bool>,
+    on_set_sidebar_auto_expand: EventHandler<SidebarAutoExpandConfig>,
+) -> Element {
+    match node {
+        SplitNode::Leaf(pane) => {
+            let pid = pane.id;
+            rsx! {
+                PaneLeafView {
+                    pane,
+                    is_active_pane: active_pane == pid,
+                    tabbed_mode,
+                    snap,
+                    logs_cache,
+                    logs_loading,
+                    listen_label,
+                    light_mode,
+                    sidebar_expanded,
+                    sidebar_auto_expand,
+                    inspector_open: inspector_open && active_pane == pid,
+                    tab_menu_open: tab_menu_pane == Some(pid),
+                    dragging,
+                    drag_hover,
+                    tab_drop_target,
+                    on_focus_pane,
+                    on_activate_tab,
+                    on_close_tab,
+                    on_open_tab_context,
+                    on_toggle_tab_menu,
+                    on_open_tab_in_pane,
+                    on_split_pane,
+                    on_start_tab_drag,
+                    on_end_drag,
+                    on_hover_zone,
+                    on_drop_zone,
+                    on_hover_tab_drop,
+                    on_drop_tab_at,
+                    on_open_logs,
+                    on_set_peer_filter,
+                    on_select_node,
+                    on_open_inspector,
+                    on_clear_log_filter,
+                    on_refresh_logs,
+                    on_set_light_mode,
+                    on_set_sidebar_expanded,
+                    on_set_sidebar_auto_expand,
+                }
+            }
+        }
+        SplitNode::Split {
+            id,
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let container_cls = match axis {
+                SplitAxis::Horizontal => "flex-1 min-w-0 min-h-0 flex flex-row",
+                SplitAxis::Vertical => "flex-1 min-w-0 min-h-0 flex flex-col",
+            };
+            let divider_cls = match axis {
+                SplitAxis::Horizontal => {
+                    "group relative w-px shrink-0 bg-px-border cursor-col-resize select-none"
+                }
+                SplitAxis::Vertical => {
+                    "group relative h-px shrink-0 bg-px-border cursor-row-resize select-none"
+                }
+            };
+            let hit_cls = match axis {
+                SplitAxis::Horizontal => {
+                    "absolute inset-y-0 -left-1 -right-1 z-10 flex items-center justify-center"
+                }
+                SplitAxis::Vertical => {
+                    "absolute inset-x-0 -top-1 -bottom-1 z-10 flex items-center justify-center"
+                }
+            };
+            let handle_cls = match axis {
+                SplitAxis::Horizontal => {
+                    "w-[2px] h-full bg-transparent group-hover:bg-px-crimson transition-colors"
+                }
+                SplitAxis::Vertical => {
+                    "h-[2px] w-full bg-transparent group-hover:bg-px-crimson transition-colors"
+                }
+            };
+            let first_style = format!("flex: {:.4} 1 0%;", ratio);
+            let second_style = format!("flex: {:.4} 1 0%;", 1.0 - ratio);
+
+            rsx! {
+                div {
+                    class: "{container_cls}",
+                    "data-split-id": "{id}",
+                    div { class: "min-w-0 min-h-0 flex overflow-hidden", style: "{first_style}",
+                        SplitNodeView {
+                            node: *first,
+                            active_pane,
+                            tabbed_mode,
+                            snap: snap.clone(),
+                            logs_cache: logs_cache.clone(),
+                            logs_loading,
+                            listen_label: listen_label.clone(),
+                            light_mode,
+                            sidebar_expanded,
+                            sidebar_auto_expand,
+                            inspector_open,
+                            tab_menu_pane,
+                            dragging,
+                            drag_hover,
+                            tab_drop_target,
+                            on_focus_pane,
+                            on_activate_tab,
+                            on_close_tab,
+                            on_open_tab_context,
+                            on_toggle_tab_menu,
+                            on_open_tab_in_pane,
+                            on_split_pane,
+                            on_start_tab_drag,
+                            on_end_drag,
+                            on_hover_zone,
+                            on_drop_zone,
+                            on_hover_tab_drop,
+                            on_drop_tab_at,
+                            on_start_divider_drag,
+                            on_reset_divider,
+                            on_open_logs,
+                            on_set_peer_filter,
+                            on_select_node,
+                            on_open_inspector,
+                            on_clear_log_filter,
+                            on_refresh_logs,
+                            on_set_light_mode,
+                            on_set_sidebar_expanded,
+                            on_set_sidebar_auto_expand,
+                        }
+                    }
+
+                    div {
+                        role: "separator",
+                        "aria-orientation": if axis == SplitAxis::Horizontal { "vertical" } else { "horizontal" },
+                        title: "Drag to resize · Double-click to reset",
+                        class: "{divider_cls}",
+                        onmousedown: move |ev: MouseEvent| {
+                            ev.prevent_default();
+                            let coords = ev.client_coordinates();
+                            let coord = match axis {
+                                SplitAxis::Horizontal => coords.x,
+                                SplitAxis::Vertical => coords.y,
+                            };
+                            on_start_divider_drag.call((id, axis, ratio, coord));
+                        },
+                        ondoubleclick: move |_| on_reset_divider.call(id),
+                        span { class: "{hit_cls}",
+                            span { class: "{handle_cls}" }
+                        }
+                    }
+
+                    div { class: "min-w-0 min-h-0 flex overflow-hidden", style: "{second_style}",
+                        SplitNodeView {
+                            node: *second,
+                            active_pane,
+                            tabbed_mode,
+                            snap,
+                            logs_cache,
+                            logs_loading,
+                            listen_label,
+                            light_mode,
+                            sidebar_expanded,
+                            sidebar_auto_expand,
+                            inspector_open,
+                            tab_menu_pane,
+                            dragging,
+                            drag_hover,
+                            tab_drop_target,
+                            on_focus_pane,
+                            on_activate_tab,
+                            on_close_tab,
+                            on_open_tab_context,
+                            on_toggle_tab_menu,
+                            on_open_tab_in_pane,
+                            on_split_pane,
+                            on_start_tab_drag,
+                            on_end_drag,
+                            on_hover_zone,
+                            on_drop_zone,
+                            on_hover_tab_drop,
+                            on_drop_tab_at,
+                            on_start_divider_drag,
+                            on_reset_divider,
+                            on_open_logs,
+                            on_set_peer_filter,
+                            on_select_node,
+                            on_open_inspector,
+                            on_clear_log_filter,
+                            on_refresh_logs,
+                            on_set_light_mode,
+                            on_set_sidebar_expanded,
+                            on_set_sidebar_auto_expand,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn PaneLeafView(
+    pane: PaneGroup,
+    is_active_pane: bool,
+    tabbed_mode: bool,
+    snap: Option<DashboardSnapshot>,
+    logs_cache: HashMap<String, LogsResponse>,
+    logs_loading: bool,
+    listen_label: String,
+    light_mode: bool,
+    sidebar_expanded: bool,
+    sidebar_auto_expand: SidebarAutoExpandConfig,
+    inspector_open: bool,
+    tab_menu_open: bool,
+    dragging: Option<DragPayload>,
+    drag_hover: Option<(PaneId, DropZone)>,
+    tab_drop_target: Option<(PaneId, usize)>,
+    on_focus_pane: EventHandler<PaneId>,
+    on_activate_tab: EventHandler<(PaneId, usize)>,
+    on_close_tab: EventHandler<(PaneId, usize)>,
+    on_open_tab_context: EventHandler<(PaneId, usize, f64, f64)>,
+    on_toggle_tab_menu: EventHandler<PaneId>,
+    on_open_tab_in_pane: EventHandler<(PaneId, NavView)>,
+    on_split_pane: EventHandler<(PaneId, SplitAxis)>,
+    on_start_tab_drag: EventHandler<(PaneId, TabId)>,
+    on_end_drag: EventHandler<()>,
+    on_hover_zone: EventHandler<Option<(PaneId, DropZone)>>,
+    on_drop_zone: EventHandler<(PaneId, DropZone)>,
+    on_hover_tab_drop: EventHandler<Option<(PaneId, usize)>>,
+    on_drop_tab_at: EventHandler<(PaneId, usize)>,
+    on_open_logs: EventHandler<Option<String>>,
+    on_set_peer_filter: EventHandler<(PaneId, PeerFilter)>,
+    on_select_node: EventHandler<(PaneId, Option<String>)>,
+    on_open_inspector: EventHandler<PaneId>,
+    on_clear_log_filter: EventHandler<PaneId>,
+    on_refresh_logs: EventHandler<Option<String>>,
+    on_set_light_mode: EventHandler<bool>,
+    on_set_sidebar_expanded: EventHandler<bool>,
+    on_set_sidebar_auto_expand: EventHandler<SidebarAutoExpandConfig>,
+) -> Element {
+    let pane_id = pane.id;
+    let active_tab = pane.active().cloned();
+    let active_view = active_tab
+        .as_ref()
+        .map(|t| t.view)
+        .unwrap_or(NavView::Overview);
+    let hover_zone = drag_hover.and_then(|(pid, z)| (pid == pane_id).then_some(z));
+
+    let pane_cls = "relative flex-1 min-w-0 min-h-0 flex flex-col bg-px-canvas overflow-hidden";
+    let tab_bar_bg = if is_active_pane {
+        "bg-px-surface/90"
+    } else {
+        "bg-px-surface/50"
+    };
+
+    rsx! {
+        div {
+            class: "{pane_cls}",
+            onmouseenter: move |_| {
+                if tabbed_mode && !is_active_pane && dragging.is_none() {
+                    on_focus_pane.call(pane_id);
+                }
+            },
+            onmousedown: move |_| {
+                if !is_active_pane {
+                    on_focus_pane.call(pane_id);
+                }
+            },
+            // Per-pane rounded-rectangle tab bar (only visible in tabbed / split mode)
+            if tabbed_mode {
+                {
+                    let same_pane_drag_idx = match dragging {
+                        Some(DragPayload::ExistingTab { from_pane, tab_id })
+                            if from_pane == pane_id =>
+                        {
+                            pane.tabs.iter().position(|t| t.id == tab_id)
+                        }
+                        _ => None,
+                    };
+                    let slot_noop = |slot: usize| -> bool {
+                        same_pane_drag_idx.is_some_and(|fi| slot == fi || slot == fi + 1)
+                    };
+                    let end_idx = pane.tabs.len();
+                    let start_noop = slot_noop(0);
+                    let end_noop = slot_noop(end_idx);
+                    let is_drop_start = tab_drop_target == Some((pane_id, 0)) && !start_noop;
+                    let is_drop_end = tab_drop_target == Some((pane_id, end_idx)) && !end_noop;
+
+                    rsx! {
+                        div {
+                            class: "h-9 pr-1.5 {tab_bar_bg} border-b border-px-border flex items-center justify-between gap-1.5 shrink-0 select-none transition-colors",
+                            role: "tablist",
+                            "aria-label": "Pane tabs",
+                            div { class: "flex-1 h-full flex items-center min-w-0 overflow-x-auto",
+                                // Leading drop slot for position 0 (always visible, never clipped)
+                                div {
+                                    class: "w-1.5 h-full shrink-0 flex items-center justify-center",
+                                    ondragover: move |ev: DragEvent| {
+                                        ev.prevent_default();
+                                        ev.stop_propagation();
+                                        let target = (!start_noop).then_some((pane_id, 0));
+                                        on_hover_tab_drop.call(target);
+                                    },
+                                    ondrop: move |ev: DragEvent| {
+                                        ev.prevent_default();
+                                        ev.stop_propagation();
+                                        on_drop_tab_at.call((pane_id, 0));
+                                    },
+                                    if is_drop_start {
+                                        span { class: "pointer-events-none w-[2px] h-4 rounded-full bg-px-crimson" }
+                                    }
+                                }
+
+                                for (idx, tab) in pane.tabs.iter().enumerate() {
+                                    {
+                                        let is_tab_active = idx == pane.active_tab;
+                                        let tid = tab.id;
+                                        let view = tab.view;
+                                        let filter_badge = tab.filter_badge();
+                                        let hover_slot = match same_pane_drag_idx {
+                                            Some(fi) if fi == idx => None,
+                                            Some(fi) if fi < idx => Some(idx + 1),
+                                            _ => Some(idx),
+                                        };
+                                        let gap_noop = slot_noop(idx);
+                                        let show_gap_indicator = idx > 0
+                                            && tab_drop_target == Some((pane_id, idx))
+                                            && !gap_noop;
+                                        let tab_cls = if is_tab_active && is_active_pane {
+                                            "bg-px-crimson-soft text-px-ink border-px-crimson-ring"
+                                        } else if is_tab_active {
+                                            "bg-px-elevated text-px-ink-2 border-px-border-strong"
+                                        } else {
+                                            "bg-px-canvas/70 text-px-muted border-px-border hover:bg-px-hover hover:text-px-ink"
+                                        };
+                                        rsx! {
+                                            div {
+                                                key: "tab-{tid}",
+                                                class: "h-full flex items-center shrink-0",
+                                                if idx > 0 {
+                                                    div {
+                                                        class: "w-1 h-full shrink-0 flex items-center justify-center",
+                                                        ondragover: move |ev: DragEvent| {
+                                                            ev.prevent_default();
+                                                            ev.stop_propagation();
+                                                            let target = (!gap_noop).then_some((pane_id, idx));
+                                                            on_hover_tab_drop.call(target);
+                                                        },
+                                                        ondrop: move |ev: DragEvent| {
+                                                            ev.prevent_default();
+                                                            ev.stop_propagation();
+                                                            on_drop_tab_at.call((pane_id, idx));
+                                                        },
+                                                        if show_gap_indicator {
+                                                            span { class: "pointer-events-none w-[2px] h-4 rounded-full bg-px-crimson" }
+                                                        }
+                                                    }
+                                                }
+                                                {
+                                                    let tab_tooltip = match filter_badge.as_deref() {
+                                                        Some(b) => format!("{} ({b})", view.title()),
+                                                        None => view.title().to_string(),
+                                                    };
+                                                    rsx! {
+                                                        div {
+                                                            role: "tab",
+                                                            title: "{tab_tooltip}",
+                                                            "aria-selected": if is_tab_active { "true" } else { "false" },
+                                                            draggable: true,
+                                                            class: "relative group w-44 h-[26px] pl-2 pr-1.5 rounded border flex items-center gap-1.5 text-xs font-medium cursor-pointer shrink-0 transition {tab_cls}",
+                                                            onclick: move |_| on_activate_tab.call((pane_id, idx)),
+                                                            oncontextmenu: move |ev: MouseEvent| {
+                                                                ev.prevent_default();
+                                                                ev.stop_propagation();
+                                                                let c = ev.client_coordinates();
+                                                                on_open_tab_context.call((pane_id, idx, c.x, c.y));
+                                                            },
+                                                            onmousedown: move |ev: MouseEvent| {
+                                                                if ev.trigger_button() == Some(MouseButton::Auxiliary) {
+                                                                    ev.prevent_default();
+                                                                    on_close_tab.call((pane_id, idx));
+                                                                }
+                                                            },
+                                                            ondragstart: move |ev: DragEvent| {
+                                                                let _ = ev.data_transfer().set_data("text/plain", view.path());
+                                                                on_start_tab_drag.call((pane_id, tid));
+                                                            },
+                                                            ondragover: move |ev: DragEvent| {
+                                                                ev.prevent_default();
+                                                                ev.stop_propagation();
+                                                                on_hover_tab_drop.call(hover_slot.map(|s| (pane_id, s)));
+                                                            },
+                                                            ondrop: move |ev: DragEvent| {
+                                                                ev.prevent_default();
+                                                                ev.stop_propagation();
+                                                                if let Some(slot) = hover_slot {
+                                                                    on_drop_tab_at.call((pane_id, slot));
+                                                                } else {
+                                                                    on_end_drag.call(());
+                                                                }
+                                                            },
+                                                            ondragend: move |_| on_end_drag.call(()),
+                                                            span { class: if is_tab_active && is_active_pane { "text-px-crimson scale-90 flex shrink-0" } else { "text-px-muted scale-90 flex shrink-0" },
+                                                                {nav_icon(view)}
+                                                            }
+                                                            div { class: "flex-1 min-w-0 flex items-center gap-1.5 overflow-hidden",
+                                                                span { class: "truncate", "{view.short_title()}" }
+                                                                if let Some(badge) = filter_badge {
+                                                                    span { class: "text-xs tabular-mono px-1 rounded bg-px-canvas/80 border border-px-border text-px-ink-2 truncate max-w-[68px] shrink",
+                                                                        "{badge}"
+                                                                    }
+                                                                }
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                title: "Close tab",
+                                                                "aria-label": "Close {view.title()} tab",
+                                                                class: "w-4 h-4 rounded text-px-muted hover:text-px-ink hover:bg-px-hover inline-flex items-center justify-center shrink-0 cursor-pointer",
+                                                                onclick: move |ev: MouseEvent| {
+                                                                    ev.stop_propagation();
+                                                                    on_close_tab.call((pane_id, idx));
+                                                                },
+                                                                IconClose {}
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Trailing drop slot for the end of the tab strip
+                                div {
+                                    class: "flex-1 min-w-[16px] h-full pl-1 shrink-0 flex items-center",
+                                    ondragover: move |ev: DragEvent| {
+                                        ev.prevent_default();
+                                        ev.stop_propagation();
+                                        let target = (!end_noop).then_some((pane_id, end_idx));
+                                        on_hover_tab_drop.call(target);
+                                    },
+                                    ondrop: move |ev: DragEvent| {
+                                        ev.prevent_default();
+                                        ev.stop_propagation();
+                                        on_drop_tab_at.call((pane_id, end_idx));
+                                    },
+                                    if is_drop_end {
+                                        span { class: "pointer-events-none w-[2px] h-4 rounded-full bg-px-crimson" }
+                                    }
+                                }
+                            }
+
+                            // Pane actions: + New/Duplicate tab, Split Right, Split Down
+                            div { class: "relative flex items-center gap-0.5 shrink-0",
+                                button {
+                                    r#type: "button",
+                                    title: "Open or duplicate tab in this pane",
+                                    "aria-label": "Open new tab",
+                                    "aria-expanded": if tab_menu_open { "true" } else { "false" },
+                                    class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                                    onclick: move |ev: MouseEvent| {
+                                        ev.stop_propagation();
+                                        on_toggle_tab_menu.call(pane_id);
+                                    },
+                                    IconPlus {}
+                                }
+                                button {
+                                    r#type: "button",
+                                    title: "Split right",
+                                    "aria-label": "Split pane right",
+                                    class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                                    onclick: move |ev: MouseEvent| {
+                                        ev.stop_propagation();
+                                        on_split_pane.call((pane_id, SplitAxis::Horizontal));
+                                    },
+                                    IconSplitHorizontal {}
+                                }
+                                button {
+                                    r#type: "button",
+                                    title: "Split down",
+                                    "aria-label": "Split pane down",
+                                    class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                                    onclick: move |ev: MouseEvent| {
+                                        ev.stop_propagation();
+                                        on_split_pane.call((pane_id, SplitAxis::Vertical));
+                                    },
+                                    IconSplitVertical {}
+                                }
+
+                                if tab_menu_open {
+                                    div {
+                                        class: "fixed inset-0 z-20",
+                                        onclick: move |ev: MouseEvent| {
+                                            ev.stop_propagation();
+                                            on_toggle_tab_menu.call(pane_id);
+                                        },
+                                    }
+                                    div {
+                                        class: "absolute right-0 top-full mt-1 z-30 w-52 px-panel shadow-2xl p-1.5 space-y-0.5",
+                                        onclick: move |ev: MouseEvent| ev.stop_propagation(),
+                                        button {
+                                            r#type: "button",
+                                            class: "w-full px-2.5 py-1.5 rounded-lg text-xs font-medium text-px-ink bg-px-crimson-soft border border-px-crimson-ring hover:brightness-110 flex items-center gap-2 transition cursor-pointer",
+                                            onclick: move |_| on_open_tab_in_pane.call((pane_id, active_view)),
+                                            IconPlus {}
+                                            span { class: "truncate", "Duplicate {active_view.short_title()}" }
+                                        }
+                                        div { class: "border-t border-px-border my-1" }
+                                        for item in NavView::ALL {
+                                            button {
+                                                key: "newtab-{item.path()}",
+                                                r#type: "button",
+                                                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink-2 hover:text-px-ink hover:bg-px-hover flex items-center gap-2 transition cursor-pointer",
+                                                onclick: move |_| on_open_tab_in_pane.call((pane_id, item)),
+                                                span { class: "text-px-muted scale-90 flex", {nav_icon(item)} }
+                                                span { class: "truncate", "{item.title()}" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pane content
+            div { class: "relative flex-1 min-h-0 flex flex-col overflow-hidden",
+                main { class: "flex-1 min-w-0 p-5 overflow-y-auto",
+                    if let Some(tab) = active_tab {
+                        PaneViewBody {
+                            pane_id,
+                            tab,
+                            snap,
+                            logs_cache,
+                            logs_loading,
+                            listen_label,
+                            light_mode,
+                            sidebar_expanded,
+                            sidebar_auto_expand,
+                            inspector_open,
+                            on_open_logs,
+                            on_set_peer_filter,
+                            on_select_node,
+                            on_open_inspector,
+                            on_clear_log_filter,
+                            on_refresh_logs,
+                            on_set_light_mode,
+                            on_set_sidebar_expanded,
+                            on_set_sidebar_auto_expand,
+                        }
+                    }
+                }
+
+                // Drag-and-drop split placement overlay (Zed / VS Code style)
+                if dragging.is_some() {
+                    PaneDropOverlay {
+                        pane_id,
+                        hover_zone,
+                        on_hover_zone,
+                        on_drop_zone,
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn PaneDropOverlay(
+    pane_id: PaneId,
+    hover_zone: Option<DropZone>,
+    on_hover_zone: EventHandler<Option<(PaneId, DropZone)>>,
+    on_drop_zone: EventHandler<(PaneId, DropZone)>,
+) -> Element {
+    let preview_cls = match hover_zone {
+        Some(DropZone::Left) => Some(("inset-y-1 left-1 w-1/2", "Split Left")),
+        Some(DropZone::Right) => Some(("inset-y-1 right-1 w-1/2", "Split Right")),
+        Some(DropZone::Top) => Some(("inset-x-1 top-1 h-1/2", "Split Top")),
+        Some(DropZone::Bottom) => Some(("inset-x-1 bottom-1 h-1/2", "Split Bottom")),
+        Some(DropZone::Center) => Some(("inset-1", "Open Tab Here")),
+        None => None,
+    };
+
+    rsx! {
+        div { class: "absolute inset-0 z-20",
+            if let Some((pos_cls, label)) = preview_cls {
+                div { class: "pointer-events-none absolute {pos_cls} rounded-md bg-px-crimson-soft border-2 border-px-crimson flex items-center justify-center transition-all duration-75",
+                    span { class: "px-3 py-1 rounded-full bg-px-surface/95 border border-px-crimson-ring text-xs font-semibold text-px-ink shadow-lg",
+                        "{label}"
+                    }
+                }
+            }
+
+            // 5 hit regions: Top, Bottom, Left, Right, Center
+            div {
+                class: "absolute inset-x-0 top-0 h-[22%]",
+                ondragover: move |ev: DragEvent| {
+                    ev.prevent_default();
+                    on_hover_zone.call(Some((pane_id, DropZone::Top)));
+                },
+                ondrop: move |ev: DragEvent| {
+                    ev.prevent_default();
+                    on_drop_zone.call((pane_id, DropZone::Top));
+                },
+            }
+            div {
+                class: "absolute inset-x-0 bottom-0 h-[22%]",
+                ondragover: move |ev: DragEvent| {
+                    ev.prevent_default();
+                    on_hover_zone.call(Some((pane_id, DropZone::Bottom)));
+                },
+                ondrop: move |ev: DragEvent| {
+                    ev.prevent_default();
+                    on_drop_zone.call((pane_id, DropZone::Bottom));
+                },
+            }
+            div {
+                class: "absolute inset-y-[22%] left-0 w-[26%]",
+                ondragover: move |ev: DragEvent| {
+                    ev.prevent_default();
+                    on_hover_zone.call(Some((pane_id, DropZone::Left)));
+                },
+                ondrop: move |ev: DragEvent| {
+                    ev.prevent_default();
+                    on_drop_zone.call((pane_id, DropZone::Left));
+                },
+            }
+            div {
+                class: "absolute inset-y-[22%] right-0 w-[26%]",
+                ondragover: move |ev: DragEvent| {
+                    ev.prevent_default();
+                    on_hover_zone.call(Some((pane_id, DropZone::Right)));
+                },
+                ondrop: move |ev: DragEvent| {
+                    ev.prevent_default();
+                    on_drop_zone.call((pane_id, DropZone::Right));
+                },
+            }
+            div {
+                class: "absolute inset-y-[22%] inset-x-[26%]",
+                ondragover: move |ev: DragEvent| {
+                    ev.prevent_default();
+                    on_hover_zone.call(Some((pane_id, DropZone::Center)));
+                },
+                ondrop: move |ev: DragEvent| {
+                    ev.prevent_default();
+                    on_drop_zone.call((pane_id, DropZone::Center));
+                },
+            }
+        }
+    }
+}
+
+#[component]
+fn PaneViewBody(
+    pane_id: PaneId,
+    tab: TabInstance,
+    snap: Option<DashboardSnapshot>,
+    logs_cache: HashMap<String, LogsResponse>,
+    logs_loading: bool,
+    listen_label: String,
+    light_mode: bool,
+    sidebar_expanded: bool,
+    sidebar_auto_expand: SidebarAutoExpandConfig,
+    inspector_open: bool,
+    on_open_logs: EventHandler<Option<String>>,
+    on_set_peer_filter: EventHandler<(PaneId, PeerFilter)>,
+    on_select_node: EventHandler<(PaneId, Option<String>)>,
+    on_open_inspector: EventHandler<PaneId>,
+    on_clear_log_filter: EventHandler<PaneId>,
+    on_refresh_logs: EventHandler<Option<String>>,
+    on_set_light_mode: EventHandler<bool>,
+    on_set_sidebar_expanded: EventHandler<bool>,
+    on_set_sidebar_auto_expand: EventHandler<SidebarAutoExpandConfig>,
+) -> Element {
+    let Some(snap) = snap else {
+        return rsx! {
+            div { class: "text-sm text-px-ink-2 py-8", "Waiting for gateway snapshot…" }
+        };
+    };
+
+    match tab.view {
+        NavView::Overview => rsx! {
+            OverviewPanel {
+                snap,
+                on_open_logs: move |_| on_open_logs.call(None),
+            }
+        },
+        NavView::Topology => rsx! {
+            TopologyPanel {
+                topology: snap.topology.clone(),
+                selected_node: tab.selected_node.clone(),
+                inspector_open,
+                on_select: move |id| on_select_node.call((pane_id, id)),
+                on_open_inspector: move |_| on_open_inspector.call(pane_id),
+            }
+        },
+        NavView::Peers => rsx! {
+            PeersPanel {
+                snap,
+                filter: tab.peer_filter,
+                selected_peer: tab.selected_peer.clone(),
+                on_filter: move |f| on_set_peer_filter.call((pane_id, f)),
+                on_select_peer: move |name: String| {
+                    on_select_node.call((pane_id, Some(format!("peer:{name}"))));
+                },
+            }
+        },
+        NavView::Grants => rsx! {
+            GrantsPanel { grants: snap.grants.clone() }
+        },
+        NavView::Networks => rsx! {
+            NetworksServicesPanel { snap }
+        },
+        NavView::Logs => {
+            let logs = logs_cache.get(&tab.log_peer_filter).cloned();
+            let refresh_peer =
+                (!tab.log_peer_filter.is_empty()).then(|| tab.log_peer_filter.clone());
+            rsx! {
+                LogsPanel {
+                    logs,
+                    peer_filter: tab.log_peer_filter.clone(),
+                    refreshing: logs_loading,
+                    on_clear_filter: move |_| on_clear_log_filter.call(pane_id),
+                    on_refresh: move |_| on_refresh_logs.call(refresh_peer.clone()),
+                }
+            }
+        }
+        NavView::Settings => rsx! {
+            SettingsPanel {
+                snap,
+                listen_label,
+                light_mode,
+                sidebar_expanded,
+                sidebar_auto_expand,
+                on_set_light_mode,
+                on_set_sidebar_expanded,
+                on_set_sidebar_auto_expand,
+            }
+        },
+    }
+}
+
+#[component]
+fn NotificationPopover(
+    items: Vec<NotificationItem>,
+    apply_busy: bool,
+    on_retry_apply: EventHandler<()>,
+    on_dismiss_error: EventHandler<()>,
+    on_close: EventHandler<()>,
+) -> Element {
+    let err_count = items
+        .iter()
+        .filter(|i| i.severity == NotificationSeverity::Error)
+        .count();
+    let warn_count = items
+        .iter()
+        .filter(|i| i.severity == NotificationSeverity::Warning)
+        .count();
+    let info_count = items
+        .iter()
+        .filter(|i| i.severity == NotificationSeverity::Info)
+        .count();
+
+    rsx! {
+        // Backdrop (translucent sheet backdrop on mobile, invisible click-away on desktop)
+        div {
+            class: "fixed inset-0 z-40 bg-black/50 sm:bg-transparent",
+            onclick: move |_| on_close.call(()),
+        }
+        div {
+            role: "dialog",
+            "aria-label": "Notifications",
+            class: "fixed inset-x-0 bottom-0 z-50 sm:absolute sm:inset-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-96 max-h-[80dvh] sm:max-h-[480px] rounded-t-2xl sm:rounded-xl bg-px-surface border-t sm:border border-px-border shadow-2xl flex flex-col overflow-hidden pb-safe sm:pb-0",
+            onclick: move |e| e.stop_propagation(),
+            div { class: "sm:hidden flex justify-center pt-2.5 pb-0.5 shrink-0",
+                span { class: "w-9 h-1 rounded-full bg-px-border-strong" }
+            }
+            div { class: "px-4 py-3 border-b border-px-border flex items-center justify-between gap-2 shrink-0",
+                div { class: "flex items-center gap-2 min-w-0",
+                    span { class: "text-sm font-semibold text-px-ink", "Notifications" }
+                    if err_count > 0 {
+                        span { class: "px-pill px-pill-accent", "{err_count} error" }
+                    }
+                    if warn_count > 0 {
+                        span { class: "px-pill bg-px-amber-soft text-px-amber", "{warn_count} warning" }
+                    }
+                    if info_count > 0 {
+                        span { class: "px-pill bg-px-ts-soft text-px-ts", "{info_count} info" }
+                    }
+                }
+                button {
+                    r#type: "button",
+                    "aria-label": "Close notifications",
+                    class: "min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 -mr-1.5 sm:mr-0 p-1.5 sm:p-1 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center cursor-pointer",
+                    onclick: move |_| on_close.call(()),
+                    IconClose {}
+                }
+            }
+
+            div { class: "p-3 overflow-y-auto overscroll-contain space-y-2",
+                if items.is_empty() {
+                    div { class: "py-6 text-center space-y-1",
+                        div { class: "text-xs font-medium text-px-ink", "All clear" }
+                        div { class: "text-xs text-px-muted", "No active errors, warnings, or notices." }
+                    }
+                } else {
+                    for item in items {
+                        {
+                            let (dot_cls, box_cls, title_cls) = match item.severity {
+                                NotificationSeverity::Error => (
+                                    "bg-px-crimson",
+                                    "bg-px-crimson-soft border-px-crimson-ring",
+                                    "text-px-crimson",
+                                ),
+                                NotificationSeverity::Warning => (
+                                    "bg-px-amber",
+                                    "bg-px-amber-soft border-px-border",
+                                    "text-px-amber",
+                                ),
+                                NotificationSeverity::Info => (
+                                    "bg-px-ts",
+                                    "bg-px-ts-soft border-px-border",
+                                    "text-px-ts",
+                                ),
+                            };
+                            let is_api_err = item.id == "api-error";
+                            rsx! {
+                                div {
+                                    key: "{item.id}",
+                                    class: "p-3 rounded-lg border text-xs space-y-2 {box_cls}",
+                                    div { class: "flex items-start justify-between gap-2",
+                                        div { class: "flex items-start gap-2 min-w-0",
+                                            span { class: "w-2 h-2 rounded-full mt-1 shrink-0 {dot_cls}" }
+                                            div { class: "min-w-0 space-y-0.5",
+                                                div { class: "font-semibold {title_cls}", "{item.title}" }
+                                                div { class: "text-px-ink break-words", "{item.detail}" }
+                                            }
+                                        }
+                                        if is_api_err {
+                                            button {
+                                                r#type: "button",
+                                                "aria-label": "Dismiss error",
+                                                class: "text-px-muted hover:text-px-ink cursor-pointer shrink-0",
+                                                onclick: move |_| on_dismiss_error.call(()),
+                                                IconClose {}
+                                            }
+                                        }
+                                    }
+                                    if item.action_retry_apply {
+                                        div { class: "pt-0.5",
+                                            ActionButton {
+                                                label: "Retry Apply".to_string(),
+                                                variant: ButtonVariant::Primary,
+                                                busy: apply_busy,
+                                                onclick: move |_| on_retry_apply.call(()),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn MobileMoreSheet(
+    active_view: NavView,
+    listen_label: String,
+    rev_text: String,
+    on_navigate: EventHandler<NavView>,
+    on_logout: EventHandler<MouseEvent>,
+    on_close: EventHandler<()>,
+) -> Element {
+    rsx! {
+        div {
+            class: "md:hidden fixed inset-0 z-40 flex flex-col justify-end bg-black/60 backdrop-blur-[2px]",
+            role: "dialog",
+            "aria-modal": "true",
+            "aria-label": "More navigation and settings",
+            onclick: move |_| on_close.call(()),
+            div {
+                class: "w-full max-h-[85dvh] rounded-t-2xl bg-px-surface border-t border-px-border shadow-2xl flex flex-col overflow-hidden pb-safe",
+                onclick: move |e| e.stop_propagation(),
+                div { class: "flex justify-center pt-2.5 pb-0.5 shrink-0",
+                    span { class: "w-9 h-1 rounded-full bg-px-border-strong" }
+                }
+                div { class: "px-4 py-2.5 border-b border-px-border flex items-center justify-between gap-2 shrink-0",
+                    div {
+                        div { class: "text-sm font-semibold text-px-ink", "More" }
+                        div { class: "text-xs tabular-mono text-px-muted", "{rev_text} · {listen_label}" }
+                    }
+                    button {
+                        r#type: "button",
+                        "aria-label": "Close menu",
+                        class: "min-w-[44px] min-h-[44px] -mr-2 rounded-lg text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center cursor-pointer",
+                        onclick: move |_| on_close.call(()),
+                        IconClose {}
+                    }
+                }
+                div { class: "p-3 overflow-y-auto overscroll-contain space-y-1.5",
+                    div { class: "px-label px-2 pt-1", "Views" }
+                    for item in NavView::MORE_MOBILE {
+                        {
+                            let active = active_view == item;
+                            let row_cls = if active {
+                                "bg-px-crimson-soft border-px-crimson-ring text-px-ink"
+                            } else {
+                                "bg-px-elevated border-px-border text-px-ink hover:bg-px-hover"
+                            };
+                            rsx! {
+                                button {
+                                    key: "more-{item.path()}",
+                                    r#type: "button",
+                                    "aria-current": if active { "page" } else { "false" },
+                                    class: "w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border flex items-center justify-between gap-3 transition cursor-pointer {row_cls}",
+                                    onclick: move |_| on_navigate.call(item),
+                                    div { class: "flex items-center gap-3 min-w-0",
+                                        span { class: if active { "text-px-crimson" } else { "text-px-ink-2" },
+                                            {nav_icon(item)}
+                                        }
+                                        span { class: "text-sm font-medium truncate", "{item.title()}" }
+                                    }
+                                    span { class: "text-px-muted", IconChevronRight {} }
+                                }
+                            }
+                        }
+                    }
+
+                    div { class: "border-t border-px-border my-2" }
+                    button {
+                        r#type: "button",
+                        class: "w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-px-crimson-ring bg-px-crimson-soft text-px-crimson flex items-center justify-between gap-3 transition cursor-pointer",
+                        onclick: move |e| on_logout.call(e),
+                        div { class: "flex items-center gap-3",
+                            IconLogout {}
+                            span { class: "text-sm font-medium", "Sign out" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn SidebarLayoutsAutocomplete(
+    expanded: bool,
+    open: bool,
+    layouts: Vec<SavedLayout>,
+    active_name: Option<String>,
+    on_open_change: EventHandler<bool>,
+    on_save: EventHandler<String>,
+    on_load: EventHandler<SavedLayout>,
+    on_delete: EventHandler<String>,
+) -> Element {
+    let mut query = use_signal(String::new);
+    let mut highlight = use_signal(|| 0usize);
+
+    let q_val = query.read().clone();
+    let trimmed = q_val.trim().to_string();
+    let q_lower = trimmed.to_lowercase();
+
+    let filtered: Vec<SavedLayout> = layouts
+        .iter()
+        .filter(|l| q_lower.is_empty() || l.name.to_lowercase().contains(&q_lower))
+        .cloned()
+        .collect();
+    let exact_match = !trimmed.is_empty()
+        && layouts
+            .iter()
+            .any(|l| l.name.eq_ignore_ascii_case(&trimmed));
+    let show_save_row = !trimmed.is_empty();
+    let total_options = filtered.len() + usize::from(show_save_row);
+    let cur_highlight = if total_options == 0 {
+        0
+    } else {
+        (*highlight.read()).min(total_options - 1)
+    };
+
+    let placeholder = match active_name.as_deref() {
+        Some(name) => format!("Layout: {name}"),
+        None => "Layouts…".to_string(),
+    };
+
+    let filtered_for_key = filtered.clone();
+    let trimmed_for_key = trimmed.clone();
+    let handle_keydown = move |ev: KeyboardEvent| match ev.key() {
+        Key::ArrowDown => {
+            ev.prevent_default();
+            if !open {
+                on_open_change.call(true);
+            }
+            if total_options > 0 {
+                let next = (cur_highlight + 1) % total_options;
+                highlight.set(next);
+            }
+        }
+        Key::ArrowUp => {
+            ev.prevent_default();
+            if !open {
+                on_open_change.call(true);
+            }
+            if total_options > 0 {
+                let next = if cur_highlight == 0 {
+                    total_options - 1
+                } else {
+                    cur_highlight - 1
+                };
+                highlight.set(next);
+            }
+        }
+        Key::Enter => {
+            ev.prevent_default();
+            if let Some(layout) = filtered_for_key.get(cur_highlight) {
+                on_load.call(layout.clone());
+                query.set(String::new());
+                highlight.set(0);
+            } else if show_save_row {
+                on_save.call(trimmed_for_key.clone());
+                query.set(String::new());
+                highlight.set(0);
+            }
+        }
+        Key::Escape => {
+            ev.prevent_default();
+            query.set(String::new());
+            highlight.set(0);
+            on_open_change.call(false);
+        }
+        _ => {}
+    };
+
+    let listbox = rsx! {
+        div {
+            role: "listbox",
+            "aria-label": "Saved split layouts",
+            class: "max-h-60 overflow-y-auto p-1 space-y-0.5",
+            if filtered.is_empty() && !show_save_row {
+                div { class: "px-2.5 py-3 text-center text-xs text-px-muted",
+                    "Type a name and press Enter to save the current layout."
+                }
+            } else {
+                for (i, layout) in filtered.iter().enumerate() {
+                    {
+                        let layout_for_load = layout.clone();
+                        let name_for_delete = layout.name.clone();
+                        let pane_count = layout.workspace.pane_count();
+                        let tab_count = layout.workspace.tab_count();
+                        let is_hl = i == cur_highlight;
+                        let is_current = active_name.as_deref() == Some(layout.name.as_str());
+                        let row_cls = if is_hl {
+                            "bg-px-hover text-px-ink"
+                        } else {
+                            "text-px-ink-2 hover:bg-px-hover hover:text-px-ink"
+                        };
+                        rsx! {
+                            div {
+                                key: "layout-opt-{layout.name}",
+                                role: "option",
+                                "aria-selected": if is_hl { "true" } else { "false" },
+                                class: "group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg transition {row_cls}",
+                                onmouseenter: move |_| highlight.set(i),
+                                button {
+                                    r#type: "button",
+                                    class: "flex-1 min-w-0 text-left cursor-pointer",
+                                    onclick: move |_| {
+                                        on_load.call(layout_for_load.clone());
+                                        query.set(String::new());
+                                        highlight.set(0);
+                                    },
+                                    div { class: "flex items-center gap-1.5 min-w-0",
+                                        span { class: "text-xs font-medium text-px-ink truncate", "{layout.name}" }
+                                        if is_current {
+                                            span { class: "w-1.5 h-1.5 rounded-full bg-px-crimson shrink-0" }
+                                        }
+                                    }
+                                    div { class: "text-xs tabular-mono text-px-muted",
+                                        "{pane_count}p · {tab_count}t"
+                                    }
+                                }
+                                button {
+                                    r#type: "button",
+                                    title: "Delete layout",
+                                    "aria-label": "Delete layout {layout.name}",
+                                    class: "w-5 h-5 rounded text-px-muted hover:text-px-crimson hover:bg-px-crimson-soft flex items-center justify-center cursor-pointer shrink-0 opacity-60 group-hover:opacity-100 transition",
+                                    onclick: move |ev: MouseEvent| {
+                                        ev.stop_propagation();
+                                        on_delete.call(name_for_delete.clone());
+                                    },
+                                    IconClose {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if show_save_row {
+                    {
+                        let save_idx = filtered.len();
+                        let save_name = trimmed.clone();
+                        let is_hl = cur_highlight == save_idx;
+                        let action_label = if exact_match {
+                            format!("Update \"{trimmed}\"")
+                        } else {
+                            format!("Save current as \"{trimmed}\"")
+                        };
+                        let row_cls = if is_hl {
+                            "bg-px-crimson-soft border-px-crimson-ring text-px-ink"
+                        } else {
+                            "border-transparent text-px-ink-2 hover:bg-px-hover hover:text-px-ink"
+                        };
+                        rsx! {
+                            if !filtered.is_empty() {
+                                div { class: "border-t border-px-border my-1" }
+                            }
+                            button {
+                                r#type: "button",
+                                role: "option",
+                                "aria-selected": if is_hl { "true" } else { "false" },
+                                class: "w-full px-2 py-1.5 rounded-lg border text-left text-xs font-medium flex items-center gap-1.5 transition cursor-pointer {row_cls}",
+                                onmouseenter: move |_| highlight.set(save_idx),
+                                onclick: move |_| {
+                                    on_save.call(save_name.clone());
+                                    query.set(String::new());
+                                    highlight.set(0);
+                                },
+                                span { class: "text-px-crimson shrink-0 flex", IconPlus {} }
+                                span { class: "truncate", "{action_label}" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if expanded {
+        rsx! {
+            div { class: "relative w-full px-2.5 pb-2 shrink-0",
+                div {
+                    class: "h-8 px-2 rounded-lg bg-px-canvas/80 border border-px-border focus-within:border-px-border-strong flex items-center gap-1.5 transition",
+                    span { class: "text-px-muted shrink-0 flex", IconBookmark {} }
+                    input {
+                        r#type: "text",
+                        role: "combobox",
+                        "aria-label": "Layouts autocomplete",
+                        "aria-expanded": if open { "true" } else { "false" },
+                        "aria-autocomplete": "list",
+                        placeholder: "{placeholder}",
+                        value: "{q_val}",
+                        onfocus: move |_| on_open_change.call(true),
+                        onclick: move |_| on_open_change.call(true),
+                        oninput: move |ev| {
+                            query.set(ev.value());
+                            highlight.set(0);
+                            if !open {
+                                on_open_change.call(true);
+                            }
+                        },
+                        onkeydown: handle_keydown,
+                        class: "flex-1 min-w-0 bg-transparent text-xs text-px-ink placeholder:text-px-muted focus:outline-none",
+                    }
+                    if !q_val.is_empty() {
+                        button {
+                            r#type: "button",
+                            "aria-label": "Clear layout search",
+                            class: "w-4 h-4 rounded text-px-muted hover:text-px-ink flex items-center justify-center cursor-pointer shrink-0",
+                            onclick: move |_| {
+                                query.set(String::new());
+                                highlight.set(0);
+                            },
+                            IconClose {}
+                        }
+                    } else if !layouts.is_empty() {
+                        span { class: "text-xs tabular-mono px-1 rounded bg-px-elevated border border-px-border text-px-muted shrink-0",
+                            "{layouts.len()}"
+                        }
+                    }
+                }
+
+                if open {
+                    div {
+                        class: "fixed inset-0 z-30",
+                        onclick: move |_| on_open_change.call(false),
+                    }
+                    div {
+                        class: "absolute left-2.5 right-2.5 top-full mt-1 z-40 px-panel shadow-2xl overflow-hidden",
+                        onclick: move |ev: MouseEvent| ev.stop_propagation(),
+                        {listbox}
+                    }
+                }
+            }
+        }
+    } else {
+        rsx! {
+            div { class: "relative w-full px-2 pb-1.5 flex justify-center shrink-0",
+                button {
+                    r#type: "button",
+                    title: "Layouts — switch or save split layouts",
+                    "aria-label": "Layouts",
+                    "aria-expanded": if open { "true" } else { "false" },
+                    class: if open {
+                        "relative w-9 h-9 rounded-lg bg-px-hover border border-px-border-strong text-px-ink flex items-center justify-center transition cursor-pointer"
+                    } else {
+                        "relative w-9 h-9 rounded-lg text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer"
+                    },
+                    onclick: move |_| on_open_change.call(!open),
+                    IconBookmark {}
+                    if !layouts.is_empty() {
+                        span { class: "absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-px-crimson" }
+                    }
+                }
+
+                if open {
+                    div {
+                        class: "fixed inset-0 z-30",
+                        onclick: move |_| on_open_change.call(false),
+                    }
+                    div {
+                        class: "absolute left-full top-0 ml-2 z-40 w-64 px-panel shadow-2xl overflow-hidden",
+                        onclick: move |ev: MouseEvent| ev.stop_propagation(),
+                        div { class: "p-2 border-b border-px-border",
+                            div { class: "h-8 px-2 rounded-lg bg-px-canvas border border-px-border focus-within:border-px-border-strong flex items-center gap-1.5",
+                                span { class: "text-px-muted shrink-0 flex", IconBookmark {} }
+                                input {
+                                    r#type: "text",
+                                    role: "combobox",
+                                    autofocus: true,
+                                    "aria-label": "Layouts autocomplete",
+                                    "aria-expanded": "true",
+                                    "aria-autocomplete": "list",
+                                    placeholder: "{placeholder}",
+                                    value: "{q_val}",
+                                    oninput: move |ev| {
+                                        query.set(ev.value());
+                                        highlight.set(0);
+                                    },
+                                    onkeydown: handle_keydown,
+                                    class: "flex-1 min-w-0 bg-transparent text-xs text-px-ink placeholder:text-px-muted focus:outline-none",
+                                }
+                            }
+                        }
+                        {listbox}
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn TabContextMenuPopover(
+    x: f64,
+    y: f64,
+    tab_title: &'static str,
+    has_other_tabs: bool,
+    has_tabs_right: bool,
+    on_duplicate: EventHandler<()>,
+    on_split_right: EventHandler<()>,
+    on_split_down: EventHandler<()>,
+    on_close_tab: EventHandler<()>,
+    on_close_others: EventHandler<()>,
+    on_close_right: EventHandler<()>,
+    on_close_group: EventHandler<()>,
+    on_dismiss: EventHandler<()>,
+) -> Element {
+    let pos_style = format!(
+        "left: min({:.0}px, calc(100vw - 220px)); top: min({:.0}px, calc(100dvh - 280px));",
+        x.max(8.0),
+        y.max(8.0)
+    );
+
+    rsx! {
+        div {
+            class: "fixed inset-0 z-40",
+            onclick: move |_| on_dismiss.call(()),
+            oncontextmenu: move |ev: MouseEvent| {
+                ev.prevent_default();
+                on_dismiss.call(());
+            },
+        }
+        div {
+            role: "menu",
+            "aria-label": "{tab_title} tab actions",
+            style: "{pos_style}",
+            class: "fixed z-50 w-52 px-panel shadow-2xl p-1.5 space-y-0.5 select-none",
+            onclick: move |ev: MouseEvent| ev.stop_propagation(),
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink hover:bg-px-hover flex items-center justify-between gap-2 transition cursor-pointer",
+                onclick: move |_| on_duplicate.call(()),
+                span { "Duplicate tab" }
+            }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink hover:bg-px-hover flex items-center justify-between gap-2 transition cursor-pointer",
+                onclick: move |_| on_split_right.call(()),
+                span { "Split right" }
+                span { class: "text-px-muted scale-90 flex", IconSplitHorizontal {} }
+            }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink hover:bg-px-hover flex items-center justify-between gap-2 transition cursor-pointer",
+                onclick: move |_| on_split_down.call(()),
+                span { "Split down" }
+                span { class: "text-px-muted scale-90 flex", IconSplitVertical {} }
+            }
+            div { class: "border-t border-px-border my-1" }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink hover:bg-px-hover flex items-center justify-between gap-2 transition cursor-pointer",
+                onclick: move |_| on_close_tab.call(()),
+                span { "Close tab" }
+            }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                disabled: !has_other_tabs,
+                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink hover:bg-px-hover disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-between gap-2 transition cursor-pointer",
+                onclick: move |_| on_close_others.call(()),
+                span { "Close other tabs" }
+            }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                disabled: !has_tabs_right,
+                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink hover:bg-px-hover disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-between gap-2 transition cursor-pointer",
+                onclick: move |_| on_close_right.call(()),
+                span { "Close tabs to the right" }
+            }
+            div { class: "border-t border-px-border my-1" }
+            button {
+                r#type: "button",
+                role: "menuitem",
+                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-crimson hover:bg-px-crimson-soft flex items-center justify-between gap-2 transition cursor-pointer",
+                onclick: move |_| on_close_group.call(()),
+                span { "Close group" }
             }
         }
     }

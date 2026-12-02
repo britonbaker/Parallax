@@ -1,15 +1,22 @@
-//! UniFi OS-inspired right-hand slide-over inspector drawer showing
-//! "What can this peer reach?" or details for a selected grant/target.
+//! On-demand inspector showing "What can this peer reach?" or details for a
+//! selected grant or target.
+//!
+//! Renders as a right-hand slide-over panel on desktop (`>= lg`) and a slide-up
+//! bottom sheet with backdrop dismiss on phones and tablets (`< lg`). Never
+//! auto-opens on initial load.
 
 use dioxus::prelude::*;
 
 use crate::types::DashboardSnapshot;
+
+use super::icons::IconClose;
 
 #[component]
 pub fn InspectorDrawer(
     snap: DashboardSnapshot,
     selected_node: Option<String>,
     selected_peer: Option<String>,
+    on_close: EventHandler<()>,
     on_jump_logs: EventHandler<String>,
 ) -> Element {
     // hooks first: the early returns below must not change their order
@@ -28,27 +35,39 @@ pub fn InspectorDrawer(
         .and_then(|id| id.strip_prefix("grant:"))
     {
         if let Some(g) = snap.grants.iter().find(|g| g.name == grant_name) {
+            let badge = if g.has_gui {
+                Some(("GUI", "px-pill-accent"))
+            } else if g.everyone {
+                Some(("everyone", "bg-px-amber-soft text-px-amber"))
+            } else if g.direct {
+                Some(("direct", "bg-px-amber-soft text-px-amber"))
+            } else {
+                None
+            };
             return rsx! {
-                aside { class: "px-inspector flex flex-col gap-4 overflow-y-auto",
-                    div { class: "pb-3 border-b border-px-border flex items-start justify-between gap-2",
-                        div {
-                            div { class: "text-sm font-semibold text-px-ink", "{g.name}" }
-                            div { class: "text-xs text-px-muted", "Grant bus" }
-                        }
-                        if g.has_gui {
-                            span { class: "px-pill px-pill-accent ", "GUI" }
-                        }
-                    }
+                InspectorFrame {
+                    title: g.name.clone(),
+                    subtitle: "Grant bus".to_string(),
+                    badge: badge.map(|(t, c)| (t.to_string(), c)),
+                    on_close,
                     div { class: "space-y-1.5",
-                        div { class: "px-label", "Rules" }
-                        for r in &g.rules {
-                            div { class: "px-chip-mono", "{r}" }
+                        div { class: "px-label", "Rules ({g.rules.len()})" }
+                        if g.rules.is_empty() {
+                            div { class: "text-xs text-px-muted", "No rules (grants nothing)." }
+                        } else {
+                            for r in &g.rules {
+                                div { class: "px-chip-mono break-words", "{r}" }
+                            }
                         }
                     }
                     div { class: "space-y-1.5",
                         div { class: "px-label", "Attached Peers ({g.peers.len()})" }
-                        for p in &g.peers {
-                            div { class: "text-xs tabular-mono text-px-ink-2", "• {p}" }
+                        if g.peers.is_empty() {
+                            div { class: "text-xs text-px-muted", "No peer currently attached." }
+                        } else {
+                            for p in &g.peers {
+                                div { class: "text-xs tabular-mono text-px-ink-2", "• {p}" }
+                            }
                         }
                     }
                 }
@@ -65,15 +84,12 @@ pub fn InspectorDrawer(
             .map(|p| p.name.as_str())
             .collect();
         return rsx! {
-            aside { class: "px-inspector flex flex-col gap-4 overflow-y-auto",
-                div { class: "pb-3 border-b border-px-border flex items-start justify-between gap-2",
-                    div {
-                        div { class: "text-sm font-semibold text-px-ink", "Parallax GUI" }
-                        div { class: "text-xs text-px-muted tabular-mono", "INPUT · explicit gui rule" }
-                    }
-                    span { class: "px-pill px-pill-accent ", "GUI" }
-                }
-                p { class: "text-xs text-px-ink-2",
+            InspectorFrame {
+                title: "Parallax GUI".to_string(),
+                subtitle: "INPUT · explicit gui rule".to_string(),
+                badge: Some(("GUI".to_string(), "px-pill-accent")),
+                on_close,
+                p { class: "text-xs text-px-ink-2 leading-relaxed",
                     "Tunnel peers on wg0 and tailscale0 are dropped on the GUI port unless one of their grants carries an explicit gui rule."
                 }
                 div { class: "space-y-1.5",
@@ -122,14 +138,11 @@ pub fn InspectorDrawer(
                 .map(|p| p.name.as_str())
                 .collect();
             return rsx! {
-                aside { class: "px-inspector flex flex-col gap-4 overflow-y-auto",
-                    div { class: "pb-3 border-b border-px-border flex items-start justify-between gap-2",
-                        div { class: "min-w-0",
-                            div { class: "text-sm font-semibold text-px-ink truncate", "{target.name}" }
-                            div { class: "text-xs text-px-muted tabular-mono truncate", "{target.subtitle}" }
-                        }
-                        span { class: "px-pill px-pill-neutral", "{target.kind}" }
-                    }
+                InspectorFrame {
+                    title: target.name.clone(),
+                    subtitle: target.subtitle.clone(),
+                    badge: Some((target.kind.clone(), "px-pill-neutral")),
+                    on_close,
                     div { class: "space-y-1.5",
                         div { class: "px-label", "Grants reaching target ({reaching_grants.len()})" }
                         if reaching_grants.is_empty() {
@@ -155,54 +168,44 @@ pub fn InspectorDrawer(
         }
     }
 
-    let peer = target_peer_name
+    let Some(p) = target_peer_name
         .as_deref()
         .and_then(|name| snap.peers.iter().find(|p| p.name == name))
-        .or_else(|| snap.peers.first());
-
-    let Some(p) = peer else {
-        return rsx! {
-            aside { class: "px-inspector text-xs text-px-muted",
-                "No peers yet."
-            }
-        };
+    else {
+        return rsx! {};
     };
 
     let jump_name = p.name.clone();
+    let (badge_txt, badge_cls) = if p.transport == "tailscale" {
+        ("TS", "bg-px-ts-soft text-px-ts")
+    } else {
+        ("WG", "bg-px-wg-soft text-px-wg")
+    };
+
     let icon_peer = p.name.clone();
     let current_icon = icons.read().get(&p.name).cloned();
     let chosen_key = current_icon
         .clone()
         .unwrap_or_else(|| super::device_icons::DEFAULT_DEVICE_ICON.to_string());
-    let badge_cls = if p.transport == "tailscale" {
-        "bg-px-ts-soft text-px-ts"
-    } else {
-        "bg-px-wg-soft text-px-wg"
-    };
+    let icon_label = format!("Change {}'s icon", p.name);
 
     rsx! {
-        aside { class: "px-inspector flex flex-col gap-4 overflow-y-auto",
-            div { class: "pb-3 border-b border-px-border flex items-start justify-between gap-2",
-                div { class: "flex items-center gap-2.5 min-w-0",
-                    // the peer's device icon: press it to choose another
-                    button {
-                        r#type: "button",
-                        class: "px-device-btn",
-                        "aria-label": "Change {p.name}'s icon",
-                        "aria-expanded": if *picking.read() { "true" } else { "false" },
-                        onclick: move |_| { let open = *picking.read(); picking.set(!open); },
-                        super::components::DeviceIcon { icon: current_icon.clone() }
-                    }
-                    div { class: "min-w-0",
-                        div { class: "text-sm font-semibold text-px-ink truncate", "{p.name}" }
-                        div { class: "text-xs text-px-muted tabular-mono truncate", "{p.identity}" }
-                    }
+        InspectorFrame {
+            title: p.name.clone(),
+            subtitle: p.identity.clone(),
+            badge: Some((badge_txt.to_string(), badge_cls)),
+            on_close,
+            // the peer's device icon: press it to choose another
+            lead: rsx! {
+                button {
+                    r#type: "button",
+                    class: "px-device-btn",
+                    "aria-label": "{icon_label}",
+                    "aria-expanded": if *picking.read() { "true" } else { "false" },
+                    onclick: move |_| { let open = *picking.read(); picking.set(!open); },
+                    super::components::DeviceIcon { icon: current_icon.clone() }
                 }
-                span { class: "px-pill {badge_cls}",
-                    if p.transport == "tailscale" { "TS" } else { "WG" }
-                }
-            }
-
+            },
             if *picking.read() {
                 div { class: "px-device-grid", role: "group", "aria-label": "Device icon",
                     for (key , name , svg) in super::device_icons::DEVICE_ICONS {
@@ -236,7 +239,6 @@ pub fn InspectorDrawer(
                     }
                 }
             }
-
             // What can this peer reach?
             div { class: "space-y-1.5",
                 div { class: "px-label", "What can this peer reach?" }
@@ -247,14 +249,14 @@ pub fn InspectorDrawer(
                 } else {
                     div { class: "space-y-1.5",
                         for r in &p.reaches {
-                            div { class: "bg-px-canvas border border-px-border rounded-lg p-2 space-y-0.5",
+                            div { class: "bg-px-canvas border border-px-border rounded-lg p-2.5 space-y-0.5",
                                 div { class: "flex items-center justify-between gap-1",
                                     span { class: "text-xs font-medium text-px-ink truncate", "{r.label}" }
                                     span { class: "px-pill px-pill-neutral lowercase shrink-0", "{r.mode}" }
                                 }
-                                div { class: "text-xs tabular-mono text-px-ink-2", "{r.target} · {r.ports}" }
+                                div { class: "text-xs tabular-mono text-px-ink-2 break-all", "{r.target} · {r.ports}" }
                                 if let Some(real) = &r.real {
-                                    div { class: "text-xs tabular-mono text-px-muted", "↳ real {real}" }
+                                    div { class: "text-xs tabular-mono text-px-muted break-all", "↳ real {real}" }
                                 }
                             }
                         }
@@ -306,7 +308,7 @@ pub fn InspectorDrawer(
                 div { class: "px-label", "Effective Grants" }
                 div { class: "flex flex-wrap gap-1",
                     for g in &p.grants {
-                        span { class: "px-pill px-pill-neutral ", "{g}" }
+                        span { class: "text-xs px-2 py-0.5 rounded-full bg-px-elevated border border-px-border text-px-ink-2", "{g}" }
                     }
                 }
             }
@@ -314,10 +316,60 @@ pub fn InspectorDrawer(
             div { class: "mt-auto pt-2",
                 button {
                     r#type: "button",
-                    class: "px-go w-full py-2 px-3 rounded-lg bg-px-elevated border border-px-border text-xs font-medium text-px-ink hover:bg-px-hover px-press cursor-pointer",
+                    class: "w-full min-h-[44px] lg:min-h-0 py-2.5 lg:py-2 px-3 rounded-lg bg-px-elevated border border-px-border text-xs font-medium text-px-ink hover:bg-px-hover px-press px-go cursor-pointer",
                     onclick: move |_| on_jump_logs.call(jump_name.clone()),
                     "Jump to activity logs"
                     super::icons::IconArrowRight {}
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn InspectorFrame(
+    title: String,
+    subtitle: String,
+    badge: Option<(String, &'static str)>,
+    #[props(default)] lead: Option<Element>,
+    on_close: EventHandler<()>,
+    children: Element,
+) -> Element {
+    rsx! {
+        div {
+            class: "fixed inset-0 z-40 flex flex-col justify-end bg-black/60 backdrop-blur-[2px] lg:static lg:inset-auto lg:z-auto lg:flex lg:flex-col lg:justify-start lg:bg-transparent lg:backdrop-blur-none lg:w-80 lg:shrink-0 lg:pr-1.5 lg:pb-1.5",
+            role: "dialog",
+            "aria-label": "Inspector: {title}",
+            onclick: move |_| on_close.call(()),
+            aside {
+                class: "w-full max-h-[85dvh] rounded-t-2xl bg-px-surface border-t border-px-border shadow-2xl flex flex-col overflow-hidden pb-safe lg:max-h-none lg:flex-1 lg:rounded-md lg:border lg:shadow-none lg:pb-0",
+                onclick: move |e| e.stop_propagation(),
+                div { class: "lg:hidden flex justify-center pt-2.5 pb-0.5 shrink-0",
+                    span { class: "w-9 h-1 rounded-full bg-px-border-strong" }
+                }
+                div { class: "px-4 py-3 border-b border-px-border flex items-start justify-between gap-2 shrink-0",
+                    if let Some(lead) = lead {
+                        {lead}
+                    }
+                    div { class: "min-w-0 flex-1",
+                        div { class: "flex items-center gap-2 min-w-0",
+                            div { class: "text-sm font-semibold text-px-ink truncate", "{title}" }
+                            if let Some((badge_txt, badge_cls)) = badge {
+                                span { class: "px-pill shrink-0 {badge_cls}", "{badge_txt}" }
+                            }
+                        }
+                        div { class: "text-xs text-px-muted tabular-mono truncate mt-0.5", "{subtitle}" }
+                    }
+                    button {
+                        r#type: "button",
+                        "aria-label": "Close inspector",
+                        class: "min-w-[44px] min-h-[44px] lg:min-w-[32px] lg:min-h-[32px] -mr-2 -mt-1.5 lg:-mr-1 lg:-mt-1 rounded-lg text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer shrink-0",
+                        onclick: move |_| on_close.call(()),
+                        IconClose {}
+                    }
+                }
+                div { class: "p-4 flex-1 overflow-y-auto overscroll-contain flex flex-col gap-4",
+                    {children}
                 }
             }
         }

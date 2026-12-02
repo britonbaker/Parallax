@@ -19,17 +19,16 @@ const ASSET_BOOT_JS: &str =
 
 /// Tiny synchronous `<head>` script (same-origin `'self'`, no inline CSP
 /// exception needed) that restores the persisted Light Pearl / Dark Slate class
-/// before first paint to prevent a flash of the wrong theme. With no choice saved (or
+/// and `<meta name="theme-color">` before first paint to prevent a flash of the wrong theme. With no choice saved (or
 /// "system") it follows the OS, and keeps following it while the page is open.
 const ASSET_THEME_JS: &str = "try{var q=matchMedia('(prefers-color-scheme: light)'),\
+s=function(l){document.documentElement.classList.toggle('light',l);\
+var t=document.querySelector('meta[name=\"theme-color\"]');if(t)t.setAttribute('content',l?'#f4f5f7':'#0b0c0e');},\
 f=function(){var m=localStorage.getItem('parallax-theme');\
-if(m==='light'||m==='dark')return;document.documentElement.classList.toggle('light',q.matches);};\
+if(m==='light'||m==='dark')return;s(q.matches);};\
 var m0=localStorage.getItem('parallax-theme');\
-document.documentElement.classList.toggle('light',m0==='light'||(m0!=='dark'&&q.matches));\
+s(m0==='light'||(m0!=='dark'&&q.matches));\
 q.addEventListener('change',f);}catch(_){}\n";
-
-/// The gateway's favicon from the brand kit: the mark in the gateway's grey.
-const FAVICON_SVG: &str = include_str!("../../../../assets/gateway/favicon.svg");
 
 /// Bead, Parallax's mascot, drawn live with WebGL (the brand kit's renderer, unchanged).
 const ASSET_BEAD_JS: &str = include_str!("../../../../assets/source/bead.js");
@@ -204,23 +203,185 @@ const check=()=>{const host=document.getElementById('px-rail-bead');
   live={host,bead,plate}};
 new MutationObserver(check).observe(document.documentElement,{childList:true,subtree:true});
 document.readyState==='loading'?addEventListener('DOMContentLoaded',check):check()})();
+
+// Tooltips for anything with data-tip (the sidebar's buttons): one box, fixed to the viewport beside the
+// element, so a scrolling sidebar can't clip it. Pointer only; it goes away on press, scroll or leave.
+(()=>{let box=null,over=null;
+const hide=()=>{over=null;if(box)box.classList.remove('on')};
+const show=el=>{const tip=el.getAttribute('data-tip');if(!tip){hide();return}
+  if(!box){box=document.createElement('div');box.className='px-tipbox';box.setAttribute('role','tooltip');document.body.append(box)}
+  over=el;box.textContent=tip;const r=el.getBoundingClientRect();
+  box.style.left=Math.round(r.right+10)+'px';box.style.top=Math.round(r.top+r.height/2)+'px';box.classList.add('on')};
+addEventListener('mouseover',e=>{const el=e.target instanceof Element?e.target.closest('[data-tip]'):null;
+  if(el===over)return;el?show(el):hide()});
+addEventListener('mousedown',hide);addEventListener('scroll',hide,true);addEventListener('blur',hide);
+addEventListener('focusin',e=>{const el=e.target instanceof Element&&e.target.matches(':focus-visible')?e.target.closest('[data-tip]'):null;if(el)show(el)});
+addEventListener('focusout',hide)})();
 "#;
 
-const MANIFEST_JSON: &str = r##"{"name":"Parallax","short_name":"Parallax","start_url":"/","display":"standalone","background_color":"#0b0c0e","theme_color":"#0b0c0e","icons":[{"src":"/favicon.svg","sizes":"any","type":"image/svg+xml"}]}"##;
+const MANIFEST_JSON: &str = r##"{"name":"Parallax","short_name":"Parallax","start_url":"/","display":"standalone","background_color":"#0b0c0e","theme_color":"#0b0c0e","icons":[{"src":"/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"/icon-maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}"##;
+
+/// Official gateway favicons and PWA icons embedded from `assets/gateway/`.
+const GATEWAY_ICONS: &[(&str, &str, &[u8])] = &[
+    (
+        "favicon.ico",
+        "image/x-icon",
+        include_bytes!("../../../../assets/gateway/favicon.ico"),
+    ),
+    (
+        "favicon-32.png",
+        "image/png",
+        include_bytes!("../../../../assets/gateway/favicon-32.png"),
+    ),
+    (
+        "favicon-180.png",
+        "image/png",
+        include_bytes!("../../../../assets/gateway/favicon-180.png"),
+    ),
+    (
+        "favicon.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/gateway/favicon.svg"),
+    ),
+    (
+        "apple-touch-icon.png",
+        "image/png",
+        include_bytes!("../../../../assets/gateway/apple-touch-icon.png"),
+    ),
+    (
+        "icon-192.png",
+        "image/png",
+        include_bytes!("../../../../assets/gateway/icon-192.png"),
+    ),
+    (
+        "icon-512.png",
+        "image/png",
+        include_bytes!("../../../../assets/gateway/icon-512.png"),
+    ),
+    (
+        "icon-maskable-512.png",
+        "image/png",
+        include_bytes!("../../../../assets/gateway/icon-maskable-512.png"),
+    ),
+    (
+        "favicon-connected.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/gateway/favicon-connected.svg"),
+    ),
+    (
+        "favicon-connected-32.png",
+        "image/png",
+        include_bytes!("../../../../assets/gateway/favicon-connected-32.png"),
+    ),
+    (
+        "favicon-connecting.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/gateway/favicon-connecting.svg"),
+    ),
+    (
+        "favicon-connecting-32.png",
+        "image/png",
+        include_bytes!("../../../../assets/gateway/favicon-connecting-32.png"),
+    ),
+    (
+        "favicon-disconnected.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/gateway/favicon-disconnected.svg"),
+    ),
+    (
+        "favicon-disconnected-32.png",
+        "image/png",
+        include_bytes!("../../../../assets/gateway/favicon-disconnected-32.png"),
+    ),
+    (
+        "favicon-attention.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/gateway/favicon-attention.svg"),
+    ),
+    (
+        "favicon-attention-32.png",
+        "image/png",
+        include_bytes!("../../../../assets/gateway/favicon-attention-32.png"),
+    ),
+];
+
+/// Official Parallax brand marks, wordmarks, and lockups embedded from `assets/`.
+const BRAND_ASSETS: &[(&str, &str, &[u8])] = &[
+    (
+        "mark.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/brand/mark.svg"),
+    ),
+    (
+        "mark-color.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/client/app.svg"),
+    ),
+    (
+        "mark-color-32.png",
+        "image/png",
+        include_bytes!("../../../../assets/client/app-linux-32.png"),
+    ),
+    (
+        "wordmark-dark.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/brand/wordmark-dark.svg"),
+    ),
+    (
+        "wordmark-light.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/brand/wordmark-light.svg"),
+    ),
+    (
+        "lockup-dark.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/brand/lockup-dark.svg"),
+    ),
+    (
+        "lockup-light.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/brand/lockup-light.svg"),
+    ),
+    (
+        "lockup-stacked-dark.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/brand/lockup-stacked-dark.svg"),
+    ),
+    (
+        "lockup-stacked-light.svg",
+        "image/svg+xml; charset=utf-8",
+        include_bytes!("../../../../assets/brand/lockup-stacked-light.svg"),
+    ),
+];
 
 pub(crate) async fn healthz() -> Response {
     with_security((StatusCode::OK, "ok").into_response(), "no-store")
 }
 
-pub(crate) async fn favicon_svg() -> Response {
-    let mut resp = (
-        StatusCode::OK,
-        [(CONTENT_TYPE, "image/svg+xml; charset=utf-8")],
-        FAVICON_SVG,
+pub(crate) async fn gateway_icon(uri: Uri) -> Response {
+    let name = uri.path().trim_start_matches('/');
+    if let Some(&(_, mime, bytes)) = GATEWAY_ICONS.iter().find(|&&(p, _, _)| p == name) {
+        let mut resp = (StatusCode::OK, [(CONTENT_TYPE, mime)], bytes).into_response();
+        security_headers(resp.headers_mut(), "no-cache");
+        return resp;
+    }
+    with_security(
+        (StatusCode::NOT_FOUND, "not found").into_response(),
+        "no-store",
     )
-        .into_response();
-    security_headers(resp.headers_mut(), "no-cache");
-    resp
+}
+
+pub(crate) async fn brand_asset(AxumPath(name): AxumPath<String>) -> Response {
+    let clean = name.trim_start_matches('/');
+    if let Some(&(_, mime, bytes)) = BRAND_ASSETS.iter().find(|&&(p, _, _)| p == clean) {
+        let mut resp = (StatusCode::OK, [(CONTENT_TYPE, mime)], bytes).into_response();
+        security_headers(resp.headers_mut(), "no-cache");
+        return resp;
+    }
+    with_security(
+        (StatusCode::NOT_FOUND, "not found").into_response(),
+        "no-store",
+    )
 }
 
 pub(crate) async fn manifest_webmanifest() -> Response {
@@ -405,8 +566,14 @@ pub(crate) async fn index_page(
            <meta charset=\"utf-8\">\
            <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\
            <meta name=\"theme-color\" content=\"#0b0c0e\">\
+           <meta name=\"mobile-web-app-capable\" content=\"yes\">\
+           <meta name=\"apple-mobile-web-app-capable\" content=\"yes\">\
+           <meta name=\"apple-mobile-web-app-status-bar-style\" content=\"black-translucent\">\
+           <meta name=\"apple-mobile-web-app-title\" content=\"Parallax\">\
            <title>{title}</title>\
-           <link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\
+           <link id=\"px-fav-32\" rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/brand/mark-color-32.png\">\
+           <link id=\"px-fav-svg\" rel=\"icon\" type=\"image/svg+xml\" href=\"/brand/mark-color.svg\">\
+           <link rel=\"apple-touch-icon\" sizes=\"180x180\" href=\"/apple-touch-icon.png\">\
            <link rel=\"manifest\" href=\"/manifest.webmanifest\">\
            <script src=\"/assets/theme.js\"></script>\
            <script src=\"/assets/bead.js\" defer></script>\

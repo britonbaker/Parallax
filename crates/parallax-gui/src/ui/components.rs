@@ -85,7 +85,7 @@ pub fn FilterChip(label: &'static str, active: bool, onclick: EventHandler<Mouse
     rsx! {
         button {
             r#type: "button",
-            class: "text-xs px-3 py-1.5 rounded-lg px-press cursor-pointer transition-colors {cls}",
+            class: "min-h-[44px] md:min-h-0 inline-flex items-center justify-center text-xs px-3.5 md:px-3 py-1.5 rounded-lg px-press cursor-pointer transition-colors {cls}",
             onclick: move |e| onclick.call(e),
             "{label}"
         }
@@ -96,7 +96,13 @@ pub fn FilterChip(label: &'static str, active: bool, onclick: EventHandler<Mouse
 pub fn RailButton(
     label: &'static str,
     active: bool,
+    #[props(default)] expanded: bool,
+    #[props(default)] tooltip: Option<&'static str>,
+    #[props(default)] draggable: bool,
     onclick: EventHandler<MouseEvent>,
+    #[props(default)] onmousedown: Option<EventHandler<MouseEvent>>,
+    #[props(default)] ondragstart: Option<EventHandler<DragEvent>>,
+    #[props(default)] ondragend: Option<EventHandler<DragEvent>>,
     children: Element,
 ) -> Element {
     let cls = if active {
@@ -104,16 +110,71 @@ pub fn RailButton(
     } else {
         "text-px-muted border-transparent hover:bg-px-hover hover:text-px-ink"
     };
+    let layout_cls = if expanded {
+        "w-full h-9 px-2.5 gap-2.5 justify-start"
+    } else {
+        "w-9 h-9 justify-center"
+    };
+    let bar_cls = "absolute -left-2 top-1.5 bottom-1.5 w-0.5 rounded-r bg-px-crimson";
+    let title_str = tooltip.unwrap_or(label);
+    let tip_cls = if expanded { "" } else { "px-tip" };
     rsx! {
         button {
             r#type: "button",
-            // its name shows in the app's own tooltip (.px-tip), not the browser's
-            "data-tip": "{label}",
+            // its name shows in the app's own tooltip (.px-tip), not the browser's; none when the label is showing
+            "data-tip": "{title_str}",
             "aria-label": "{label}",
             "aria-current": if active { "page" } else { "false" },
-            class: "px-tip relative w-9 h-9 rounded-lg border flex items-center justify-center px-press cursor-pointer {cls}",
+            draggable: draggable,
+            class: "{tip_cls} relative rounded-lg border flex items-center px-press cursor-pointer shrink-0 {layout_cls} {cls}",
             onclick: move |e| onclick.call(e),
-            {children}
+            onmousedown: move |e| {
+                if let Some(cb) = &onmousedown {
+                    cb.call(e);
+                }
+            },
+            ondragstart: move |e| {
+                if let Some(cb) = &ondragstart {
+                    cb.call(e);
+                }
+            },
+            ondragend: move |e| {
+                if let Some(cb) = &ondragend {
+                    cb.call(e);
+                }
+            },
+            if active {
+                span { class: "{bar_cls}" }
+            }
+            span { class: "shrink-0 flex items-center justify-center", {children} }
+            if expanded {
+                span { class: "text-xs font-medium truncate text-left", "{label}" }
+            }
+        }
+    }
+}
+
+/// Switches between a desktop table (`md:` and up) and stacked mobile cards
+/// (`< md`) while keeping empty states consistent across both viewports.
+#[component]
+pub fn ResponsiveList(
+    table: Element,
+    cards: Element,
+    #[props(default)] is_empty: bool,
+    #[props(default)] empty: Option<Element>,
+) -> Element {
+    if is_empty {
+        return match empty {
+            Some(el) => el,
+            None => rsx! {},
+        };
+    }
+    rsx! {
+        div { class: "hidden md:block overflow-x-auto",
+            {table}
+        }
+        div { class: "md:hidden",
+            {cards}
         }
     }
 }
@@ -146,7 +207,7 @@ pub fn ActionButton(
         button {
             r#type: "{btn_type}",
             disabled: disabled || busy,
-            class: "inline-flex items-center justify-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg px-press cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed {style}",
+            class: "min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 text-xs font-medium px-3.5 md:px-3 py-2 md:py-1.5 rounded-lg px-press cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed {style}",
             onclick: move |e| {
                 if let Some(cb) = &onclick {
                     cb.call(e);
@@ -255,7 +316,7 @@ pub fn TextInput(
             r#type: "{rtype}",
             placeholder: "{ph}",
             disabled: disabled,
-            class: "w-full px-3 py-2 rounded-lg bg-px-canvas border text-sm text-px-ink focus:outline-none disabled:opacity-50 {border} {font}",
+            class: "w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg bg-px-canvas border text-base sm:text-sm text-px-ink focus:outline-none disabled:opacity-50 {border} {font}",
             value: "{value}",
             oninput: move |e| oninput.call(e.value()),
         }
@@ -271,7 +332,7 @@ pub fn ToggleSwitch(
     onchange: EventHandler<bool>,
 ) -> Element {
     rsx! {
-        div { class: "flex items-center justify-between gap-3 py-1",
+        div { class: "flex items-center justify-between gap-3 py-1.5 min-h-[44px] md:min-h-0",
             div { class: "min-w-0",
                 div { class: "text-xs font-medium text-px-ink", "{label}" }
                 if let Some(h) = hint {
@@ -305,7 +366,7 @@ pub fn SelectInput(
         select {
             id: "{id_attr}",
             disabled: disabled,
-            class: "w-full px-3 py-2 rounded-lg bg-px-canvas border border-px-border text-sm text-px-ink focus:outline-none focus:border-px-crimson disabled:opacity-50",
+            class: "w-full min-h-[44px] sm:min-h-0 px-3 py-2 rounded-lg bg-px-canvas border border-px-border text-base sm:text-sm text-px-ink focus:outline-none focus:border-px-crimson disabled:opacity-50",
             value: "{value}",
             onchange: move |e| onchange.call(e.value()),
             for opt in &options {
@@ -344,7 +405,7 @@ pub fn CopyButton(text: String, #[props(default)] label: Option<String>) -> Elem
     rsx! {
         button {
             r#type: "button",
-            class: "inline-flex items-center gap-1 text-xs font-medium px-2 py-1 rounded-md bg-px-elevated border border-px-border text-px-ink-2 hover:text-px-ink hover:bg-px-hover px-press cursor-pointer",
+            class: "min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1 text-xs font-medium px-3 md:px-2 py-1 rounded-md bg-px-elevated border border-px-border text-px-ink-2 hover:text-px-ink hover:bg-px-hover px-press cursor-pointer",
             onclick: copy_now,
             if is_copied {
                 IconCheck {}
@@ -386,6 +447,8 @@ pub fn Figure(svg: &'static str, #[props(default)] wide: bool) -> Element {
 pub fn EmptyState(
     title: String,
     detail: String,
+    /// One of the line drawings in `figures.rs`; none when left out.
+    #[props(default)]
     svg: &'static str,
     #[props(default)] wide: bool,
     /// The way out, if there is one: a button, or the command to run on the gateway.
@@ -393,7 +456,9 @@ pub fn EmptyState(
 ) -> Element {
     rsx! {
         div { class: "px-empty",
-            Figure { svg, wide }
+            if !svg.is_empty() {
+                Figure { svg, wide }
+            }
             div { class: "text-sm font-semibold text-px-ink", "{title}" }
             div { class: "text-xs text-px-muted max-w-[44ch]", "{detail}" }
             div { class: "px-empty-action", {children} }
@@ -411,14 +476,17 @@ pub fn ModalShell(
 ) -> Element {
     rsx! {
         div {
-            class: "fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-[2px] px-scrim",
+            class: "fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-[2px] px-scrim",
             role: "dialog",
             "aria-modal": "true",
             onclick: move |_| on_close.call(()),
             div {
-                class: "w-full max-w-2xl max-h-[88vh] px-panel shadow-px-overlay flex flex-col overflow-hidden px-modal",
+                class: "w-full sm:max-w-2xl max-h-[92dvh] sm:max-h-[88vh] px-panel shadow-px-overlay flex flex-col overflow-hidden px-modal pb-safe sm:pb-0",
                 onclick: move |e| e.stop_propagation(),
-                div { class: "px-5 py-3.5 border-b border-px-border flex items-start justify-between gap-3 shrink-0",
+                div { class: "sm:hidden flex justify-center pt-2 pb-0.5 shrink-0",
+                    span { class: "w-9 h-1 rounded-full bg-px-border-strong" }
+                }
+                div { class: "px-4 sm:px-5 py-3 sm:py-3.5 border-b border-px-border flex items-start justify-between gap-3 shrink-0",
                     div { class: "min-w-0",
                         h2 { class: "text-sm font-semibold text-px-ink truncate", "{title}" }
                         if let Some(sub) = subtitle {
@@ -428,16 +496,16 @@ pub fn ModalShell(
                     button {
                         r#type: "button",
                         "aria-label": "Close dialog",
-                        class: "px-icon-btn",
+                        class: "px-icon-btn min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0",
                         onclick: move |_| on_close.call(()),
                         IconClose {}
                     }
                 }
-                div { class: "p-5 overflow-y-auto flex-1 space-y-4",
+                div { class: "p-4 sm:p-5 overflow-y-auto overscroll-contain flex-1 space-y-4",
                     {children}
                 }
                 if let Some(foot) = footer {
-                    div { class: "px-5 py-3 border-t border-px-border bg-px-elevated flex items-center justify-end gap-2 shrink-0",
+                    div { class: "px-4 sm:px-5 py-3 border-t border-px-border bg-px-elevated flex items-center justify-end gap-2 shrink-0",
                         {foot}
                     }
                 }
@@ -452,7 +520,7 @@ pub fn ToastStack(toasts: Vec<ToastItem>, on_dismiss: EventHandler<u64>) -> Elem
         return rsx! {};
     }
     rsx! {
-        div { class: "fixed bottom-4 right-4 z-50 flex flex-col gap-2 w-80 max-w-[calc(100vw-2rem)] pointer-events-none",
+        div { class: "fixed bottom-toast-mobile md:bottom-4 right-3 md:right-4 z-50 flex flex-col gap-2 w-80 max-w-[calc(100vw-1.5rem)] pointer-events-none",
             for toast in toasts {
                 {
                     let id = toast.id;

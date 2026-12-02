@@ -1,17 +1,84 @@
-//! Settings: a large modal over the app (Discord style) with its sections listed down the left.
-//! Account and app settings act where the gateway already supports them; gateway settings are
-//! shown read-only from the snapshot, since they are changed in the gateway's config.
+//! Settings: a workspace page (it opens in a tab like any other view) with its sections across the top.
+//! Account and app settings act where the gateway already supports them; gateway settings are shown
+//! read-only from the snapshot, since they are changed in the gateway's config.
 
 use dioxus::prelude::*;
+use serde::{Deserialize, Serialize};
 
-use crate::types::{AuthStatus, DashboardSnapshot, SessionRow};
-use crate::ui::components::{FloatField, ToggleSwitch};
+use crate::types::{DashboardSnapshot, SessionRow};
+use crate::ui::components::{FilterChip, FloatField, ToggleSwitch};
+
+/// Viewport width breakpoint at which the desktop sidebar automatically expands,
+/// following desktop-oriented breakpoints (`md` 960px, `lg` 1280px, `xl` 1920px,
+/// `xxl` 2560px, as in MudBlazor / Vuetify).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarBreakpoint {
+    /// Medium screens and up (`>= 960px`).
+    Md,
+    /// Large screens and up (`>= 1280px`).
+    Lg,
+    /// Extra-large screens and up (`>= 1920px`, default).
+    #[default]
+    Xl,
+    /// Ultra-wide / 1440p+ screens and up (`>= 2560px`).
+    Xxl,
+}
+
+impl SidebarBreakpoint {
+    pub const ALL: [Self; 4] = [Self::Md, Self::Lg, Self::Xl, Self::Xxl];
+
+    pub const fn min_width_px(self) -> u32 {
+        match self {
+            Self::Md => 960,
+            Self::Lg => 1280,
+            Self::Xl => 1920,
+            Self::Xxl => 2560,
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Md => "MD",
+            Self::Lg => "LG",
+            Self::Xl => "XL",
+            Self::Xxl => "XXL",
+        }
+    }
+
+    pub const fn width_label(self) -> &'static str {
+        match self {
+            Self::Md => "960px+",
+            Self::Lg => "1280px+",
+            Self::Xl => "1920px+",
+            Self::Xxl => "2560px+",
+        }
+    }
+}
+
+/// Persisted browser setting controlling automatic desktop sidebar expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SidebarAutoExpandConfig {
+    pub enabled: bool,
+    pub breakpoint: SidebarBreakpoint,
+}
+
+impl Default for SidebarAutoExpandConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            breakpoint: SidebarBreakpoint::Xl,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Section {
     Security,
     Sessions,
     Appearance,
+    Workspace,
     Logging,
     Backups,
     Headscale,
@@ -20,11 +87,24 @@ enum Section {
 }
 
 impl Section {
+    const ALL: [Section; 9] = [
+        Section::Security,
+        Section::Sessions,
+        Section::Appearance,
+        Section::Workspace,
+        Section::Logging,
+        Section::Backups,
+        Section::Headscale,
+        Section::Listeners,
+        Section::About,
+    ];
+
     fn title(self) -> &'static str {
         match self {
             Section::Security => "Admin & security",
             Section::Sessions => "Sessions",
             Section::Appearance => "Appearance",
+            Section::Workspace => "Tabs & splits",
             Section::Logging => "Logging",
             Section::Backups => "Backups",
             Section::Headscale => "Headscale",
@@ -34,202 +114,182 @@ impl Section {
     }
 }
 
-const GROUPS: &[(&str, &[Section])] = &[
-    ("Account", &[Section::Security, Section::Sessions]),
-    ("App", &[Section::Appearance]),
-    (
-        "Gateway",
-        &[
-            Section::Logging,
-            Section::Backups,
-            Section::Headscale,
-            Section::Listeners,
-        ],
-    ),
-];
-
 #[component]
-pub fn SettingsModal(
-    auth: AuthStatus,
-    snapshot: Option<DashboardSnapshot>,
-    theme_mode: &'static str,
-    on_theme: EventHandler<&'static str>,
-    on_logout: EventHandler<MouseEvent>,
-    on_close: EventHandler<()>,
+pub fn SettingsPanel(
+    snap: DashboardSnapshot,
+    listen_label: String,
+    light_mode: bool,
+    sidebar_expanded: bool,
+    sidebar_auto_expand: SidebarAutoExpandConfig,
+    on_set_light_mode: EventHandler<bool>,
+    on_set_sidebar_expanded: EventHandler<bool>,
+    on_set_sidebar_auto_expand: EventHandler<SidebarAutoExpandConfig>,
 ) -> Element {
     let mut section = use_signal(|| Section::Security);
     let current = *section.read();
+    // The saved choice (System / Dark / Light) is read back on each render; `light_mode` only says how the
+    // page looks right now. `picked` forces a render when a pick doesn't change that.
+    #[allow(unused_mut)]
+    let mut picked = use_signal(|| 0u32);
+    let _ = (*picked.read(), light_mode);
+    #[cfg(feature = "web")]
+    let theme_mode = crate::client::load_theme_mode();
+    #[cfg(not(feature = "web"))]
+    let theme_mode = "system";
+    let on_theme = use_callback(move |mode: &'static str| {
+        #[cfg(feature = "web")]
+        {
+            // the shell saves an explicit light/dark when told; saving the mode again afterwards keeps "system"
+            let light = crate::client::apply_theme_mode(mode);
+            on_set_light_mode.call(light);
+            crate::client::apply_theme_mode(mode);
+            let next = picked.peek().wrapping_add(1);
+            picked.set(next);
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            let _ = (mode, on_set_light_mode);
+        }
+    });
+
     rsx! {
-        div {
-            class: "fixed inset-0 z-50 flex items-center justify-center p-6 bg-black/55 backdrop-blur-[2px] px-scrim",
-            role: "dialog",
-            "aria-modal": "true",
-            "aria-label": "Settings",
-            tabindex: "-1",
-            onmounted: move |e| async move {
-                let _ = e.set_focus(true).await;
-            },
-            onkeydown: move |e: KeyboardEvent| {
-                if e.key() == Key::Escape {
-                    on_close.call(());
+        div { class: "space-y-5 px-page",
+            div { class: "flex items-center gap-1 flex-wrap select-none", role: "tablist", "aria-label": "Settings sections",
+                for s in Section::ALL {
+                    FilterChip { label: s.title(), active: s == current, onclick: move |_| section.set(s) }
                 }
-            },
-            onclick: move |_| on_close.call(()),
-            div {
-                class: "px-settings px-modal",
-                onclick: move |e| e.stop_propagation(),
-                nav { class: "px-settings-nav",
-                    for (group , items) in GROUPS.iter() {
-                        div { class: "mb-4",
-                            div { class: "px-label px-2.5 pb-1.5", "{group}" }
-                            for s in items.iter().copied() {
-                                SectionLink { s, current, onclick: move |_| section.set(s) }
+            }
+            div { class: "max-w-3xl",
+                match current {
+                    Section::Security => rsx! {
+                        // one panel, no label of its own: the section's name and each row already say what these are
+                        Group { label: "",
+                            ChangePassword {}
+                        }
+                    },
+                    Section::Sessions => rsx! { SessionsList {} },
+                    Section::Appearance => rsx! {
+                        Group { label: "Theme",
+                            Row { title: "Theme", sub: "System follows your device's light or dark setting",
+                                div { class: "px-seg", role: "radiogroup", "aria-label": "Theme",
+                                    for (mode , label) in [("system", "System"), ("dark", "Dark"), ("light", "Light")] {
+                                        button { r#type: "button", role: "radio",
+                                            "aria-checked": "{theme_mode == mode}",
+                                            class: if theme_mode == mode { "px-seg-on" } else { "" },
+                                            onclick: move |_| on_theme.call(mode), "{label}" }
+                                    }
+                                }
                             }
                         }
-                    }
-                    div { class: "h-px bg-px-border mx-2.5 mt-1 mb-3" }
-                    SectionLink { s: Section::About, current, onclick: move |_| section.set(Section::About) }
-                    button {
-                        r#type: "button",
-                        class: "px-settings-link text-px-crimson",
-                        onclick: move |e| on_logout.call(e),
-                        "Sign out"
-                    }
-                }
-                div { class: "px-settings-body",
-                    button {
-                        r#type: "button",
-                        class: "px-icon-btn absolute top-4 right-4 size-8",
-                        "aria-label": "Close settings",
-                        onclick: move |_| on_close.call(()),
-                        svg { width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2.2", stroke_linecap: "round",
-                            path { d: "M6 6l12 12M18 6L6 18" }
+                        // the sidebar only expands on desktop
+                        div { class: "hidden md:block",
+                            Group { label: "Sidebar",
+                                ToggleSwitch {
+                                    checked: sidebar_auto_expand.enabled,
+                                    label: "Auto-expand on wide screens".to_string(),
+                                    hint: Some("Expands at the chosen width and collapses below it. When off, it remembers how you left it.".to_string()),
+                                    onchange: move |enabled| {
+                                        on_set_sidebar_auto_expand.call(SidebarAutoExpandConfig {
+                                            enabled,
+                                            breakpoint: sidebar_auto_expand.breakpoint,
+                                        });
+                                    },
+                                }
+                                Row { title: "Expands at", sub: "{sidebar_auto_expand.breakpoint.width_label()}",
+                                    div { class: if sidebar_auto_expand.enabled { "px-seg" } else { "px-seg opacity-50" }, role: "radiogroup", "aria-label": "Auto-expand width",
+                                        for bp in SidebarBreakpoint::ALL {
+                                            button {
+                                                key: "bp-{bp.short_label()}",
+                                                r#type: "button",
+                                                role: "radio",
+                                                disabled: !sidebar_auto_expand.enabled,
+                                                "aria-checked": "{sidebar_auto_expand.breakpoint == bp}",
+                                                class: if sidebar_auto_expand.breakpoint == bp { "px-seg-on" } else { "" },
+                                                title: "{bp.width_label()}",
+                                                onclick: move |_| {
+                                                    on_set_sidebar_auto_expand.call(SidebarAutoExpandConfig { enabled: true, breakpoint: bp });
+                                                },
+                                                "{bp.short_label()}"
+                                            }
+                                        }
+                                    }
+                                }
+                                ToggleSwitch {
+                                    checked: sidebar_expanded,
+                                    label: "Expanded sidebar".to_string(),
+                                    hint: Some(if sidebar_auto_expand.enabled {
+                                        "For this session; resizing across the width above adjusts it again.".to_string()
+                                    } else {
+                                        "Remembered across sessions while auto-expand is off.".to_string()
+                                    }),
+                                    onchange: move |v| on_set_sidebar_expanded.call(v),
+                                }
+                            }
                         }
-                    }
-                    div { class: "px-settings-page",
-                        h1 { class: "font-display text-xl font-[650] mb-5", "{current.title()}" }
-                        {page(current, &auth, snapshot.as_ref(), theme_mode, on_theme, on_logout)}
-                    }
+                        Group { label: "Motion",
+                            Row { title: "Reduce motion", sub: "Follows your system's Reduce motion setting",
+                                span { class: "px-pill px-pill-neutral", "System" }
+                            }
+                        }
+                    },
+                    Section::Workspace => rsx! {
+                        Group { label: "",
+                            Row { title: "Open a view in a new tab", sub: "The same view can be open more than once",
+                                span { class: "px-chip-mono", "Middle-click its menu item" } }
+                            Row { title: "Open a view in a split to the right", sub: "",
+                                span { class: "px-chip-mono", "Alt / Ctrl / Cmd + Click" } }
+                            Row { title: "Open a view in a split below", sub: "",
+                                span { class: "px-chip-mono", "Shift + Alt / Ctrl + Click" } }
+                            Row { title: "Drop into any edge or pane", sub: "",
+                                span { class: "px-chip-mono", "Drag a menu item or tab" } }
+                        }
+                        p { class: "text-xs text-px-muted md:hidden", "Tabs and splits are for wider screens." }
+                    },
+                    Section::Logging => rsx! {
+                        Group { label: "",
+                            Row { title: "Global log level", sub: "",
+                                span { class: "px-chip-mono", "{snap.overview.log_level}" } }
+                            Row { title: "DNS query logging", sub: "",
+                                span { class: "px-chip-mono", if snap.overview.log_dns { "enabled" } else { "off" } } }
+                        }
+                        ReadOnlyNote {}
+                    },
+                    Section::Backups => rsx! {
+                        Group { label: "",
+                            Row { title: "Schedule", sub: "", span { class: "text-xs text-px-ink", "{snap.overview.backup_summary}" } }
+                        }
+                        ReadOnlyNote {}
+                    },
+                    Section::Headscale => rsx! {
+                        Group { label: "",
+                            Row { title: "Server", sub: "", span { class: "px-chip-mono", "{snap.overview.headscale_url}" } }
+                            Row { title: "Status", sub: "",
+                                span { class: "text-xs text-px-ink", if snap.overview.headscale_connected { "Connected" } else { "Not connected" } } }
+                            Row { title: "Nodes seen", sub: "",
+                                span { class: "text-xs text-px-ink", {crate::ui::components::plural(snap.headscale_nodes.len(), "node", "nodes")} } }
+                        }
+                        ReadOnlyNote {}
+                    },
+                    Section::Listeners => rsx! {
+                        Group { label: "Listening on",
+                            for l in snap.overview.listeners.iter() {
+                                Row { title: "{l.name}", sub: "{l.address}",
+                                    span { class: "px-pill px-pill-neutral", "{l.badge}" } }
+                            }
+                        }
+                        ReadOnlyNote {}
+                    },
+                    Section::About => rsx! {
+                        Group { label: "",
+                            Row { title: "Gateway GUI", sub: "", span { class: "px-chip-mono", "{listen_label}" } }
+                            Row { title: "Config revision", sub: "", span { class: "px-chip-mono", "{snap.overview.revision}" } }
+                            Row { title: "Firewall", sub: "", span { class: "px-chip-mono", "{snap.overview.firewall_backend}" } }
+                            Row { title: "Version", sub: "", span { class: "px-chip-mono", "{env!(\"CARGO_PKG_VERSION\")}" } }
+                        }
+                    },
                 }
             }
         }
-    }
-}
-
-#[component]
-fn SectionLink(s: Section, current: Section, onclick: EventHandler<MouseEvent>) -> Element {
-    let on = if s == current {
-        " px-settings-link-on"
-    } else {
-        ""
-    };
-    rsx! {
-        button {
-            r#type: "button",
-            class: "px-settings-link{on}",
-            "aria-current": if s == current { "page" } else { "false" },
-            onclick: move |e| onclick.call(e),
-            "{s.title()}"
-        }
-    }
-}
-
-fn page(
-    s: Section,
-    auth: &AuthStatus,
-    snap: Option<&DashboardSnapshot>,
-    theme_mode: &'static str,
-    on_theme: EventHandler<&'static str>,
-    on_logout: EventHandler<MouseEvent>,
-) -> Element {
-    let ov = snap.map(|s| &s.overview);
-    let user = auth.username.clone().unwrap_or_else(|| "admin".into());
-    match s {
-        Section::Security => rsx! {
-            // one panel, no label of its own: the page title and each row already say what these are
-            Group { label: "",
-                ChangePassword {}
-                Row { title: "Signed in as {user}", sub: "This browser",
-                    button { r#type: "button", class: "px-settings-btn", onclick: move |e| on_logout.call(e), "Sign out" }
-                }
-            }
-        },
-        Section::Sessions => rsx! { SessionsList {} },
-        Section::Appearance => rsx! {
-            Group { label: "Theme",
-                Row { title: "Theme", sub: "System follows your device's light or dark setting",
-                    div { class: "px-seg", role: "radiogroup", "aria-label": "Theme",
-                        for (mode , label) in [("system", "System"), ("dark", "Dark"), ("light", "Light")] {
-                            button { r#type: "button", role: "radio",
-                                "aria-checked": "{theme_mode == mode}",
-                                class: if theme_mode == mode { "px-seg-on" } else { "" },
-                                onclick: move |_| on_theme.call(mode), "{label}" }
-                        }
-                    }
-                }
-            }
-            Group { label: "Motion",
-                Row { title: "Reduce motion", sub: "Follows your system's Reduce motion setting",
-                    span { class: "px-pill px-pill-neutral", "System" }
-                }
-            }
-        },
-        Section::Logging => match ov {
-            Some(ov) => rsx! {
-                Group { label: "",
-                    Row { title: "Global log level", sub: "",
-                        span { class: "px-chip-mono", "{ov.log_level}" } }
-                    Row { title: "DNS query logging", sub: "",
-                        span { class: "px-chip-mono", if ov.log_dns { "enabled" } else { "off" } } }
-                }
-                ReadOnlyNote {}
-            },
-            None => rsx! { Loading {} },
-        },
-        Section::Backups => match ov {
-            Some(ov) => rsx! {
-                Group { label: "",
-                    Row { title: "Schedule", sub: "", span { class: "text-xs text-px-ink", "{ov.backup_summary}" } }
-                }
-                ReadOnlyNote {}
-            },
-            None => rsx! { Loading {} },
-        },
-        Section::Headscale => match (ov, snap) {
-            (Some(ov), Some(snap)) => rsx! {
-                Group { label: "",
-                    Row { title: "Server", sub: "", span { class: "px-chip-mono", "{ov.headscale_url}" } }
-                    Row { title: "Status", sub: "",
-                        span { class: "text-xs text-px-ink", if ov.headscale_connected { "Connected" } else { "Not connected" } } }
-                    Row { title: "Nodes seen", sub: "",
-                        span { class: "text-xs text-px-ink", "{crate::ui::components::plural(snap.headscale_nodes.len(), \"node\", \"nodes\")}" } }
-                }
-                ReadOnlyNote {}
-            },
-            _ => rsx! { Loading {} },
-        },
-        Section::Listeners => match ov {
-            Some(ov) => rsx! {
-                Group { label: "Listening on",
-                    for l in ov.listeners.iter() {
-                        Row { title: "{l.name}", sub: "{l.address}",
-                            span { class: "px-pill px-pill-neutral", "{l.badge}" } }
-                    }
-                }
-                ReadOnlyNote {}
-            },
-            None => rsx! { Loading {} },
-        },
-        Section::About => rsx! {
-            Group { label: "",
-                Row { title: "Gateway GUI", sub: "", span { class: "px-chip-mono", "{auth.listen_label}" } }
-                if let Some(ov) = ov {
-                    Row { title: "Config revision", sub: "", span { class: "px-chip-mono", "{ov.revision}" } }
-                    Row { title: "Firewall", sub: "", span { class: "px-chip-mono", "{ov.firewall_backend}" } }
-                }
-                Row { title: "Version", sub: "", span { class: "px-chip-mono", "{env!(\"CARGO_PKG_VERSION\")}" } }
-            }
-        },
     }
 }
 
@@ -316,7 +376,12 @@ fn ChangePassword() -> Element {
                     new_password: pw,
                     sign_out_others: others,
                 };
-                match crate::client::post_json::<_, AuthStatus>("/api/auth/password", &body).await {
+                match crate::client::post_json::<_, crate::types::AuthStatus>(
+                    "/api/auth/password",
+                    &body,
+                )
+                .await
+                {
                     Ok(_) => {
                         current.set(String::new());
                         new_pw.set(String::new());
@@ -500,6 +565,29 @@ fn SessionsList() -> Element {
                     p { class: "text-xs text-px-muted -mt-3", "No other browsers are signed in." }
                 }
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_auto_expand_defaults_to_xl_and_round_trips() {
+        let cfg = SidebarAutoExpandConfig::default();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.breakpoint, SidebarBreakpoint::Xl);
+        assert_eq!(cfg.breakpoint.min_width_px(), 1920);
+
+        for bp in SidebarBreakpoint::ALL {
+            let sample = SidebarAutoExpandConfig {
+                enabled: bp != SidebarBreakpoint::Md,
+                breakpoint: bp,
+            };
+            let json = serde_json::to_string(&sample).expect("serialize");
+            let parsed: SidebarAutoExpandConfig = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(parsed, sample);
         }
     }
 }

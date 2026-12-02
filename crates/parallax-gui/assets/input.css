@@ -2,7 +2,9 @@
 @source "../src";
 
 /*
- * Parallax Aperture design tokens (UniFi OS-inspired dark-first control room).
+ * Parallax web GUI design tokens aligned with the official Parallax brand
+ * palette (`assets/README.md`: near-black #0B0C0E, plate #1C1D1F/#161517,
+ * Bead grey #D9D9D9, ink #ECEEF2/#111214, Laser red #FF3B26).
  * Edit colors, radii, and fonts here and run `./dev/build-gui-assets.sh` to
  * restyle the entire web GUI without touching Rust.
  */
@@ -104,6 +106,11 @@
     color: var(--px-ink);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
+    min-height: 100dvh;
+  }
+
+  button, a {
+    -webkit-tap-highlight-color: transparent;
   }
 }
 
@@ -331,22 +338,20 @@ main { scrollbar-gutter: stable; }
 .light .px-rail-active { background: rgb(0 0 0 / .07); }
 
 /* Tooltip for the sidebar's icon buttons: a small rounded label to the right of the button, in place
-   of the browser's own (title) tooltip. The text comes from data-tip. It waits a moment before
-   showing, so sweeping the pointer down the rail doesn't flash every label. */
-.px-tip::after {
-  content: attr(data-tip); position: absolute; left: calc(100% + 12px); top: 50%; z-index: 40;
-  padding: 6px 10px; border-radius: 9px; white-space: nowrap; pointer-events: none;
-  font-family: var(--font-sans, inherit); font-size: 13px; font-weight: 550; line-height: 1.2; letter-spacing: 0;
+   of the browser's own (title) tooltip. The text comes from data-tip. One shared box, placed by the
+   script in pages.rs with fixed positioning, because the sidebar scrolls and would clip a label drawn
+   inside it. It waits a moment before showing, so sweeping down the rail doesn't flash every label. */
+.px-tipbox {
+  position: fixed; left: 0; top: 0; z-index: 60; max-width: 320px;
+  padding: 6px 10px; border-radius: 9px; pointer-events: none;
+  font-family: var(--font-sans, inherit); font-size: 13px; font-weight: 550; line-height: 1.3; letter-spacing: 0;
   color: var(--px-ink); background: var(--px-elevated);
   box-shadow: 0 0 0 1px var(--px-edge), 0 6px 16px rgb(0 0 0 / .28), 0 2px 4px rgb(0 0 0 / .18);
   opacity: 0; transform: translate(-4px, -50%);
   transition: opacity 120ms ease, transform 160ms var(--ease-out-strong);
 }
-.px-tip:focus-visible::after { opacity: 1; transform: translate(0, -50%); }
-@media (hover: hover) and (pointer: fine) {
-  .px-tip:hover::after { opacity: 1; transform: translate(0, -50%); transition-delay: 350ms; }
-}
-@media (prefers-reduced-motion: reduce) { .px-tip::after { transition: opacity 120ms ease; transform: translate(0, -50%); } }
+.px-tipbox.on { opacity: 1; transform: translate(0, -50%); transition-delay: 350ms; }
+@media (prefers-reduced-motion: reduce) { .px-tipbox, .px-tipbox.on { transition: opacity 120ms ease; transform: translate(0, -50%); } }
 
 /* Settings: a large modal (Discord style) with its sections down the left. */
 @layer components {
@@ -490,3 +495,35 @@ main { scrollbar-gutter: stable; }
 .px-arrow { flex-shrink: 0; transition: transform 150ms var(--ease-out-strong); }
 @media (hover: hover) and (pointer: fine) { .px-go:hover .px-arrow { transform: translateX(2px); } }
 @media (prefers-reduced-motion: reduce) { .px-arrow { transition: none; } .px-go:hover .px-arrow { transform: none; } }
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pb-mobile-nav {
+  padding-bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+}
+
+.bottom-toast-mobile {
+  bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+}
+
+/* Theme-switched brand lockups (zero-FOWT via synchronous theme.js). */
+.px-brand-dark {
+  display: block;
+}
+
+.px-brand-light {
+  display: none;
+}
+
+.light .px-brand-dark {
+  display: none;
+}
+
+.light .px-brand-light {
+  display: block;
+}

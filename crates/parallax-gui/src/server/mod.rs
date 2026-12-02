@@ -199,8 +199,25 @@ pub fn router(state: GuiState) -> Router {
         .route("/grants", get(pages::index_page))
         .route("/networks", get(pages::index_page))
         .route("/logs", get(pages::index_page))
+        .route("/settings", get(pages::index_page))
         .route("/healthz", get(pages::healthz))
-        .route("/favicon.svg", get(pages::favicon_svg))
+        .route("/favicon.ico", get(pages::gateway_icon))
+        .route("/favicon-32.png", get(pages::gateway_icon))
+        .route("/favicon-180.png", get(pages::gateway_icon))
+        .route("/favicon.svg", get(pages::gateway_icon))
+        .route("/apple-touch-icon.png", get(pages::gateway_icon))
+        .route("/icon-192.png", get(pages::gateway_icon))
+        .route("/icon-512.png", get(pages::gateway_icon))
+        .route("/icon-maskable-512.png", get(pages::gateway_icon))
+        .route("/favicon-connected.svg", get(pages::gateway_icon))
+        .route("/favicon-connected-32.png", get(pages::gateway_icon))
+        .route("/favicon-connecting.svg", get(pages::gateway_icon))
+        .route("/favicon-connecting-32.png", get(pages::gateway_icon))
+        .route("/favicon-disconnected.svg", get(pages::gateway_icon))
+        .route("/favicon-disconnected-32.png", get(pages::gateway_icon))
+        .route("/favicon-attention.svg", get(pages::gateway_icon))
+        .route("/favicon-attention-32.png", get(pages::gateway_icon))
+        .route("/brand/{name}", get(pages::brand_asset))
         .route("/manifest.webmanifest", get(pages::manifest_webmanifest))
         .route("/assets/boot.js", get(pages::asset_boot_js))
         .route("/assets/theme.js", get(pages::asset_theme_js))
@@ -649,6 +666,8 @@ mod tests {
         assert_eq!(snap.topology.grants.len(), 2);
 
         // Authenticated SSR renders the requested URL route directly.
+        // `/` lands on Overview by default, includes PWA meta tags and mobile
+        // navigation, and never auto-opens the inspector on load.
         let (st, _, html) = call(
             &mut app,
             Request::builder()
@@ -660,11 +679,126 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert!(
+            html.contains("<title>Overview · Parallax</title>"),
+            "{html}"
+        );
+        assert!(html.contains("Gateway is running"), "{html}");
+        assert!(html.contains("viewport-fit=cover"), "{html}");
+        assert!(html.contains("apple-mobile-web-app-capable"), "{html}");
+        assert!(html.contains("href=\"/brand/mark-color.svg\""), "{html}");
+        assert!(html.contains("href=\"/apple-touch-icon.png\""), "{html}");
+        assert!(html.contains("Mobile navigation"), "{html}");
+        assert!(html.contains("Expand sidebar"), "{html}");
+        assert!(html.contains("Convert to tabs"), "{html}");
+        assert!(
+            !html.contains("Pane tabs"),
+            "simple single-view layout should be default until tabbed mode is started"
+        );
+        assert!(html.contains("Notifications"), "{html}");
+        assert!(
+            !html.contains("What can this peer reach?"),
+            "inspector must not auto-open on initial load"
+        );
+
+        let (st, _, html) = call(
+            &mut app,
+            Request::builder()
+                .uri("/settings")
+                .header(COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            html.contains("<title>Settings · Parallax</title>"),
+            "{html}"
+        );
+        assert!(html.contains("Settings sections"), "{html}");
+        assert!(html.contains("Change password"), "{html}");
+
+        // Brand & gateway icon routes serve the embedded official assets.
+        for (uri, expected_ct) in [
+            ("/favicon.ico", "image/x-icon"),
+            ("/favicon-32.png", "image/png"),
+            ("/favicon-180.png", "image/png"),
+            ("/favicon.svg", "image/svg+xml"),
+            ("/apple-touch-icon.png", "image/png"),
+            ("/icon-192.png", "image/png"),
+            ("/icon-512.png", "image/png"),
+            ("/icon-maskable-512.png", "image/png"),
+            ("/favicon-connected.svg", "image/svg+xml"),
+            ("/favicon-connecting.svg", "image/svg+xml"),
+            ("/favicon-disconnected.svg", "image/svg+xml"),
+            ("/favicon-attention.svg", "image/svg+xml"),
+            ("/favicon-connected-32.png", "image/png"),
+            ("/brand/mark.svg", "image/svg+xml"),
+            ("/brand/mark-color.svg", "image/svg+xml"),
+            ("/brand/mark-color-32.png", "image/png"),
+            ("/brand/wordmark-dark.svg", "image/svg+xml"),
+            ("/brand/wordmark-light.svg", "image/svg+xml"),
+            ("/brand/lockup-dark.svg", "image/svg+xml"),
+            ("/brand/lockup-light.svg", "image/svg+xml"),
+            ("/brand/lockup-stacked-dark.svg", "image/svg+xml"),
+            ("/brand/lockup-stacked-light.svg", "image/svg+xml"),
+        ] {
+            let (st, hdrs, body) = call(
+                &mut app,
+                Request::builder().uri(uri).body(Body::empty()).unwrap(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "GET {uri}");
+            assert!(!body.is_empty(), "GET {uri} returned empty body");
+            let ct = hdrs
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                ct.starts_with(expected_ct),
+                "GET {uri}: expected {expected_ct}, got {ct}"
+            );
+        }
+
+        let (st, _, html) = call(
+            &mut app,
+            Request::builder()
+                .uri("/topology")
+                .header(COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
             html.contains("<title>Topology · Parallax</title>"),
             "{html}"
         );
         assert!(html.contains("sister-phone"), "{html}");
-        assert!(html.contains("What can this peer reach?"), "{html}");
+        assert!(html.contains("Topology stages"), "{html}");
+        assert!(
+            !html.contains("What can this peer reach?"),
+            "inspector must not auto-open on topology load"
+        );
+
+        let (st, _, html) = call(
+            &mut app,
+            Request::builder()
+                .uri("/peers")
+                .header(COOKIE, &cookie_pair)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            html.contains("<title>Peers & Users · Parallax</title>"),
+            "{html}"
+        );
+        assert!(html.contains("sister-phone"), "{html}");
+        assert!(
+            !html.contains("What can this peer reach?"),
+            "inspector must not auto-open on peers load"
+        );
 
         let (st, _, html) = call(
             &mut app,

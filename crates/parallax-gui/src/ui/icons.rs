@@ -1,66 +1,105 @@
-//! SVG logo and icon components for the Parallax Aperture UI.
+//! Brand artwork and SVG icon components for the Parallax Gateway UI.
 
 use dioxus::prelude::*;
 
+/// Official Parallax Bead mark (dark rounded plate with grey beams).
 #[component]
-pub fn BeadMark(size: u32) -> Element {
-    // The Parallax mark (assets/brand/mark.svg): Bead high on the right, his two beams
-    // swept toward you with an air gap between them, on the dark tile.
+pub fn ParallaxMark(size: u32) -> Element {
     rsx! {
-        svg {
+        img {
+            src: "/brand/mark.svg",
+            alt: "Parallax",
             width: "{size}",
             height: "{size}",
-            view_box: "0 0 1024 1024",
-            defs {
-                clipPath { id: "px-mark-clip", rect { width: "1024", height: "1024", rx: "224" } }
+            class: "block shrink-0 select-none",
+            style: "width:{size}px;height:{size}px;",
+            draggable: "false",
+        }
+    }
+}
+
+/// 3D rendered Parallax Bead icon (chrome sphere with glowing Laser red beams).
+#[component]
+pub fn ParallaxMarkColor(size: u32) -> Element {
+    rsx! {
+        img {
+            src: "/icon-192.png",
+            alt: "Parallax",
+            width: "{size}",
+            height: "{size}",
+            class: "block shrink-0 select-none rounded-[22%] ring-1 ring-white/10 shadow-md",
+            style: "width:{size}px;height:{size}px;",
+            draggable: "false",
+        }
+    }
+}
+
+/// Official outlined Allo `Parallax` wordmark alone, theme-switched purely via CSS.
+#[component]
+pub fn ParallaxWordmark(height: u32) -> Element {
+    rsx! {
+        span { class: "inline-flex items-center min-w-0 select-none",
+            img {
+                src: "/brand/wordmark-dark.svg",
+                alt: "Parallax",
+                class: "px-brand-dark w-auto max-w-full object-contain",
+                style: "height:{height}px;",
+                draggable: "false",
             }
-            g { clip_path: "url(#px-mark-clip)",
-                rect { width: "1024", height: "1024", rx: "224", fill: "#1a1b1e" }
-                rect { x: "465", y: "83", width: "492", height: "492", rx: "246", fill: "#D9D9D9" }
-                rect { x: "496", y: "226", width: "44", height: "112", rx: "22", fill: "#D9D9D9" }
-                rect { x: "667", y: "233", width: "70", height: "118", rx: "35", fill: "#D9D9D9" }
-                path { d: "M667 268A35 35 0 0 1 737 268V316L512 1324L-22 1324Z", fill: "#D9D9D9", stroke: "#19191B", stroke_width: "14" }
-                path { d: "M737 316L669 624L704 618L739 316Z", fill: "#19191B", stroke: "#19191B", stroke_width: "8" }
-                path { d: "M518 338L300 450L312 520Z", fill: "#19191B", stroke: "#19191B", stroke_width: "8" }
-                rect { x: "496", y: "226", width: "44", height: "112", rx: "22", fill: "#D9D9D9" }
-                path { d: "M-300 491L518 226A22 22 0 0 1 540 248V316A22 22 0 0 1 518 338L-300 758Z", fill: "#D9D9D9", stroke: "#19191B", stroke_width: "14" }
+            img {
+                src: "/brand/wordmark-light.svg",
+                alt: "Parallax",
+                class: "px-brand-light w-auto max-w-full object-contain",
+                style: "height:{height}px;",
+                draggable: "false",
             }
         }
     }
 }
 
-/// Bead on his own: the sphere and his two eyes, no tile and no beams. Takes the ink colour,
-/// so it follows the theme.
+/// Official horizontal Parallax lockup (Bead mark + outlined Allo wordmark),
+/// switched between dark and light variants purely via CSS for zero-FOWT paint.
 #[component]
-pub fn BeadSolo(size: u32) -> Element {
+pub fn ParallaxLockup(height: u32) -> Element {
     rsx! {
-        svg {
-            width: "{size}",
-            height: "{size}",
-            view_box: "455 73 512 512",
-            "aria-hidden": "true",
-            class: "text-px-ink",
-            circle { cx: "711", cy: "329", r: "246", fill: "currentColor" }
-            rect { x: "496", y: "226", width: "44", height: "112", rx: "22", fill: "var(--px-rail)" }
-            rect { x: "667", y: "233", width: "70", height: "118", rx: "35", fill: "var(--px-rail)" }
+        span { class: "inline-flex items-center justify-center max-w-full shrink-0 select-none",
+            img {
+                src: "/brand/lockup-dark.svg",
+                alt: "Parallax",
+                class: "px-brand-dark w-auto max-w-full object-contain shrink-0",
+                style: "height:{height}px;",
+                draggable: "false",
+            }
+            img {
+                src: "/brand/lockup-light.svg",
+                alt: "Parallax",
+                class: "px-brand-light w-auto max-w-full object-contain shrink-0",
+                style: "height:{height}px;",
+                draggable: "false",
+            }
         }
     }
 }
 
-/// A Kubai line icon (icons.kubai.design, MIT) that acts out its object when its button is
-/// hovered (`trigger="parent"`). Until the element script loads, the span holds its size.
+/// Official stacked Parallax lockup for centered surfaces like sign-in/setup.
 #[component]
-pub fn Kubai(name: &'static str, #[props(default)] active: bool) -> Element {
-    // the current page's icon is solid; the rest are lines
-    let variant = if active { "fill" } else { "outline" };
-    let html = format!(
-        r#"<kubai-icon name="{name}" icon-style="line" variant="{variant}" stroke-width="1.75" size="18" trigger="parent"></kubai-icon>"#
-    );
+pub fn ParallaxLockupStacked(height: u32) -> Element {
     rsx! {
-        span {
-            class: "inline-flex size-[18px] items-center justify-center",
-            "aria-hidden": "true",
-            dangerous_inner_html: "{html}",
+        span { class: "inline-flex items-center justify-center shrink-0 select-none",
+            img {
+                src: "/brand/lockup-stacked-dark.svg",
+                alt: "Parallax",
+                class: "px-brand-dark w-auto shrink-0",
+                style: "height:{height}px;",
+                draggable: "false",
+            }
+            img {
+                src: "/brand/lockup-stacked-light.svg",
+                alt: "Parallax",
+                class: "px-brand-light w-auto shrink-0",
+                style: "height:{height}px;",
+                draggable: "false",
+            }
         }
     }
 }
@@ -186,12 +225,199 @@ pub fn IconAlert() -> Element {
     }
 }
 
-/// "Goes there": an arrow in the sidebar icons' line weight. It nudges right when its button is hovered.
+#[component]
+pub fn IconMore() -> Element {
+    rsx! {
+        svg { width: "16", height: "16", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2",
+            circle { cx: "5", cy: "12", r: "1.5", fill: "currentColor" }
+            circle { cx: "12", cy: "12", r: "1.5", fill: "currentColor" }
+            circle { cx: "19", cy: "12", r: "1.5", fill: "currentColor" }
+        }
+    }
+}
+
+#[component]
+pub fn IconRefresh() -> Element {
+    rsx! {
+        svg { width: "15", height: "15", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.9",
+            path { d: "M21 12a9 9 0 1 1-2.64-6.36" }
+            path { d: "M21 3v6h-6" }
+        }
+    }
+}
+
+#[component]
+pub fn IconChevronRight() -> Element {
+    rsx! {
+        svg { width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2",
+            path { d: "M9 6l6 6-6 6" }
+        }
+    }
+}
+
+#[component]
+pub fn IconSidebarToggle(expanded: bool) -> Element {
+    rsx! {
+        svg { width: "15", height: "15", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.8",
+            rect { x: "3", y: "4", width: "18", height: "16", rx: "2" }
+            path { d: "M9 4v16" }
+            if expanded {
+                path { d: "M15 9l-3 3 3 3" }
+            } else {
+                path { d: "M13 9l3 3-3 3" }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn IconSettings() -> Element {
+    rsx! {
+        svg { width: "16", height: "16", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.8",
+            circle { cx: "12", cy: "12", r: "3" }
+            path { d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" }
+        }
+    }
+}
+
+#[component]
+pub fn IconBell() -> Element {
+    rsx! {
+        svg { width: "16", height: "16", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.8",
+            path { d: "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" }
+            path { d: "M13.73 21a2 2 0 0 1-3.46 0" }
+        }
+    }
+}
+
+#[component]
+pub fn IconPlus() -> Element {
+    rsx! {
+        svg { width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2",
+            path { d: "M12 5v14M5 12h14" }
+        }
+    }
+}
+
+#[component]
+pub fn IconSinglePane() -> Element {
+    rsx! {
+        svg { width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.8",
+            rect { x: "3", y: "4", width: "18", height: "16", rx: "2" }
+        }
+    }
+}
+
+#[component]
+pub fn IconSplitHorizontal() -> Element {
+    rsx! {
+        svg { width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.8",
+            rect { x: "3", y: "4", width: "18", height: "16", rx: "2" }
+            path { d: "M12 4v16" }
+        }
+    }
+}
+
+#[component]
+pub fn IconSplitVertical() -> Element {
+    rsx! {
+        svg { width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.8",
+            rect { x: "3", y: "4", width: "18", height: "16", rx: "2" }
+            path { d: "M3 12h18" }
+        }
+    }
+}
+
+#[component]
+pub fn IconBookmark() -> Element {
+    rsx! {
+        svg { width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.8",
+            path { d: "M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" }
+        }
+    }
+}
+
+#[component]
+pub fn IconArrowLeft() -> Element {
+    rsx! {
+        svg { width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round",
+            path { d: "M19 12H5" }
+            path { d: "M12 19l-7-7 7-7" }
+        }
+    }
+}
+
 #[component]
 pub fn IconArrowRight() -> Element {
     rsx! {
-        svg { class: "px-arrow", width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.75", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true",
-            path { d: "M5 12h14M13 6l6 6-6 6" }
+        svg { width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round",
+            path { d: "M5 12h14" }
+            path { d: "M12 5l7 7-7 7" }
+        }
+    }
+}
+
+// --- From the redesign branch: Bead drawn inline (theme-coloured), the Kubai sidebar icons, the arrow.
+
+#[component]
+pub fn BeadMark(size: u32) -> Element {
+    // The Parallax mark (assets/brand/mark.svg): Bead high on the right, his two beams
+    // swept toward you with an air gap between them, on the dark tile.
+    rsx! {
+        svg {
+            width: "{size}",
+            height: "{size}",
+            view_box: "0 0 1024 1024",
+            defs {
+                clipPath { id: "px-mark-clip", rect { width: "1024", height: "1024", rx: "224" } }
+            }
+            g { clip_path: "url(#px-mark-clip)",
+                rect { width: "1024", height: "1024", rx: "224", fill: "#1a1b1e" }
+                rect { x: "465", y: "83", width: "492", height: "492", rx: "246", fill: "#D9D9D9" }
+                rect { x: "496", y: "226", width: "44", height: "112", rx: "22", fill: "#D9D9D9" }
+                rect { x: "667", y: "233", width: "70", height: "118", rx: "35", fill: "#D9D9D9" }
+                path { d: "M667 268A35 35 0 0 1 737 268V316L512 1324L-22 1324Z", fill: "#D9D9D9", stroke: "#19191B", stroke_width: "14" }
+                path { d: "M737 316L669 624L704 618L739 316Z", fill: "#19191B", stroke: "#19191B", stroke_width: "8" }
+                path { d: "M518 338L300 450L312 520Z", fill: "#19191B", stroke: "#19191B", stroke_width: "8" }
+                rect { x: "496", y: "226", width: "44", height: "112", rx: "22", fill: "#D9D9D9" }
+                path { d: "M-300 491L518 226A22 22 0 0 1 540 248V316A22 22 0 0 1 518 338L-300 758Z", fill: "#D9D9D9", stroke: "#19191B", stroke_width: "14" }
+            }
+        }
+    }
+}
+
+/// Bead on his own: the sphere and his two eyes, no tile and no beams. Takes the ink colour,
+/// so it follows the theme.
+#[component]
+pub fn BeadSolo(size: u32) -> Element {
+    rsx! {
+        svg {
+            width: "{size}",
+            height: "{size}",
+            view_box: "455 73 512 512",
+            "aria-hidden": "true",
+            class: "text-px-ink",
+            circle { cx: "711", cy: "329", r: "246", fill: "currentColor" }
+            rect { x: "496", y: "226", width: "44", height: "112", rx: "22", fill: "var(--px-rail)" }
+            rect { x: "667", y: "233", width: "70", height: "118", rx: "35", fill: "var(--px-rail)" }
+        }
+    }
+}
+
+/// A Kubai line icon (icons.kubai.design, MIT) that acts out its object when its button is
+/// hovered (`trigger="parent"`). Until the element script loads, the span holds its size.
+#[component]
+pub fn Kubai(name: &'static str, #[props(default)] active: bool) -> Element {
+    // the current page's icon is solid; the rest are lines
+    let variant = if active { "fill" } else { "outline" };
+    let html = format!(
+        r#"<kubai-icon name="{name}" icon-style="line" variant="{variant}" stroke-width="1.75" size="18" trigger="parent"></kubai-icon>"#
+    );
+    rsx! {
+        span {
+            class: "inline-flex size-[18px] items-center justify-center",
+            "aria-hidden": "true",
+            dangerous_inner_html: "{html}",
         }
     }
 }
