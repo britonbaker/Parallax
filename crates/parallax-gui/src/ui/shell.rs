@@ -264,6 +264,8 @@ pub fn AppShell(
     // tabs and splits are on unless turned off in Settings; a single tab just can't be closed
     let mut tabbed_mode = use_signal(|| true);
     let mut inspector_open = use_signal(|| false);
+    // Settings is a modal over whatever page is showing, not a page of its own
+    let mut settings_open = use_signal(|| false);
     #[allow(unused_mut)]
     let mut sidebar_expanded = use_signal(|| false);
     #[allow(unused_mut)]
@@ -436,6 +438,12 @@ pub fn AppShell(
     };
 
     let navigate_focus = move |target: NavView| {
+        if target == NavView::Settings {
+            let (mut so, mut more) = (settings_open, more_sheet_open);
+            more.set(false);
+            so.set(true);
+            return;
+        }
         let mut workspace = workspace;
         let mut more_sheet_open = more_sheet_open;
         let mut notifications_open = notifications_open;
@@ -564,6 +572,11 @@ pub fn AppShell(
     });
 
     let open_new_tab_active = move |target: NavView| {
+        if target == NavView::Settings {
+            let mut so = settings_open;
+            so.set(true);
+            return;
+        }
         let mut workspace = workspace;
         let mut more_sheet_open = more_sheet_open;
         let mut layouts_open = layouts_open;
@@ -582,6 +595,11 @@ pub fn AppShell(
     };
 
     let split_active_with = move |target: NavView, axis: SplitAxis| {
+        if target == NavView::Settings {
+            let mut so = settings_open;
+            so.set(true);
+            return;
+        }
         let mut workspace = workspace;
         let mut layouts_open = layouts_open;
         let mut tab_menu_pane = tab_menu_pane;
@@ -686,9 +704,18 @@ pub fn AppShell(
                 restored = true;
             }
         }
+        // /settings is the modal, over whatever page was showing (a layout saved when Settings was a page may
+        // still hold it as a tab: that tab becomes Overview)
+        let wants_settings = path_view == NavView::Settings;
+        if wants_settings {
+            settings_open.set(true);
+        }
+        if workspace.peek().active_view() == NavView::Settings {
+            workspace.write().replace_active_view(NavView::Overview);
+        }
         // A link names a page: bring it forward without overwriting a tab. The bare root (the bookmark and
         // app start URL) names nothing, so a restored workspace keeps the tab it had.
-        if restored && (pathname.is_empty() || pathname == "/") {
+        if wants_settings || (restored && (pathname.is_empty() || pathname == "/")) {
             path_view = workspace.peek().active_view();
             crate::client::replace_path(path_view.path());
         } else if workspace.peek().active_view() != path_view {
@@ -725,6 +752,7 @@ pub fn AppShell(
                 let mut more_cb = more_sheet_open;
                 let mut notif_cb = notifications_open;
                 let mut insp_cb = inspector_open;
+                let mut settings_cb = settings_open;
                 let rt_pop = runtime.clone();
                 let closure =
                     Closure::<dyn FnMut(web_sys::Event)>::new(move |_ev: web_sys::Event| {
@@ -734,6 +762,10 @@ pub fn AppShell(
                             notif_cb.set(false);
                             if !matches!(view, NavView::Topology | NavView::Peers) {
                                 insp_cb.set(false);
+                            }
+                            if view == NavView::Settings {
+                                settings_cb.set(true);
+                                return;
                             }
                             let tabbed = *tabbed_mode.peek();
                             ws_cb.write().show_view(view, tabbed);
@@ -762,6 +794,7 @@ pub fn AppShell(
                 let mut menu_esc = tab_menu_pane;
                 let mut ctx_esc = tab_context_menu;
                 let mut insp_esc = inspector_open;
+                let mut settings_esc = settings_open;
                 let mut zoom_esc = zoomed_pane;
                 let mut zoom_motion_esc = zoom_motion;
                 let rt_key = runtime.clone();
@@ -774,7 +807,9 @@ pub fn AppShell(
                             return;
                         }
                         rt_key.in_scope(scope, || {
-                            if ctx_esc.peek().is_some() {
+                            if *settings_esc.peek() {
+                                settings_esc.set(false);
+                            } else if ctx_esc.peek().is_some() {
                                 ctx_esc.set(None);
                             } else if menu_esc.peek().is_some() {
                                 menu_esc.set(None);
@@ -1254,6 +1289,7 @@ pub fn AppShell(
             let is_more_open = *more_sheet_open.read();
             let is_notif_open = *notifications_open.read();
             let is_inspector_open = *inspector_open.read();
+            let is_settings_open = *settings_open.read();
             let active_sel_node = active_tab_opt
                 .as_ref()
                 .and_then(|t| t.selected_node.clone());
@@ -1900,14 +1936,14 @@ pub fn AppShell(
                                 RailButton {
                                     label: "Settings",
                                     tooltip: Some(nav_tooltip(NavView::Settings)),
-                                    active: view == NavView::Settings,
+                                    active: is_settings_open,
                                     expanded: is_expanded,
                                     draggable: is_tabbed,
                                     onclick: move |ev| handle_nav_click(NavView::Settings, ev),
                                     onmousedown: Some(EventHandler::new(move |ev| handle_nav_mousedown(NavView::Settings, ev))),
                                     ondragstart: Some(EventHandler::new(move |ev| handle_nav_dragstart(NavView::Settings, ev))),
                                     ondragend: Some(EventHandler::new(handle_dragend)),
-                                    {nav_icon_for(NavView::Settings, view == NavView::Settings)}
+                                    {nav_icon_for(NavView::Settings, is_settings_open)}
                                 }
                                 RailButton {
                                     label: "Sign out",
@@ -2260,6 +2296,29 @@ pub fn AppShell(
                                         sync_url(v);
                                     },
                                     on_dismiss: move |_| tab_context_menu.set(None),
+                                }
+                            }
+                        }
+                    }
+
+                    // Settings: a modal over the page. A click outside it, its close button or Esc closes it.
+                    if is_settings_open {
+                        if let Some(snap) = snap_opt.clone() {
+                            div { class: "px-settings-overlay",
+                                onclick: move |_| settings_open.set(false),
+                                div { class: "px-settings-wrap",
+                                    onclick: move |e| e.stop_propagation(),
+                                    SettingsPanel {
+                                        snap,
+                                        listen_label: listen_label.clone(),
+                                        light_mode: is_light,
+                                        sidebar_expanded: is_expanded,
+                                        sidebar_auto_expand: auto_expand_cfg,
+                                        on_set_light_mode: set_light_mode,
+                                        on_set_sidebar_expanded: set_sidebar_expanded,
+                                        on_set_sidebar_auto_expand: set_sidebar_auto_expand,
+                                        on_close: move |_| settings_open.set(false),
+                                    }
                                 }
                             }
                         }

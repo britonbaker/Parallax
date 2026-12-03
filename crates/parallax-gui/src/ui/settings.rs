@@ -6,7 +6,7 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{DashboardSnapshot, SessionRow};
-use crate::ui::components::{CopyCommand, FilterChip, FloatField, ToggleSwitch};
+use crate::ui::components::{CopyCommand, FloatField, ToggleSwitch};
 
 /// Viewport width breakpoint at which the desktop sidebar automatically expands,
 /// following desktop-oriented breakpoints (`md` 960px, `lg` 1280px, `xl` 1920px,
@@ -96,16 +96,21 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 9] = [
-        Section::Security,
-        Section::Sessions,
-        Section::Appearance,
-        Section::Workspace,
-        Section::Logging,
-        Section::Backups,
-        Section::Headscale,
-        Section::Listeners,
-        Section::About,
+    /// The sections as the modal lists them: what is yours, how the app looks and works, what the gateway is
+    /// set to (read-only here), and the rest.
+    const GROUPS: [(&'static str, &'static [Section]); 4] = [
+        ("Account", &[Section::Security, Section::Sessions]),
+        ("App", &[Section::Appearance, Section::Workspace]),
+        (
+            "Gateway",
+            &[
+                Section::Logging,
+                Section::Backups,
+                Section::Headscale,
+                Section::Listeners,
+            ],
+        ),
+        ("", &[Section::About]),
     ];
 
     fn title(self) -> &'static str {
@@ -133,6 +138,9 @@ pub fn SettingsPanel(
     on_set_light_mode: EventHandler<bool>,
     on_set_sidebar_expanded: EventHandler<bool>,
     on_set_sidebar_auto_expand: EventHandler<SidebarAutoExpandConfig>,
+    /// Closes the modal this sits in; with it comes the close button.
+    #[props(default)]
+    on_close: Option<EventHandler<()>>,
 ) -> Element {
     let mut section = use_signal(|| Section::Security);
     let current = *section.read();
@@ -164,24 +172,37 @@ pub fn SettingsPanel(
     });
 
     rsx! {
-        div { class: "px-settings-page px-page",
-            div { class: "md:hidden flex items-center gap-1 flex-wrap select-none mb-5", role: "tablist", "aria-label": "Settings sections",
-                for s in Section::ALL {
-                    FilterChip { label: s.title(), active: s == current, onclick: move |_| section.set(s) }
-                }
-            }
-            nav { class: "px-settings-side hidden md:flex", "aria-label": "Settings sections (list)",
-                for s in Section::ALL {
-                    button {
-                        r#type: "button",
-                        "aria-current": if s == current { "page" } else { "false" },
-                        class: if s == current { "px-settings-item px-rail-active text-px-ink" } else { "px-settings-item text-px-ink-2" },
-                        onclick: move |_| section.set(s),
-                        "{s.title()}"
+        div { class: "px-settings", role: "dialog", "aria-modal": "true", "aria-label": "Settings",
+            nav { class: "px-settings-nav", "aria-label": "Settings sections",
+                for (group , items) in Section::GROUPS {
+                    div { class: "px-settings-group",
+                        if !group.is_empty() {
+                            div { class: "px-settings-group-label", "{group}" }
+                        }
+                        for s in items.iter().copied() {
+                            button {
+                                r#type: "button",
+                                "aria-current": if s == current { "page" } else { "false" },
+                                class: if s == current { "px-settings-link px-settings-link-on" } else { "px-settings-link" },
+                                onclick: move |_| section.set(s),
+                                "{s.title()}"
+                            }
+                        }
                     }
                 }
             }
             div { class: "px-settings-body",
+                if let Some(on_close) = on_close {
+                    button {
+                        r#type: "button",
+                        "aria-label": "Close settings",
+                        class: "px-settings-x",
+                        onclick: move |_| on_close.call(()),
+                        super::icons::IconClose {}
+                    }
+                }
+                div { class: "px-settings-page",
+                    h2 { class: "px-settings-title", "{current.title()}" }
                 match current {
                     Section::Security => rsx! {
                         // one panel, no label of its own: the section's name and each row already say what these are
@@ -325,6 +346,7 @@ pub fn SettingsPanel(
                         }
                     },
                 }
+            }
             }
         }
     }
