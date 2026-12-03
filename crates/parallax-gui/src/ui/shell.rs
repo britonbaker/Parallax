@@ -1309,10 +1309,6 @@ pub fn AppShell(
                     )
                 })
                 .unwrap_or_else(|| "connecting…".into());
-            let rev_short = snap_opt
-                .as_ref()
-                .map(|s| format!("r{}", s.overview.revision))
-                .unwrap_or_else(|| "…".into());
             let has_apply_err = snap_opt
                 .as_ref()
                 .and_then(|s| s.overview.apply_error.as_ref())
@@ -1709,7 +1705,8 @@ pub fn AppShell(
                                 class: "inline-flex items-center gap-1.5 text-xs tabular-mono px-1.5 py-1 text-px-ink-2",
                                 title: if *live_connected.read() { "Live updates connected" } else { "Connecting live updates" },
                                 span { class: "{dot_cls}" }
-                                span { class: "sm:hidden", "{rev_short}" }
+                                // (a phone has no room for the revision number: the word says what the dot means)
+                                span { class: "sm:hidden", "{status_word}" }
                                 span { class: "hidden sm:inline", "{rev_text}" }
                             }
                             span { class: "hidden lg:inline-flex text-xs tabular-mono px-1.5 py-1 text-px-muted",

@@ -369,7 +369,7 @@ fn Row(title: String, sub: String, children: Element) -> Element {
             div { class: "min-w-0",
                 div { class: "text-[13px] font-medium text-px-ink truncate", "{title}" }
                 if !sub.is_empty() {
-                    div { class: "text-xs text-px-ink-2 mt-0.5 truncate", "{sub}" }
+                    div { class: "text-xs text-px-ink-2 mt-0.5", "{sub}" }
                 }
             }
             div { class: "shrink-0", {children} }

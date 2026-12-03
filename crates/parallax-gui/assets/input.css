@@ -693,3 +693,9 @@ main { scrollbar-gutter: stable; }
 /* Bead among the sidebar's icons: their size and their grey. */
 .px-bead-icon { color: var(--px-muted); }
 @media (hover: hover) and (pointer: fine) { .px-rail-btn:hover .px-bead-icon { color: var(--px-ink); } }
+
+/* A switch that is off still has to be seen: a lighter track than the card it sits on, and a pale knob. */
+.px-switch:not([aria-checked="true"]) { background: color-mix(in srgb, var(--px-ink) 16%, var(--px-surface)); }
+.px-switch:not([aria-checked="true"]) .px-switch-knob { background: color-mix(in srgb, var(--px-ink) 72%, var(--px-surface)); }
+.light .px-switch:not([aria-checked="true"]) { background: #d6d6da; }
+.light .px-switch:not([aria-checked="true"]) .px-switch-knob { background: #fff; }
