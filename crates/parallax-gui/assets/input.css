@@ -477,13 +477,27 @@ main { scrollbar-gutter: stable; }
 .px-ov-glyph-warn { background: var(--px-amber-soft); color: var(--px-amber); }
 .px-ov-hero { position: relative; overflow: hidden; display: flex; align-items: center; gap: 14px; min-height: 168px; padding: 18px 22px 18px 24px; transition: background-color 300ms ease; }
 /* Not green: the whole card takes a faint tint of the state's colour (the page's doing, apart from Bead's light). */
-.px-ov-hero.px-node-warn, .px-ov-hero.px-node-err { background: color-mix(in srgb, var(--tone) 7%, var(--px-surface)); }
-.px-ov-facts { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 12px; font-size: 12px; color: var(--px-muted); max-width: calc(100% - 150px); }
+.px-ov-hero.px-node-ok, .px-ov-hero.px-node-warn, .px-ov-hero.px-node-err { background: color-mix(in srgb, var(--tone) 7%, var(--px-surface)); }
+.px-ov-facts { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 12px; font-size: 12px; color: var(--px-muted); }
+/* The banner sizes Bead and keeps its words clear of him by its OWN width (it can be a narrow split pane on a
+   wide screen), not the window's. */
+.px-ov-hero { container-type: inline-size; }
+.px-ov-text { max-width: calc(100% - 215px); }
+@container (max-width: 560px) { .px-ov-text { max-width: calc(100% - 146px); } }
+@container (max-width: 330px) { .px-ov-text { max-width: calc(100% - 106px); } }
 .px-ov-card { display: flex; align-items: flex-start; gap: 12px; padding: 16px 18px; width: 100%; }
 .px-ov-card-link { cursor: pointer; }
 @media (hover: hover) and (pointer: fine) { .px-ov-card-link:hover { background: var(--px-elevated); } .px-ov-card-link:hover .px-ov-glyph-plain { color: var(--px-ink); } }
 .px-ov-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px 12px; }
-.px-ov-row { display: flex; align-items: center; gap: 14px; padding: 14px 18px; border-top: 1px solid var(--px-border); }
+.px-ov-row { display: flex; align-items: center; gap: 14px; padding: 11px 18px; }
+.px-ov-row:last-child { padding-bottom: 16px; }
+/* A listener's state sits in a column of its own, the same place on every row; its address ends the row. */
+.px-ov-status { flex: 0 0 96px; }
+.px-ov-addr { flex: 0 1 168px; min-width: 0; text-align: right; }
+/* (on a phone there is no room for a middle column: the state ends the row, and the name keeps a minimum) */
+@media (max-width: 639px) { .px-ov-status { order: 2; flex: 0 0 auto; } .px-ov-addr { flex: 0 1 auto; } .px-ov-row > div.flex-1 { min-width: 86px; } }
+.px-pill-dot { flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.px-pill-wait { background: var(--px-amber-soft); color: var(--px-amber); }
 .px-ov-dot { flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--px-wg); }
 .px-ov-dot-wait { background: var(--px-amber); }
 .px-ov-dot-off { background: var(--px-muted); }
@@ -533,10 +547,14 @@ main { scrollbar-gutter: stable; }
 }
 
 /* The sidebar: it widens to uncover its labels (they are always there, clipped), and each button widens with it. */
-.px-rail { transition: width 220ms var(--ease-out-strong); }
+.px-rail { transition: width 260ms var(--ease-out-strong); }
+/* Mid-drag the sidebar (and the top bar's corner above it) is as wide as the pointer says, with no easing. */
+.px-rail.px-rail-drag { width: var(--px-rail-w) !important; transition: none; }
+.px-rail-drag .px-rail-btn { transition: none; }
 .px-rail-btn { transition: width 220ms var(--ease-out-strong); }
 /* The phone nav's icon sits in a pill, grey on the current page: the sidebar's marker, sideways. */
-.px-nav-pill { display: flex; align-items: center; justify-content: center; padding: 3px 14px; border-radius: 9999px; }
+.px-nav-pill { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-width: 62px; padding: 6px 10px 5px; border-radius: 12px; }
+.px-nav-label { font-size: 11px; font-weight: 500; line-height: 1; }
 @media (prefers-reduced-motion: reduce) { .px-rail, .px-rail-btn { transition: none; } }
 
 /* Workspace tabs: plain labels in a row. Only the current tab has a shape behind it (a floating rounded
@@ -602,21 +620,55 @@ main { scrollbar-gutter: stable; }
 /* The sidebar's edge: a thin strip to drag. Left closes the sidebar, right opens it. */
 .px-rail-grip { position: relative; z-index: 15; flex: 0 0 6px; margin: 0 -3px; cursor: col-resize; }
 @media (hover: hover) and (pointer: fine) { .px-rail-grip:hover { background: color-mix(in srgb, var(--px-ink) 10%, transparent); } }
-.px-rail-close { z-index: 30; }
 
 /* Bead in the gateway card: a 274px plate whose middle (his middle) sits low in the card, so he rises from its
    bottom edge. The orb is the status light; its glow is the page's, its light on his chrome is the shader's. */
 /* (on a phone he is smaller and keeps to the right, clear of the words) */
-.px-ov-bead { position: absolute; right: -20px; bottom: -92px; width: 274px; height: 274px; pointer-events: none; transform: scale(.72); transform-origin: 100% 50%; }
-@media (min-width: 768px) { .px-ov-bead { right: -4px; transform: none; } }
-.px-ov-bead::before { content: ""; position: absolute; left: 96px; top: -50px; width: 260px; height: 260px; border-radius: 50%; background: radial-gradient(circle, color-mix(in srgb, var(--tone) 20%, transparent), color-mix(in srgb, var(--tone) 6%, transparent) 45%, transparent 70%); }
+.px-ov-bead { position: absolute; right: -4px; bottom: -92px; width: 274px; height: 274px; pointer-events: none; transform-origin: 100% 50%; }
+@container (max-width: 560px) { .px-ov-bead { right: -20px; transform: scale(.72); } }
+@container (max-width: 330px) { .px-ov-bead { right: -20px; transform: scale(.55); } }
+/* (no glow on the card behind him: light on the back wall put the orb behind him) */
 .px-ov-bead-flat { position: absolute; left: 52px; top: 52px; color: color-mix(in srgb, var(--tone) 72%, var(--px-surface)); }
 .px-ov-bead[data-live] .px-ov-bead-flat { display: none; }
-.px-ov-orb { position: absolute; z-index: 2; left: 210px; top: 68px; width: 18px; height: 18px; border-radius: 50%; background: radial-gradient(circle at 38% 34%, color-mix(in srgb, var(--tone) 22%, white), var(--tone) 48%, color-mix(in srgb, var(--tone) 78%, black)); box-shadow: 0 0 12px 2px color-mix(in srgb, var(--tone) 75%, transparent), 0 0 38px 12px color-mix(in srgb, var(--tone) 34%, transparent); }
-.px-node-ok { --tone: var(--px-wg); }
-.px-node-warn { --tone: var(--px-amber); }
-.px-node-err { --tone: var(--px-crimson); }
+/* The orb is a light, not a lit ball: white-hot in the middle, its colour at the edge, and bloom round it. Its
+   colour (--orb) is the same bright one in both themes, so it glows on the white card too. */
+.px-ov-orb { position: absolute; z-index: 2; left: 199px; top: 77px; width: 22px; height: 22px; border-radius: 50%; will-change: transform; background: radial-gradient(circle, #fff 0%, color-mix(in srgb, var(--orb) 30%, white) 26%, var(--orb) 62%, color-mix(in srgb, var(--orb) 70%, transparent) 100%); box-shadow: 0 0 3px 1px color-mix(in srgb, var(--orb) 55%, white), 0 0 10px 3px var(--orb), 0 0 26px 7px color-mix(in srgb, var(--orb) 45%, transparent); }
+.px-node-ok { --tone: var(--px-wg); --orb: #35f58a; }
+.px-node-warn { --tone: var(--px-amber); --orb: #ffae2b; }
+/* connecting for the first time: the orb is amber, but nothing is wrong, so the card is not tinted */
+.px-node-wait { --tone: var(--px-amber); --orb: #ffae2b; }
+.px-node-err { --tone: var(--px-crimson); --orb: #ff4655; }
 
 /* The page's name as a heading at the top of the page, when there are no tabs to carry it. */
 .px-page-title { display: flex; align-items: center; gap: 10px; font-family: var(--font-display); font-size: 20px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.2; color: var(--px-ink); margin: 2px 0 18px; }
 .px-page-title-icon { display: inline-flex; color: var(--px-ink-2); }
+
+/* The tab strip scrolls sideways when there are many tabs; no scrollbar (it would cost the strip its height). */
+.px-tabs-scroll { scrollbar-width: none; }
+.px-tabs-scroll::-webkit-scrollbar { display: none; }
+
+/* A pane's scrolling area keeps the scrollbar's strip on both sides, so the page has the same margin left and
+   right whether or not it scrolls (the strip on the right alone made the right margin wider). */
+.px-pane-scroll { scrollbar-gutter: stable both-edges; padding-inline: 12px; }
+
+/* The right-hand panel arrives the way a split does: on wide screens the page makes room as it widens (the card
+   inside keeps its full width, so nothing reflows); as a sheet on narrower ones it rises from the bottom. */
+@media (min-width: 1024px) {
+  .px-insp { overflow: hidden; animation: px-insp-in 300ms var(--ease-out-strong) both; }
+  .px-insp-card { min-width: calc(20rem - 6px); }
+}
+@media (max-width: 1023px) { .px-insp-card { animation: px-sheet-in 280ms var(--ease-out-strong) both; } }
+@keyframes px-insp-in { from { width: 0; opacity: 0; } to { width: 20rem; opacity: 1; } }
+@keyframes px-sheet-in { from { transform: translateY(100%); } to { transform: none; } }
+@media (prefers-reduced-motion: reduce) { .px-insp, .px-insp-card { animation: none; } }
+
+/* Settings: a list of sections down the left on wider screens (chips on a phone), the section beside it. */
+@media (min-width: 768px) { .px-settings-page { display: flex; align-items: flex-start; gap: 32px; } }
+.px-settings-side { flex: 0 0 188px; flex-direction: column; gap: 2px; position: sticky; top: 0; user-select: none; -webkit-user-select: none; }
+.px-settings-item { display: flex; align-items: center; height: 34px; padding: 0 12px; border-radius: 9px; font-size: 13px; font-weight: 500; text-align: left; cursor: pointer; white-space: nowrap; }
+@media (hover: hover) and (pointer: fine) { .px-settings-item:hover { background: var(--px-hover); color: var(--px-ink); } }
+.px-settings-body { flex: 1 1 0; min-width: 0; max-width: 48rem; }
+
+/* Bead among the sidebar's icons: their size and their grey. */
+.px-bead-icon { color: var(--px-muted); }
+@media (hover: hover) and (pointer: fine) { .px-rail-btn:hover .px-bead-icon { color: var(--px-ink); } }

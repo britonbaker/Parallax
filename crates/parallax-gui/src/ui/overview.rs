@@ -152,7 +152,10 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
     let total = ov.listeners.len();
     let up = ov.listeners.iter().filter(|l| listener_up(l)).count();
     let healthy = ov.apply_error.is_none();
-    let live = try_use_context::<LiveConn>().is_none_or(|l| *l.0.read() || !*l.1.read());
+    let conn = try_use_context::<LiveConn>();
+    let live = conn.is_none_or(|l| *l.0.read());
+    // not connected yet (the page has only just loaded), as against connected and then lost
+    let first_connect = conn.is_some_and(|l| !*l.0.read() && !*l.1.read());
     // (how many listeners are up is on the Listeners card just below)
     let (status_title, status_line) = if !healthy {
         (
@@ -161,6 +164,8 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
         )
     } else if live {
         ("Gateway is running", "Last change applied cleanly.")
+    } else if first_connect {
+        ("Connecting to the gateway", "Waiting for live updates.")
     } else {
         (
             "Reconnecting to the gateway",
@@ -188,6 +193,8 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
         "px-node-err"
     } else if live {
         "px-node-ok"
+    } else if first_connect {
+        "px-node-wait"
     } else {
         "px-node-warn"
     };
@@ -220,7 +227,7 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
             // The one-line answer
             div { class: "px-panel px-ov-hero {hero_tone}",
                 NodeBead { tone: hero_tone, tone_name: hero_tone_name }
-                div { class: "relative z-10 min-w-0 flex-1",
+                div { class: "px-ov-text relative z-10 min-w-0",
                     h2 { class: "text-lg font-semibold text-px-ink leading-6", "{status_title}" }
                     div { class: "text-xs text-px-ink-2 mt-0.5", "{status_line}" }
                     div { class: "px-ov-facts",
@@ -273,18 +280,27 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
                     for l in &ov.listeners {
                         {
                             let (d, title, sub, mono) = listener_face(l);
-                            let dot = match l.status.as_str() {
-                                "active" | "connected" => "px-ov-dot",
-                                "waiting" => "px-ov-dot px-ov-dot-wait",
-                                _ => "px-ov-dot px-ov-dot-off",
+                            // its state as a pill with the dot inside, in a column of its own (the same place on every
+                            // row), then the address at the right edge
+                            let (pill, word) = match l.status.as_str() {
+                                "active" | "connected" => ("px-pill px-pill-ok", "up".to_string()),
+                                "waiting" => ("px-pill px-pill-wait", "waiting".to_string()),
+                                other => ("px-pill px-pill-neutral", other.to_string()),
+                            };
+                            let meaning = match l.status.as_str() {
+                                "active" | "connected" => "Up and accepting connections",
+                                "waiting" => "Started, but not connected yet",
+                                _ => "Not running",
                             };
                             rsx! {
                                 OvRow { key: "{l.name}", d, title, sub, mono,
-                                    span { class: "text-xs tabular-mono text-px-ink truncate", "{l.address}" }
-                                    if !listener_up(l) {
-                                        span { class: "px-pill px-pill-neutral", "{l.status}" }
+                                    span { class: "px-ov-status",
+                                        span { class: "{pill}", title: "{meaning}",
+                                            span { class: "px-pill-dot" }
+                                            "{word}"
+                                        }
                                     }
-                                    span { class: "{dot}", title: "{l.status}" }
+                                    span { class: "px-ov-addr text-xs tabular-mono text-px-ink truncate", "{l.address}" }
                                 }
                             }
                         }

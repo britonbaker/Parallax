@@ -8,6 +8,7 @@ use dioxus::prelude::*;
 
 use crate::types::TopologyDto;
 
+use super::components::plural;
 use super::icons::IconChevronRight;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,7 +235,8 @@ pub fn TopologyPanel(
                                                     }
                                                 }
                                                 div { class: "text-xs tabular-mono text-px-muted truncate",
-                                                    "{p.subtitle} · {grant_count} grant(s)"
+                                                    "{p.subtitle} · "
+                                                    {plural(grant_count, "grant", "grants")}
                                                 }
                                             }
                                             span { class: "text-px-muted shrink-0", IconChevronRight {} }
@@ -555,7 +557,11 @@ fn summarize_trace(
             .count();
         return Some((
             p.name.clone(),
-            format!("{grants} grant(s) → {targets} target(s)"),
+            format!(
+                "{} → {}",
+                plural(grants, "grant", "grants"),
+                plural(targets, "target", "targets")
+            ),
         ));
     }
     if let Some(g) = topology.grants.iter().find(|g| g.id == selected) {
@@ -571,7 +577,11 @@ fn summarize_trace(
             .count();
         return Some((
             g.name.clone(),
-            format!("{peers} peer(s) → {targets} target(s)"),
+            format!(
+                "{} → {}",
+                plural(peers, "peer", "peers"),
+                plural(targets, "target", "targets")
+            ),
         ));
     }
     if let Some(t) = topology.targets.iter().find(|t| t.id == selected) {
@@ -587,7 +597,11 @@ fn summarize_trace(
             .count();
         return Some((
             t.name.clone(),
-            format!("{peers} peer(s) via {grants} grant(s)"),
+            format!(
+                "{} via {}",
+                plural(peers, "peer", "peers"),
+                plural(grants, "grant", "grants")
+            ),
         ));
     }
     None

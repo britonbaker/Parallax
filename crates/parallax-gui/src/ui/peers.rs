@@ -37,7 +37,7 @@ pub fn PeersPanel(
         .collect();
 
     let peers_table = rsx! {
-        div { class: "px-panel overflow-hidden",
+        div { class: "px-panel overflow-x-auto",
             table { class: "px-table",
                 thead { class: "px-thead",
                     tr {

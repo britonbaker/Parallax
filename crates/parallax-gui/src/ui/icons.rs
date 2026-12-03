@@ -455,3 +455,17 @@ pub fn BeadFlat(size: u32, eye: &'static str) -> Element {
         }
     }
 }
+
+/// Bead as an outline, drawn like the line icons he sits among in the sidebar: a ring the weight of their
+/// strokes and his two eyes. Inside an element marked `data-bead` the script in pages.rs moves his eyes and
+/// blinks them, as it does for the flat mark.
+#[component]
+pub fn BeadOutline(size: u32) -> Element {
+    rsx! {
+        svg { width: "{size}", height: "{size}", view_box: "455 73 512 512", "aria-hidden": "true",
+            circle { cx: "711", cy: "329", r: "224", fill: "none", stroke: "currentColor", stroke_width: "44" }
+            rect { x: "528", y: "236", width: "50", height: "112", rx: "25", fill: "currentColor" }
+            rect { x: "676", y: "240", width: "62", height: "116", rx: "31", fill: "currentColor" }
+        }
+    }
+}

@@ -175,6 +175,17 @@ pub fn current_pathname() -> String {
         .unwrap_or_else(|| "/".to_string())
 }
 
+/// Put `path` in the address bar without adding a step to the browser's history (for changes the user did not
+/// ask for as navigation, such as the pointer moving onto another pane).
+#[cfg(feature = "web")]
+pub fn replace_path(path: &str) {
+    if let Some(window) = web_sys::window() {
+        if let Ok(history) = window.history() {
+            let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(path));
+        }
+    }
+}
+
 /// Push a new same-origin path onto `window.history` when it differs from the
 /// current pathname.
 pub fn push_path(path: &str) {

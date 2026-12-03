@@ -209,22 +209,50 @@ const next=()=>setTimeout(()=>{if(!document.hidden)blink();next()},2400+Math.ran
 // The gateway card's Bead ([data-bead-chrome]): the chrome renderer mounted over the flat mark, beams off, eyes after
 // the pointer. The status orb beside him is a light on his chrome, in the colour named by data-tone. Where WebGL
 // is missing the flat mark stays.
-(()=>{const tones={ok:[.1,.95,.38],warn:[1.,.58,.08],err:[1.,.1,.14]};let live=null;
-const light=()=>{if(live&&live.bead.mark.setOrb)live.bead.mark.setOrb({at:[.96,.72,.42],color:tones[live.host.dataset.tone]||tones.ok,power:1})};
+// The orb is held near him as if by a magnet, not fixed: it trails where he looks on a soft spring (so it lags and
+// settles) and drifts a little on its own; the light on his chrome moves with it. Under Reduce motion it is still.
+// While the pointer is inside the banner he keeps his eyes on it (his own glances elsewhere wait).
+(()=>{const tones={ok:[.1,.95,.38],warn:[1.,.58,.08],err:[1.,.1,.14]},R=85;let live=null,ox=0,oy=0,vx=0,vy=0,last=0,raf=0,ptr=null;
+const still=matchMedia('(prefers-reduced-motion: reduce)');
+const light=()=>{if(live&&live.bead.mark.setOrb)live.bead.mark.setOrb({at:[.86+ox/R,.60-oy/R,.78],color:tones[live.host.dataset.tone]||tones.ok,power:1})};
+const step=now=>{raf=0;if(!live)return;const dt=Math.min(.05,last?(now-last)/1000:.016);last=now;let tx=0,ty=0;
+  if(!still.matches){const L=live.bead.mark.eyes.state.look;tx=L[0]*10+Math.sin(now/1700)*1.6;ty=-L[1]*8+Math.cos(now/2300)*2.2}
+  vx+=((tx-ox)*38-vx*7)*dt;vy+=((ty-oy)*38-vy*7)*dt;ox+=vx*dt;oy+=vy*dt;
+  if(live.orb)live.orb.style.transform='translate('+ox.toFixed(2)+'px,'+oy.toFixed(2)+'px)';
+  light();
+  if(!still.matches&&!document.hidden)run()};
+const run=()=>{if(!raf)raf=requestAnimationFrame(step)};
 // (the page holds a phone copy and a desktop copy of the card; he is mounted in whichever is showing)
 const check=()=>{const host=[...document.querySelectorAll('[data-bead-chrome]')].find(h=>h.offsetWidth)||null;
-  if(live&&live.host!==host){try{live.bead.destroy()}catch(_){}delete live.host.dataset.live;live=null}
+  if(live&&live.host!==host){try{live.bead.destroy()}catch(_){}delete live.host.dataset.live;if(live.orb)live.orb.style.transform='';live=null}
   if(!host||!window.Bead)return;
   if(!live){if(host.dataset.failed)return;const bead=Bead.mount(host,{state:'off',size:274,follow:true,blur:false});
-    if(!bead){host.dataset.failed='1';return}if(bead.mark.setPointerShown)bead.mark.setPointerShown(false);host.dataset.live='1';live={host,bead,tone:''}}
+    if(!bead){host.dataset.failed='1';return}if(bead.mark.setPointerShown)bead.mark.setPointerShown(false);host.dataset.live='1';
+    live={host,bead,tone:'',orb:host.querySelector('.px-ov-orb')};last=0;run()}
   if(live.tone!==host.dataset.tone){live.tone=host.dataset.tone;light()}
   // on the light theme's white card he sits in a light room, pale silver instead of near black
   const pale=document.documentElement.classList.contains('light');
   if(live.pale!==pale){live.pale=pale;if(live.bead.mark.setBright)live.bead.mark.setBright(pale?1:0)}};
+addEventListener('pointermove',e=>{ptr=[e.clientX,e.clientY]},{passive:true});
+document.documentElement.addEventListener('pointerleave',()=>{ptr=null});
+setInterval(()=>{if(!live||!ptr||document.hidden)return;const card=live.host.closest('.px-ov-hero');if(!card)return;
+  const b=card.getBoundingClientRect();if(ptr[0]<b.left||ptr[0]>b.right||ptr[1]<b.top||ptr[1]>b.bottom)return;
+  const r=live.host.getBoundingClientRect(),cx=r.left+r.width/2,cy=r.top+r.height/2,c=v=>Math.max(-1,Math.min(1,v));
+  live.bead.mark.eyes.follow(c((ptr[0]-cx)/(innerWidth/2))*.55,-c((ptr[1]-cy)/(innerHeight/2))*.4)},600);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&live){last=0;run()}});
 new MutationObserver(check).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['data-tone']});
 document.readyState==='loading'?addEventListener('DOMContentLoaded',check):check();
 new MutationObserver(check).observe(document.documentElement,{attributes:true,attributeFilter:['class']});
 addEventListener('load',check);addEventListener('resize',check);
+})();
+
+// The active tab is kept in view: when a tab becomes the selected one (clicked, opened, restored) its strip
+// scrolls just far enough to show it.
+(()=>{const show=t=>{if(t.getAttribute('aria-selected')==='true'&&t.offsetWidth)t.scrollIntoView({block:'nearest',inline:'nearest'})};
+new MutationObserver(ms=>{for(const m of ms){
+  if(m.type==='attributes'){if(m.target.getAttribute('role')==='tab')show(m.target)}
+  else for(const n of m.addedNodes)if(n.nodeType===1){if(n.getAttribute('role')==='tab')show(n);else if(n.querySelector)for(const t of n.querySelectorAll('[role=tab][aria-selected=true]'))show(t)}}
+}).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['aria-selected']});
 })();
 
 // Tooltips for anything with data-tip (the sidebar's buttons): one box, fixed to the viewport beside the

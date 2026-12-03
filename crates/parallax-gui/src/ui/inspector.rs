@@ -90,7 +90,7 @@ pub fn InspectorDrawer(
                 badge: Some(("GUI".to_string(), "px-pill-accent")),
                 on_close,
                 p { class: "text-xs text-px-ink-2 leading-relaxed",
-                    "Tunnel peers on wg0 and tailscale0 are dropped on the GUI port unless one of their grants carries an explicit gui rule."
+                    "Peers coming in over WireGuard or Tailscale are dropped on the GUI port unless one of their grants carries an explicit gui rule."
                 }
                 div { class: "space-y-1.5",
                     div { class: "px-label", "Peers with tunnel GUI access ({allowed.len()})" }
@@ -285,7 +285,7 @@ pub fn InspectorDrawer(
                     }
                 }
                 div { class: "flex items-center justify-between text-xs py-1",
-                    span { class: "text-px-ink-2", "Activity Log" }
+                    span { class: "text-px-ink-2", "Activity logging" }
                     span { class: "px-pill px-pill-neutral", "{p.log_level}" }
                 }
             }
@@ -337,12 +337,12 @@ fn InspectorFrame(
 ) -> Element {
     rsx! {
         div {
-            class: "fixed inset-0 z-40 flex flex-col justify-end bg-black/60 backdrop-blur-[2px] lg:static lg:inset-auto lg:z-auto lg:flex lg:flex-col lg:justify-start lg:bg-transparent lg:backdrop-blur-none lg:w-80 lg:shrink-0 lg:pr-1.5 lg:pb-1.5",
+            class: "px-insp fixed inset-0 z-40 flex flex-col justify-end bg-black/60 backdrop-blur-[2px] lg:static lg:inset-auto lg:z-auto lg:flex lg:flex-col lg:justify-start lg:bg-transparent lg:backdrop-blur-none lg:w-80 lg:shrink-0 lg:pr-1.5 lg:pb-1.5",
             role: "dialog",
             "aria-label": "Inspector: {title}",
             onclick: move |_| on_close.call(()),
             aside {
-                class: "w-full max-h-[85dvh] rounded-t-2xl bg-px-surface border-t border-px-border shadow-2xl flex flex-col overflow-hidden pb-safe lg:max-h-none lg:flex-1 lg:rounded-md lg:border lg:shadow-none lg:pb-0",
+                class: "px-insp-card w-full max-h-[85dvh] rounded-t-2xl bg-px-surface border-t border-px-border shadow-2xl flex flex-col overflow-hidden pb-safe lg:max-h-none lg:flex-1 lg:rounded-md lg:border lg:shadow-none lg:pb-0",
                 onclick: move |e| e.stop_propagation(),
                 div { class: "lg:hidden flex justify-center pt-2.5 pb-0.5 shrink-0",
                     span { class: "w-9 h-1 rounded-full bg-px-border-strong" }

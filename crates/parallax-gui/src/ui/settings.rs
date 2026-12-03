@@ -6,7 +6,7 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{DashboardSnapshot, SessionRow};
-use crate::ui::components::{FilterChip, FloatField, ToggleSwitch};
+use crate::ui::components::{CopyCommand, FilterChip, FloatField, ToggleSwitch};
 
 /// Viewport width breakpoint at which the desktop sidebar automatically expands,
 /// following desktop-oriented breakpoints (`md` 960px, `lg` 1280px, `xl` 1920px,
@@ -164,13 +164,24 @@ pub fn SettingsPanel(
     });
 
     rsx! {
-        div { class: "space-y-5 px-page",
-            div { class: "flex items-center gap-1 flex-wrap select-none", role: "tablist", "aria-label": "Settings sections",
+        div { class: "px-settings-page px-page",
+            div { class: "md:hidden flex items-center gap-1 flex-wrap select-none mb-5", role: "tablist", "aria-label": "Settings sections",
                 for s in Section::ALL {
                     FilterChip { label: s.title(), active: s == current, onclick: move |_| section.set(s) }
                 }
             }
-            div { class: "max-w-3xl",
+            nav { class: "px-settings-side hidden md:flex", "aria-label": "Settings sections (list)",
+                for s in Section::ALL {
+                    button {
+                        r#type: "button",
+                        "aria-current": if s == current { "page" } else { "false" },
+                        class: if s == current { "px-settings-item px-rail-active text-px-ink" } else { "px-settings-item text-px-ink-2" },
+                        onclick: move |_| section.set(s),
+                        "{s.title()}"
+                    }
+                }
+            }
+            div { class: "px-settings-body",
                 match current {
                     Section::Security => rsx! {
                         // one panel, no label of its own: the section's name and each row already say what these are
@@ -271,7 +282,7 @@ pub fn SettingsPanel(
                     },
                     Section::Logging => rsx! {
                         Group { label: "",
-                            Row { title: "Global log level", sub: "",
+                            Row { title: "Activity logging", sub: "",
                                 span { class: "px-chip-mono", "{snap.overview.log_level}" } }
                             Row { title: "DNS query logging", sub: "",
                                 span { class: "px-chip-mono", if snap.overview.log_dns { "enabled" } else { "off" } } }
@@ -281,8 +292,10 @@ pub fn SettingsPanel(
                     Section::Backups => rsx! {
                         Group { label: "",
                             Row { title: "Schedule", sub: "", span { class: "text-xs text-px-ink", "{snap.overview.backup_summary}" } }
+                            // the GUI only reads the configuration: this is where the schedule is edited
+                            Row { title: "Change the schedule", sub: "On the gateway, under [server.backup]",
+                                CopyCommand { cmd: "parallax config edit" } }
                         }
-                        ReadOnlyNote {}
                     },
                     Section::Headscale => rsx! {
                         Group { label: "",

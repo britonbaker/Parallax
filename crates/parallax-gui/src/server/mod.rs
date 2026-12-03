@@ -682,7 +682,8 @@ mod tests {
             html.contains("<title>Overview · Parallax</title>"),
             "{html}"
         );
-        assert!(html.contains("Gateway is running"), "{html}");
+        // (the server render has no live connection yet, so the banner says it is connecting)
+        assert!(html.contains("Connecting to the gateway"), "{html}");
         assert!(html.contains("viewport-fit=cover"), "{html}");
         assert!(html.contains("apple-mobile-web-app-capable"), "{html}");
         assert!(html.contains("href=\"/brand/mark-color.svg\""), "{html}");

@@ -152,6 +152,20 @@ impl SplitNode {
         }
     }
 
+    /// The first tab showing `view`, as (pane, index in that pane), reading panes left to right.
+    pub fn find_view(&self, view: NavView) -> Option<(PaneId, usize)> {
+        match self {
+            SplitNode::Leaf(p) => p
+                .tabs
+                .iter()
+                .position(|t| t.view == view)
+                .map(|i| (p.id, i)),
+            SplitNode::Split { first, second, .. } => {
+                first.find_view(view).or_else(|| second.find_view(view))
+            }
+        }
+    }
+
     pub fn find_pane(&self, id: PaneId) -> Option<&PaneGroup> {
         match self {
             SplitNode::Leaf(p) if p.id == id => Some(p),
@@ -329,6 +343,29 @@ impl WorkspaceState {
                     tab.selected_peer = None;
                 }
             }
+        }
+    }
+
+    /// Bring `view` to the front without losing a tab: the active tab if it already shows it, else a tab that
+    /// does (in the active pane first, then any pane), else a new tab in the active pane when `may_open`.
+    /// Only when no tab may be opened (simple mode, one page at a time) is the active tab's view replaced.
+    /// Used for the browser's Back / Forward and for opening a link, where the URL names a view.
+    pub fn show_view(&mut self, view: NavView, may_open: bool) {
+        if self.active_view() == view {
+            return;
+        }
+        let here = self
+            .root
+            .find_pane(self.active_pane)
+            .and_then(|p| p.tabs.iter().position(|t| t.view == view))
+            .map(|i| (self.active_pane, i));
+        if let Some((pane_id, idx)) = here.or_else(|| self.root.find_view(view)) {
+            self.activate_tab(pane_id, idx);
+            self.active_pane = pane_id;
+        } else if may_open {
+            self.open_new_tab_in_active(view);
+        } else {
+            self.replace_active_view(view);
         }
     }
 

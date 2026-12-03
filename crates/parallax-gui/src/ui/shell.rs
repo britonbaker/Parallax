@@ -19,7 +19,7 @@ use super::components::{
 };
 use super::grants::GrantsPanel;
 use super::icons::{
-    BeadFlat, BeadSolo, IconBell, IconBookmark, IconChevronRight, IconClose, IconLogout,
+    BeadOutline, BeadSolo, IconBell, IconBookmark, IconChevronRight, IconClose, IconLogout,
     IconMaximize, IconMinimize, IconMore, IconPlus, IconSidebarToggle, IconSplitHorizontal,
     IconSplitVertical, Kubai, ParallaxMark, ParallaxWordmark,
 };
@@ -120,12 +120,27 @@ struct SplitClosing(Signal<Option<(SplitId, bool)>>);
 #[cfg(feature = "web")]
 const SPLIT_CLOSE_EDGE: f32 = 0.06;
 
-/// Dragging the open sidebar's edge left of this x (px) offers to close it; the sidebar is 224 wide.
+/// The sidebar's two widths (px), and where a drag of its edge settles: released wider than the middle it opens,
+/// narrower it collapses. Past either end the edge follows the pointer at a quarter speed, up to SIDEBAR_GIVE.
 #[cfg(feature = "web")]
-const SIDEBAR_CLOSE_X: f64 = 150.0;
-/// Dragging the collapsed sidebar's edge right of this x (px) opens it; collapsed it is 56 wide.
+const SIDEBAR_MIN: f64 = 56.0;
 #[cfg(feature = "web")]
-const SIDEBAR_OPEN_X: f64 = 110.0;
+const SIDEBAR_MAX: f64 = 224.0;
+#[cfg(feature = "web")]
+const SIDEBAR_GIVE: f64 = 22.0;
+
+/// The sidebar's width while its edge is dragged to pointer x: the pointer itself between the two widths, and a
+/// rubber band past them.
+#[cfg(feature = "web")]
+fn sidebar_drag_width(x: f64) -> f64 {
+    if x > SIDEBAR_MAX {
+        SIDEBAR_MAX + ((x - SIDEBAR_MAX) * 0.25).min(SIDEBAR_GIVE)
+    } else if x < SIDEBAR_MIN {
+        SIDEBAR_MIN - ((SIDEBAR_MIN - x) * 0.25).min(SIDEBAR_GIVE * 0.5)
+    } else {
+        x
+    }
+}
 
 /// What a pane's own corner buttons do, provided by the shell.
 #[derive(Clone, Copy, Debug)]
@@ -239,7 +254,8 @@ pub fn AppShell(
     // Dragging the sidebar's right edge: held, and whether letting go now would close the sidebar.
     #[allow(unused_mut)]
     let mut sidebar_drag = use_signal(|| false);
-    let sidebar_drag_offer = use_signal(|| false);
+    // the sidebar's width (px) while its edge is being dragged; None otherwise (its class sets the width)
+    let sidebar_drag_w = use_signal(|| None::<f64>);
     let mut nav_history = use_signal(move || vec![initial_view]);
     let mut nav_history_idx = use_signal(|| 0usize);
     let mut saved_tabbed_workspace = use_signal(|| Option::<WorkspaceState>::None);
@@ -498,6 +514,34 @@ pub fn AppShell(
         let v = workspace.read().active_view();
         sync_url(v);
     };
+    // Zoom shows one pane and squeezes the rest away. If any other pane becomes the active one (a split made a
+    // new pane, a tab was dropped into another, a layout was loaded), staying zoomed would hide where the user
+    // now is, so the zoom ends.
+    use_effect(move || {
+        let mut zoomed_pane = zoomed_pane;
+        let active = workspace.read().active_pane;
+        let zoomed = *zoomed_pane.read();
+        if zoomed.is_some_and(|z| z != active) {
+            zoomed_pane.set(None);
+        }
+    });
+    // On Peers the marked row means "the panel is showing this peer". When the panel closes (its button, Esc,
+    // a click outside), the mark goes too. (Topology keeps its trace: it is useful without the panel.)
+    use_effect(move || {
+        let mut workspace = workspace;
+        if *inspector_open.read() {
+            return;
+        }
+        let stale = {
+            let ws = workspace.peek();
+            ws.active_view() == NavView::Peers
+                && ws.active_tab().is_some_and(|t| t.selected_peer.is_some())
+        };
+        if stale {
+            let pane = workspace.peek().active_pane;
+            workspace.write().set_selection(pane, None);
+        }
+    });
     use_context_provider(|| PaneCtl {
         zoom: Callback::new(zoom_pane),
         close: Callback::new(close_pane),
@@ -632,15 +676,24 @@ pub fn AppShell(
         use wasm_bindgen::closure::Closure;
         use wasm_bindgen::JsCast;
 
-        let path_view = NavView::from_path(&crate::client::current_pathname());
+        let pathname = crate::client::current_pathname();
+        let mut path_view = NavView::from_path(&pathname);
         tabbed_mode.set(crate::client::load_tabs_enabled());
+        let mut restored = false;
         if *tabbed_mode.peek() {
             if let Some(saved) = crate::client::load_workspace() {
                 workspace.set(saved);
+                restored = true;
             }
         }
-        if workspace.peek().active_view() != path_view {
-            workspace.write().replace_active_view(path_view);
+        // A link names a page: bring it forward without overwriting a tab. The bare root (the bookmark and
+        // app start URL) names nothing, so a restored workspace keeps the tab it had.
+        if restored && (pathname.is_empty() || pathname == "/") {
+            path_view = workspace.peek().active_view();
+            crate::client::replace_path(path_view.path());
+        } else if workspace.peek().active_view() != path_view {
+            let tabbed = *tabbed_mode.peek();
+            workspace.write().show_view(path_view, tabbed);
         }
         ws_restored.set(true);
         nav_history.set(vec![path_view]);
@@ -682,7 +735,8 @@ pub fn AppShell(
                             if !matches!(view, NavView::Topology | NavView::Peers) {
                                 insp_cb.set(false);
                             }
-                            ws_cb.write().replace_active_view(view);
+                            let tabbed = *tabbed_mode.peek();
+                            ws_cb.write().show_view(view, tabbed);
                             crate::client::set_document_title(&format!(
                                 "{} · Parallax",
                                 view.title()
@@ -751,9 +805,8 @@ pub fn AppShell(
                 let drag_sig = divider_drag;
                 let mut ws_sig = workspace;
                 let mut close_mm = split_closing;
-                let mut sb_drag_mm = sidebar_drag;
-                let mut sb_offer_mm = sidebar_drag_offer;
-                let mut sb_exp_mm = sidebar_expanded;
+                let sb_drag_mm = sidebar_drag;
+                let mut sb_w_mm = sidebar_drag_w;
                 let rt_mm = runtime.clone();
                 let closure =
                     Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
@@ -761,20 +814,24 @@ pub fn AppShell(
                             return;
                         };
                         rt_mm.in_scope(scope, || {
-                            // the sidebar's edge: far enough left offers to close it; from collapsed, far
-                            // enough right opens it there and then
-                            if *sb_drag_mm.peek() {
-                                let x = f64::from(me.client_x());
-                                if *sb_exp_mm.peek() {
-                                    let offer = x < SIDEBAR_CLOSE_X;
-                                    if *sb_offer_mm.peek() != offer {
-                                        sb_offer_mm.set(offer);
-                                    }
-                                } else if x > SIDEBAR_OPEN_X {
-                                    sb_exp_mm.set(true);
-                                    crate::client::save_sidebar_expanded(true);
-                                    sb_drag_mm.set(false);
+                            // no button is down: a drag whose release was never seen (outside the window, or
+                            // taken by a menu) ends here, changing nothing more
+                            if me.buttons() == 0 {
+                                let (mut sb, mut sbw, mut dv, mut cl) =
+                                    (sb_drag_mm, sb_w_mm, drag_sig, close_mm);
+                                if *sb.peek() {
+                                    sb.set(false);
+                                    sbw.set(None);
                                 }
+                                if dv.peek().is_some() {
+                                    dv.set(None);
+                                    cl.set(None);
+                                }
+                                return;
+                            }
+                            // the sidebar's edge follows the pointer, with some give past either end
+                            if *sb_drag_mm.peek() {
+                                sb_w_mm.set(Some(sidebar_drag_width(f64::from(me.client_x()))));
                                 return;
                             }
                             let Some(drag) = *drag_sig.peek() else {
@@ -815,7 +872,7 @@ pub fn AppShell(
                 let mut drag_sig = divider_drag;
                 let mut close_mu = split_closing;
                 let mut sb_drag_mu = sidebar_drag;
-                let mut sb_offer_mu = sidebar_drag_offer;
+                let mut sb_w_mu = sidebar_drag_w;
                 let mut sb_exp_mu = sidebar_expanded;
                 let mut zoom_mu = zoomed_pane;
                 let mut ws_mu = workspace;
@@ -825,10 +882,16 @@ pub fn AppShell(
                         rt_mu.in_scope(scope, || {
                             if *sb_drag_mu.peek() {
                                 sb_drag_mu.set(false);
-                                if *sb_offer_mu.peek() {
-                                    sb_offer_mu.set(false);
-                                    sb_exp_mu.set(false);
-                                    crate::client::save_sidebar_expanded(false);
+                                // settle on whichever width the edge was let go nearer to (a press with no
+                                // movement changes nothing)
+                                let dragged_to = *sb_w_mu.peek();
+                                if let Some(w) = dragged_to {
+                                    sb_w_mu.set(None);
+                                    let open = w > (SIDEBAR_MIN + SIDEBAR_MAX) / 2.0;
+                                    if *sb_exp_mu.peek() != open {
+                                        sb_exp_mu.set(open);
+                                        crate::client::save_sidebar_expanded(open);
+                                    }
                                 }
                             }
                             if drag_sig.peek().is_some() {
@@ -1178,7 +1241,14 @@ pub fn AppShell(
             let active_tab_opt = ws_snap.active_tab().cloned();
             let view = ws_snap.active_view();
             let is_light = *light_mode.read();
-            let is_expanded = *sidebar_expanded.read();
+            let drag_w = *sidebar_drag_w.read();
+            let is_expanded = *sidebar_expanded.read() || drag_w.is_some();
+            // the dragged width goes in a custom property; the px-rail-drag class (only there mid-drag) applies it,
+            // so a width left behind in the style after the drag does nothing
+            let rail_drag_style = drag_w
+                .map(|w| format!("--px-rail-w: {w:.1}px;"))
+                .unwrap_or_default();
+            let rail_drag_cls = if drag_w.is_some() { "px-rail-drag" } else { "" };
             let auto_expand_cfg = *sidebar_auto_expand.read();
             let is_tabbed = *tabbed_mode.read();
             let is_more_open = *more_sheet_open.read();
@@ -1270,6 +1340,10 @@ pub fn AppShell(
                 spawn(async move {
                     sse_guard.set(None);
                     live_connected.set(false);
+                    {
+                        let mut ever = live_ever;
+                        ever.set(false);
+                    }
                     sse_reconnect_pending.set(false);
                     let _ = crate::client::post_empty("/api/auth/logout").await;
                     snapshot.set(None);
@@ -1314,6 +1388,12 @@ pub fn AppShell(
                 "px-rail shrink-0 flex items-center md:w-14 md:pl-2.5 md:overflow-hidden"
             };
             // the top bar exists for the tabs: without them (on desktop) it goes, and the page takes its place
+            // the wordmark sits close to the toggle, so collapsed its first letter would show at the edge: it fades out
+            let wordmark_fade = if is_expanded {
+                "opacity-100 transition-opacity duration-200"
+            } else {
+                "opacity-0 transition-opacity duration-100"
+            };
             let header_hide = if is_tabbed { "" } else { "md:hidden" };
             let work_cls = if is_tabbed {
                 "px-work-edge flex-1 min-w-0 min-h-0 flex rounded-tl-xl border-l border-t bg-px-canvas overflow-hidden"
@@ -1332,13 +1412,13 @@ pub fn AppShell(
             } else {
                 "w-1.5 h-1.5 rounded-full bg-px-amber shrink-0"
             };
-            // Bead stands for this node: he takes the status colour, and the dot sits at his top-right
-            let (bead_tone, status_dot_bg) = if has_apply_err {
-                ("px-bead-err", "bg-px-crimson")
+            // Bead stands for this node; the dot at his top-right carries the status colour
+            let status_dot_bg = if has_apply_err {
+                "bg-px-crimson"
             } else if *live_connected.read() {
-                ("px-bead-ok", "bg-px-wg")
+                "bg-px-wg"
             } else {
-                ("px-bead-warn", "bg-px-amber")
+                "bg-px-amber"
             };
             let is_logs_loading = *logs_loading.read();
             let page_title = view.title();
@@ -1521,10 +1601,10 @@ pub fn AppShell(
             rsx! {
                 div { class: "min-h-[100dvh] md:h-[100dvh] md:overflow-hidden bg-px-canvas md:bg-px-rail text-px-ink flex flex-col",
                     // Full-width compact top bar (matches sidebar rail texture on desktop)
-                    header { class: "{header_hide} sticky top-0 z-20 min-h-11 pt-safe px-3.5 md:pl-0 md:pr-2 bg-px-surface/95 md:bg-px-rail backdrop-blur-md border-b border-px-border md:border-b-0 flex items-center justify-between gap-2 shrink-0 select-none",
+                    header { class: "{header_hide} sticky top-0 z-20 min-h-11 pt-safe px-3.5 md:pl-0 md:pr-2 bg-px-surface md:bg-px-rail border-b border-px-border md:border-b-0 flex items-center justify-between gap-2 shrink-0 select-none",
                         div { class: "flex items-center gap-1.5 md:gap-0 min-w-0 flex-1 self-stretch",
                             // Bead, in a cell as wide as the sidebar below it
-                            div { class: "{head_cell_cls}",
+                            div { class: "{head_cell_cls} {rail_drag_cls}", style: "{rail_drag_style}",
                                 // Desktop: expand / collapse the sidebar, then the wordmark (uncovered when it is open)
                                 button {
                                     r#type: "button",
@@ -1535,7 +1615,7 @@ pub fn AppShell(
                                     onclick: move |_| set_sidebar_expanded(!is_expanded),
                                     IconSidebarToggle { expanded: is_expanded }
                                 }
-                                span { class: "hidden md:flex items-center ml-2.5 shrink-0",
+                                span { class: "hidden md:flex items-center ml-1 shrink-0 {wordmark_fade}",
                                     ParallaxWordmark { height: 15 }
                                 }
                                 // Phone: Bead as the corner mark
@@ -1643,7 +1723,8 @@ pub fn AppShell(
                     div { class: "flex-1 min-h-0 flex",
                         // Desktop expandable icon rail
                         nav {
-                            class: "{rail_cls}",
+                            class: "{rail_cls} {rail_drag_cls}",
+                            style: "{rail_drag_style}",
                             "aria-label": "Primary navigation",
                             if !is_tabbed {
                                 div { class: "h-11 w-full shrink-0 flex items-center pl-2.5 -mt-0.5",
@@ -1656,15 +1737,9 @@ pub fn AppShell(
                                         onclick: move |_| set_sidebar_expanded(!is_expanded),
                                         IconSidebarToggle { expanded: is_expanded }
                                     }
-                                    span { class: "flex items-center ml-2.5 shrink-0",
+                                    span { class: "flex items-center ml-1 shrink-0 {wordmark_fade}",
                                         ParallaxWordmark { height: 15 }
                                     }
-                                }
-                            }
-                            if *sidebar_drag_offer.read() {
-                                div { class: "px-split-close px-rail-close", role: "status",
-                                    span { class: "px-split-close-mark", IconClose {} }
-                                    span { class: "px-split-close-text", "Release to collapse" }
                                 }
                             }
                             div { class: "flex-1 min-h-0 flex flex-col gap-1 w-full px-2.5 overflow-y-auto overflow-x-hidden",
@@ -1749,6 +1824,10 @@ pub fn AppShell(
                                         .filter(|t| t.view == NavView::Logs)
                                         .map(|t| t.log_peer_filter.clone());
                                     saved_tabbed_workspace.set(None);
+                                    {
+                                        let mut zp = zoomed_pane;
+                                        zp.set(None);
+                                    }
                                     workspace.set(ws);
                                     tabbed_mode.set(true);
                                     active_layout_name.set(Some(loaded_name));
@@ -1778,9 +1857,10 @@ pub fn AppShell(
                                     "aria-label": "{status_tip}",
                                     onclick: move |_| navigate_focus(NavView::Overview),
                                     span { class: "relative shrink-0 size-7",
-                                        // (flat, in the status colour; pages.rs moves his eyes and blinks them)
-                                        span { class: "{bead_tone} relative size-7 flex items-center justify-center", "data-bead": "",
-                                            BeadFlat { size: 22, eye: "var(--px-rail)" }
+                                        // (an outline, like the icons round him; the dot carries the status colour;
+                                        // pages.rs moves his eyes and blinks them)
+                                        span { class: "px-bead-icon relative size-7 flex items-center justify-center", "data-bead": "",
+                                            BeadOutline { size: 18 }
                                         }
                                         span { class: "px-bead-dot {status_dot_bg}" }
                                     }
@@ -1839,11 +1919,14 @@ pub fn AppShell(
                             }
                         }
 
-                        // The sidebar's edge: drag it left to close the sidebar, right to open it
+                        // The sidebar's edge: drag it to resize the sidebar; it settles open or collapsed on release
                         div {
                             class: "px-rail-grip hidden md:block",
                             "aria-hidden": "true",
                             onmousedown: move |ev: MouseEvent| {
+                                if ev.trigger_button() != Some(MouseButton::Primary) {
+                                    return;
+                                }
                                 ev.prevent_default();
                                 sidebar_drag.set(true);
                             },
@@ -1868,6 +1951,7 @@ pub fn AppShell(
                                         on_open_logs: open_peer_logs,
                                         on_set_peer_filter: move |(pid, f)| {
                                             workspace.write().set_peer_filter(pid, f);
+                                            inspector_open.set(false);
                                         },
                                         on_select_node: move |(pid, node_id): (PaneId, Option<String>)| {
                                             let opened = node_id.is_some();
@@ -1918,9 +2002,17 @@ pub fn AppShell(
                                     drag_hover: *drag_hover.read(),
                                     tab_drop_target: *tab_drop_target.read(),
                                     on_focus_pane: move |pid| {
+                                        if workspace.peek().active_pane == pid {
+                                            return;
+                                        }
                                         workspace.write().focus_pane(pid);
-                                        let v = workspace.read().active_view();
-                                        sync_url(v);
+                                        // not navigation: the address follows, but Back gains no step
+                                        #[cfg(feature = "web")]
+                                        {
+                                            let v = workspace.read().active_view();
+                                            crate::client::replace_path(v.path());
+                                            crate::client::set_document_title(&format!("{} · Parallax", v.title()));
+                                        }
                                     },
                                     on_activate_tab: tab_on_activate_tab,
                                     on_close_tab: tab_on_close_tab,
@@ -2060,8 +2152,8 @@ pub fn AppShell(
                                             onclick: move |_| navigate_focus(item),
                                             span { class: if active { "px-rail-active px-nav-pill" } else { "px-nav-pill" },
                                                 {nav_icon_for(item, active)}
+                                                span { class: "px-nav-label", "{item.short_title()}" }
                                             }
-                                            span { class: "text-xs font-medium leading-none", "{item.short_title()}" }
                                         }
                                     }
                                 }
@@ -2087,10 +2179,10 @@ pub fn AppShell(
                                         span { class: if more_active { "px-rail-active px-nav-pill relative" } else { "px-nav-pill relative" },
                                             IconMore {}
                                             if view.is_in_mobile_more() && !is_more_open {
-                                                span { class: "absolute -top-0.5 -right-1.5 w-1.5 h-1.5 rounded-full bg-px-crimson" }
+                                                span { class: "absolute top-1 right-3 w-1.5 h-1.5 rounded-full bg-px-crimson" }
                                             }
+                                            span { class: "px-nav-label", "More" }
                                         }
-                                        span { class: "text-xs font-medium leading-none", "More" }
                                     }
                                 }
                             }
@@ -2138,6 +2230,8 @@ pub fn AppShell(
                                             ctx.tab_idx,
                                             SplitAxis::Vertical,
                                         );
+                                        let v = workspace.read().active_view();
+                                        sync_url(v);
                                     },
                                     on_close_tab: move |_| {
                                         tab_context_menu.set(None);
@@ -2404,6 +2498,9 @@ fn SplitNodeView(
                         title: "Drag to resize · Double-click to reset",
                         class: "{divider_cls}",
                         onmousedown: move |ev: MouseEvent| {
+                            if ev.trigger_button() != Some(MouseButton::Primary) {
+                                return;
+                            }
                             ev.prevent_default();
                             let coords = ev.client_coordinates();
                             let coord = match axis {
@@ -2601,10 +2698,10 @@ fn PaneLeafView(
                         }
                     }
                 }
-                main { class: "flex-1 min-w-0 p-5 overflow-auto",
+                main { class: "px-pane-scroll flex-1 min-w-0 p-5 overflow-auto",
                     if !tabbed_mode {
                         if let Some((view, heading)) = page_heading {
-                            h1 { class: "px-page-title",
+                            h1 { class: if view == NavView::Topology { "px-page-title" } else { "px-page-title px-page" },
                                 span { class: "px-page-title-icon", "aria-hidden": "true", {nav_icon(view)} }
                                 "{heading}"
                             }
@@ -2959,6 +3056,41 @@ fn NotificationPopover(
     }
 }
 
+/// Sign out in the phone's More sheet. It sits right where the More tab was tapped, so the first tap only arms
+/// it ("Tap again to sign out"); the second signs out.
+#[component]
+fn SheetSignOut(on_logout: EventHandler<MouseEvent>) -> Element {
+    let mut armed = use_signal(|| false);
+    let is_armed = *armed.read();
+    let label = if is_armed {
+        "Tap again to sign out"
+    } else {
+        "Sign out"
+    };
+    let cls = if is_armed {
+        "w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-px-crimson-ring bg-px-crimson text-white flex items-center justify-between gap-3 transition cursor-pointer"
+    } else {
+        "w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-px-crimson-ring bg-px-crimson-soft text-px-crimson flex items-center justify-between gap-3 transition cursor-pointer"
+    };
+    rsx! {
+        button {
+            r#type: "button",
+            class: "{cls}",
+            onclick: move |e| {
+                if is_armed {
+                    on_logout.call(e);
+                } else {
+                    armed.set(true);
+                }
+            },
+            div { class: "flex items-center gap-3",
+                IconLogout {}
+                span { class: "text-sm font-medium", "{label}" }
+            }
+        }
+    }
+}
+
 #[component]
 fn MobileMoreSheet(
     active_view: NavView,
@@ -3024,15 +3156,7 @@ fn MobileMoreSheet(
                     }
 
                     div { class: "border-t border-px-border my-2" }
-                    button {
-                        r#type: "button",
-                        class: "w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-px-crimson-ring bg-px-crimson-soft text-px-crimson flex items-center justify-between gap-3 transition cursor-pointer",
-                        onclick: move |e| on_logout.call(e),
-                        div { class: "flex items-center gap-3",
-                            IconLogout {}
-                            span { class: "text-sm font-medium", "Sign out" }
-                        }
-                    }
+                    SheetSignOut { on_logout }
                 }
             }
         }
@@ -3113,7 +3237,16 @@ fn SidebarLayoutsAutocomplete(
         }
         Key::Enter => {
             ev.prevent_default();
-            if let Some(layout) = filtered_for_key.get(cur_highlight) {
+            let names_existing = !trimmed_for_key.is_empty()
+                && filtered_for_key
+                    .iter()
+                    .any(|l| l.name.eq_ignore_ascii_case(&trimmed_for_key));
+            if names_existing && show_save_row {
+                // the whole name of a saved layout was typed: that is "save over it", not "open it"
+                on_save.call(trimmed_for_key.clone());
+                query.set(String::new());
+                highlight.set(0);
+            } else if let Some(layout) = filtered_for_key.get(cur_highlight) {
                 on_load.call(layout.clone());
                 query.set(String::new());
                 highlight.set(0);
@@ -3431,7 +3564,7 @@ fn PaneTabStrip(
                 class: "{strip_cls}",
                 role: "tablist",
                 "aria-label": "Pane tabs",
-                div { class: "h-full flex items-center min-w-0 overflow-x-auto",
+                div { class: "px-tabs-scroll h-full flex items-center min-w-0 shrink overflow-x-auto",
                     // Leading drop slot for position 0 (always visible, never clipped)
                     div {
                         class: "w-1.5 h-full shrink-0 flex items-center justify-center",
@@ -3595,7 +3728,7 @@ fn PaneTabStrip(
                 }
 
                 // Pane actions: "+" right after the last tab; the two split buttons pushed to the far right
-                div { class: "relative flex-1 min-w-0 flex items-center gap-0.5",
+                div { class: "relative grow shrink-0 flex items-center gap-0.5",
                     button {
                         r#type: "button",
                         title: "Open or duplicate tab in this pane",

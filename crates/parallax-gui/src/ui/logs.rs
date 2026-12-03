@@ -138,7 +138,7 @@ pub fn LogsPanel(
                                 empty: Some(rsx! {
                                     EmptyState {
                                         title: "No activity yet",
-                                        detail: "Logging is turned on at the gateway itself. This records every connection, for everyone:",
+                                        detail: "Nothing has been recorded. Logging is switched on from the gateway, not from this page. To record every connection, for everyone, run:",
                                         svg: FIG_ROUTER,
                                         CopyCommand { cmd: "parallax log level connections" }
                                         if !peer_filter.is_empty() {
