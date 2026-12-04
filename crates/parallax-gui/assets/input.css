@@ -521,13 +521,20 @@ main { scrollbar-gutter: stable; }
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
-.pb-mobile-nav {
-  padding-bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+.pb-mobile-content {
+  padding-bottom: calc(1.5rem + env(safe-area-inset-bottom, 0px));
 }
 
 .bottom-toast-mobile {
-  bottom: calc(4.75rem + env(safe-area-inset-bottom, 0px));
+  bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
 }
+
+@keyframes px-drawer-in {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(0); }
+}
+.px-drawer-in { animation: px-drawer-in 220ms var(--ease-out-strong) both; }
+@media (prefers-reduced-motion: reduce) { .px-drawer-in { animation: none; } }
 
 /* Theme-switched brand lockups (zero-FOWT via synchronous theme.js). */
 .px-brand-dark {
@@ -552,9 +559,6 @@ main { scrollbar-gutter: stable; }
 .px-rail.px-rail-drag { width: var(--px-rail-w) !important; transition: none; }
 .px-rail-drag .px-rail-btn { transition: none; }
 .px-rail-btn { transition: width 220ms var(--ease-out-strong); }
-/* The phone nav's icon sits in a pill, grey on the current page: the sidebar's marker, sideways. */
-.px-nav-pill { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-width: 62px; padding: 6px 10px 5px; border-radius: 12px; }
-.px-nav-label { font-size: 11px; font-weight: 500; line-height: 1; }
 @media (prefers-reduced-motion: reduce) { .px-rail, .px-rail-btn { transition: none; } }
 
 /* Workspace tabs: plain labels in a row. Only the current tab has a shape behind it (a floating rounded
@@ -566,7 +570,6 @@ main { scrollbar-gutter: stable; }
 .px-tab-idle { color: var(--px-ink-2); }
 .light .px-tab-on { background: rgb(0 0 0 / .07); }
 @media (hover: hover) and (pointer: fine) { .px-tab:not(.px-tab-on):hover { color: var(--px-ink); } }
-.px-tabstrip-top .px-tab-base { font-size: 13px; }
 
 /* Scrollbars: thin and dark, so a pane that scrolls sideways (a split topology) does not show the system's white bar. */
 * { scrollbar-width: thin; scrollbar-color: var(--px-border-strong) transparent; }
@@ -584,15 +587,6 @@ main { scrollbar-gutter: stable; }
 .px-toast-err { --tone: var(--px-crimson); }
 .px-toast-warn { --tone: var(--px-amber); }
 .px-toast-info { --tone: var(--px-ts); }
-
-/* A pane's corner buttons (zoom, close): out of the way until the pane is hovered, always there while zoomed. */
-.px-pane-ctl { position: absolute; top: 8px; right: 12px; z-index: 10; display: flex; gap: 2px; padding: 2px; border-radius: 9px;
-  background: var(--px-surface); box-shadow: 0 0 0 1px var(--px-border), 0 4px 12px rgb(0 0 0 / .25); opacity: 0; transition: opacity 150ms ease; }
-.px-pane:hover .px-pane-ctl, .px-pane-ctl:focus-within, .px-pane-ctl-on { opacity: 1; }
-.px-pane-btn { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; color: var(--px-muted); cursor: pointer; transition: background-color 150ms ease, color 150ms ease; }
-.px-pane-btn-on { color: var(--px-ink); background: var(--px-hover); }
-@media (hover: hover) and (pointer: fine) { .px-pane-btn:hover { color: var(--px-ink); background: var(--px-hover); } }
-@media (hover: none) { .px-pane-ctl { opacity: 1; } }
 
 /* Zoom: the two sides of a split trade space smoothly (their flex-grow is set in SplitNodeView). */
 .px-split-anim { transition: flex-grow 300ms var(--ease-out-strong); }

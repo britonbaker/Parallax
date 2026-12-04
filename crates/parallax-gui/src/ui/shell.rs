@@ -2,8 +2,9 @@
 //! desktop icon rail (with Settings replacing the theme button), recursive
 //! Zed/VS Code-style tabbed split-pane workspace (middle-click new tab,
 //! hotkey+click split, drag-and-drop split zones, draggable dividers),
-//! top-bar notification bell (info / warning / error), mobile bottom tab bar +
-//! More sheet, on-demand inspector, live SSE sync, and toast stack.
+//! mobile top bar with hamburger drawer (mirroring the desktop simple layout),
+//! notification bell (info / warning / error), on-demand inspector, live SSE
+//! sync, and toast stack.
 
 use std::collections::HashMap;
 
@@ -19,9 +20,9 @@ use super::components::{
 };
 use super::grants::GrantsPanel;
 use super::icons::{
-    BeadOutline, BeadSolo, IconBell, IconBookmark, IconChevronRight, IconClose, IconLogout,
-    IconMaximize, IconMinimize, IconMore, IconPlus, IconSidebarToggle, IconSplitHorizontal,
-    IconSplitVertical, Kubai, ParallaxMark, ParallaxWordmark,
+    BeadOutline, BeadSolo, IconBell, IconBookmark, IconClose, IconMaximize, IconMenu, IconMinimize,
+    IconPlus, IconSidebarToggle, IconSplitHorizontal, IconSplitVertical, Kubai, ParallaxMark,
+    ParallaxWordmark,
 };
 use super::inspector::InspectorDrawer;
 use super::logs::LogsPanel;
@@ -1414,24 +1415,14 @@ pub fn AppShell(
                 rev_text,
                 status.listen_label
             );
-            let head_cell_cls = if is_expanded {
-                "px-rail shrink-0 flex items-center md:w-56 md:pl-2.5 md:overflow-hidden"
-            } else {
-                "px-rail shrink-0 flex items-center md:w-14 md:pl-2.5 md:overflow-hidden"
-            };
-            // the top bar exists for the tabs: without them (on desktop) it goes, and the page takes its place
             // the wordmark sits close to the toggle, so collapsed its first letter would show at the edge: it fades out
             let wordmark_fade = if is_expanded {
                 "opacity-100 transition-opacity duration-200"
             } else {
                 "opacity-0 transition-opacity duration-100"
             };
-            let header_hide = if is_tabbed { "" } else { "md:hidden" };
-            let work_cls = if is_tabbed {
-                "px-work-edge flex-1 min-w-0 min-h-0 flex rounded-tl-xl border-l border-t bg-px-canvas overflow-hidden"
-            } else {
-                "px-work-edge flex-1 min-w-0 min-h-0 flex border-l bg-px-canvas overflow-hidden"
-            };
+            let work_cls =
+                "px-work-edge flex-1 min-w-0 min-h-0 flex border-l bg-px-canvas overflow-hidden";
             let corner_label = if is_expanded {
                 "Collapse sidebar"
             } else {
@@ -1456,9 +1447,9 @@ pub fn AppShell(
             let page_title = view.title();
             let listen_label = status.listen_label.clone();
             let rail_cls = if is_expanded {
-                "px-rail relative hidden md:flex h-full w-56 shrink-0 bg-px-rail flex-col justify-between pt-0.5 pb-2.5 select-none overflow-hidden"
+                "px-rail relative hidden md:flex h-full w-56 shrink-0 bg-px-rail flex-col justify-between pb-2.5 select-none overflow-hidden"
             } else {
-                "px-rail relative hidden md:flex h-full w-14 shrink-0 bg-px-rail flex-col justify-between pt-0.5 pb-2.5 select-none overflow-hidden"
+                "px-rail relative hidden md:flex h-full w-14 shrink-0 bg-px-rail flex-col justify-between pb-2.5 select-none overflow-hidden"
             };
 
             let bell_dot_cls = match top_severity {
@@ -1518,7 +1509,7 @@ pub fn AppShell(
 
             let logs_map = logs_cache.read().clone();
 
-            // The tab strips' callbacks, shared by the top-bar strip (the first pane's) and the panes' own.
+            // Callbacks shared across every pane group's tab strip.
             let tab_on_activate_tab = move |(pid, idx): (PaneId, usize)| {
                 tab_menu_pane.set(None);
                 tab_context_menu.set(None);
@@ -1574,6 +1565,8 @@ pub fn AppShell(
             };
             let tab_on_split_pane = move |(pid, axis): (PaneId, SplitAxis)| {
                 tab_menu_pane.set(None);
+                let mut zoomed_pane = zoomed_pane;
+                zoomed_pane.set(None);
                 workspace.write().split_pane_with(pid, axis, None, false);
             };
             let tab_on_start_tab_drag = move |(pid, tid): (PaneId, TabId)| {
@@ -1595,7 +1588,7 @@ pub fn AppShell(
                 if *tab_drop_target.read() != target {
                     tab_drop_target.set(target);
                 }
-                if target.is_some() && drag_hover.read().is_some() {
+                if drag_hover.read().is_some() {
                     drag_hover.set(None);
                 }
             };
@@ -1617,87 +1610,36 @@ pub fn AppShell(
                 drag_hover.set(None);
                 tab_drop_target.set(None);
             };
-            let multi_pane = ws_snap.pane_count() > 1;
+            let pane_count = ws_snap.pane_count();
             let zoomed_now = (*zoomed_pane.read())
-                .filter(|p| multi_pane && ws_snap.root.find_pane(*p).is_some());
-            // the top bar carries the first pane's tabs, or the zoomed pane's while one is zoomed
-            let header_pane = zoomed_now.unwrap_or_else(|| ws_snap.root.first_pane_id());
+                .filter(|p| pane_count > 1 && ws_snap.root.find_pane(*p).is_some());
             // the split is always drawn whole; a zoomed pane's side grows to fill it (see SplitNodeView)
             let zoom_target = zoomed_now;
             let zoom_anim = *zoom_motion.read();
             let pane_zoomed = zoomed_now.is_some();
-            let active_pane_id = ws_snap.active_pane;
-            let header_pane_group = ws_snap.root.find_pane(header_pane).cloned();
             let tabs_closable = ws_snap.tab_count() > 1;
 
             rsx! {
                 div { class: "min-h-[100dvh] md:h-[100dvh] md:overflow-hidden bg-px-canvas md:bg-px-rail text-px-ink flex flex-col",
-                    // Full-width compact top bar (matches sidebar rail texture on desktop)
-                    header { class: "{header_hide} sticky top-0 z-20 min-h-11 pt-safe px-3.5 md:pl-0 md:pr-2 bg-px-surface md:bg-px-rail border-b border-px-border md:border-b-0 flex items-center justify-between gap-2 shrink-0 select-none",
-                        div { class: "flex items-center gap-1.5 md:gap-0 min-w-0 flex-1 self-stretch",
-                            // Bead, in a cell as wide as the sidebar below it
-                            div { class: "{head_cell_cls} {rail_drag_cls}", style: "{rail_drag_style}",
-                                // Desktop: expand / collapse the sidebar, then the wordmark (uncovered when it is open)
-                                button {
-                                    r#type: "button",
-                                    title: "{corner_label}",
-                                    "aria-label": "{corner_label}",
-                                    "aria-expanded": if is_expanded { "true" } else { "false" },
-                                    class: "hidden md:inline-flex w-9 h-8 rounded-lg text-px-ink-2 hover:text-px-ink hover:bg-px-hover items-center justify-center cursor-pointer shrink-0",
-                                    onclick: move |_| set_sidebar_expanded(!is_expanded),
-                                    IconSidebarToggle { expanded: is_expanded }
-                                }
-                                span { class: "hidden md:flex items-center ml-1 shrink-0 {wordmark_fade}",
-                                    ParallaxWordmark { height: 15 }
-                                }
-                                // Phone: Bead as the corner mark
-                                button {
-                                    r#type: "button",
-                                    "aria-label": "Go to Overview",
-                                    class: "md:hidden px-1.5 py-1 rounded-lg flex items-center cursor-pointer shrink-0",
-                                    onclick: move |_| navigate_focus(NavView::Overview),
-                                    BeadSolo { size: 22 }
-                                }
+                    // Compact top bar on phone only (hamburger menu + title + status/bell);
+                    // on desktop the sidebar holds the toggle/wordmark and each pane holds its own tab strip.
+                    header { class: "md:hidden sticky top-0 z-20 min-h-11 pt-safe px-3 bg-px-surface border-b border-px-border flex items-center justify-between gap-2 shrink-0 select-none",
+                        div { class: "flex items-center gap-1.5 min-w-0 flex-1 self-stretch",
+                            button {
+                                r#type: "button",
+                                title: if is_more_open { "Close navigation menu" } else { "Open navigation menu" },
+                                "aria-label": if is_more_open { "Close navigation menu" } else { "Open navigation menu" },
+                                "aria-expanded": if is_more_open { "true" } else { "false" },
+                                "aria-haspopup": "dialog",
+                                class: "min-w-[40px] min-h-[40px] -ml-1 rounded-lg text-px-ink-2 hover:text-px-ink hover:bg-px-hover inline-flex items-center justify-center transition cursor-pointer shrink-0",
+                                onclick: move |_| {
+                                    inspector_open.set(false);
+                                    notifications_open.set(false);
+                                    more_sheet_open.set(!is_more_open);
+                                },
+                                IconMenu {}
                             }
-                            // the page's name: on a phone only (on desktop its tab says it)
-                            span { class: "md:hidden pr-0.5 text-sm font-semibold tracking-tight text-px-ink truncate", "{page_title}" }
-                            // the first pane's tabs are the top bar
-                            if !is_tabbed {
-                                span { class: "hidden md:block ml-3 text-sm font-medium text-px-ink-2 truncate", "{page_title}" }
-                            }
-                            if let Some(pane) = header_pane_group.clone().filter(|_| is_tabbed) {
-                                div { class: "hidden md:flex flex-1 min-w-0 self-stretch",
-                                    PaneTabStrip {
-                                        pane,
-                                        is_active_pane: ws_snap.active_pane == header_pane,
-                                        in_header: true,
-                                        closable: tabs_closable,
-                                        tab_menu_open: *tab_menu_pane.read() == Some(header_pane),
-                                        dragging: *dragging.read(),
-                                        tab_drop_target: *tab_drop_target.read(),
-                                        on_activate_tab: tab_on_activate_tab,
-                                        on_close_tab: tab_on_close_tab,
-                                        on_open_tab_context: tab_on_open_tab_context,
-                                        on_toggle_tab_menu: tab_on_toggle_tab_menu,
-                                        on_open_tab_in_pane: tab_on_open_tab_in_pane,
-                                        on_split_pane: move |(_, axis): (PaneId, SplitAxis)| {
-                                            let mut zoomed_pane = zoomed_pane;
-                                            zoomed_pane.set(None);
-                                            let mut split = tab_on_split_pane;
-                                            split((active_pane_id, axis))
-                                        },
-                                        on_start_tab_drag: tab_on_start_tab_drag,
-                                        on_end_drag: tab_on_end_drag,
-                                        on_hover_tab_drop: tab_on_hover_tab_drop,
-                                        on_drop_tab_at: tab_on_drop_tab_at,
-                                    }
-                                }
-                            }
-                            if is_tabbed && ws_snap.pane_count() > 1 {
-                                span { class: "hidden md:inline-flex items-center h-5 text-xs tabular-mono px-1.5 rounded bg-px-elevated border border-px-border text-px-muted shrink-0",
-                                    if zoomed_now.is_some() { "zoomed · {ws_snap.pane_count()} panes" } else { "{ws_snap.pane_count()} panes" }
-                                }
-                            }
+                            span { class: "pr-0.5 text-sm font-semibold tracking-tight text-px-ink truncate", "{page_title}" }
                         }
                         // Status and the bell: here on a phone; in the sidebar on desktop
                         div { class: "md:hidden flex items-center gap-1 sm:gap-2 shrink-0",
@@ -1759,20 +1701,18 @@ pub fn AppShell(
                             class: "{rail_cls} {rail_drag_cls}",
                             style: "{rail_drag_style}",
                             "aria-label": "Primary navigation",
-                            if !is_tabbed {
-                                div { class: "h-11 w-full shrink-0 flex items-center pl-2.5 -mt-0.5",
-                                    button {
-                                        r#type: "button",
-                                        title: "{corner_label}",
-                                        "aria-label": "{corner_label}",
-                                        "aria-expanded": if is_expanded { "true" } else { "false" },
-                                        class: "inline-flex w-9 h-8 rounded-lg text-px-ink-2 hover:text-px-ink hover:bg-px-hover items-center justify-center cursor-pointer shrink-0",
-                                        onclick: move |_| set_sidebar_expanded(!is_expanded),
-                                        IconSidebarToggle { expanded: is_expanded }
-                                    }
-                                    span { class: "flex items-center ml-1 shrink-0 {wordmark_fade}",
-                                        ParallaxWordmark { height: 15 }
-                                    }
+                            div { class: "h-10 w-full shrink-0 flex items-center pl-2.5",
+                                button {
+                                    r#type: "button",
+                                    title: "{corner_label}",
+                                    "aria-label": "{corner_label}",
+                                    "aria-expanded": if is_expanded { "true" } else { "false" },
+                                    class: "inline-flex w-9 h-8 rounded-lg text-px-ink-2 hover:text-px-ink hover:bg-px-hover items-center justify-center cursor-pointer shrink-0",
+                                    onclick: move |_| set_sidebar_expanded(!is_expanded),
+                                    IconSidebarToggle { expanded: is_expanded }
+                                }
+                                span { class: "flex items-center ml-1 shrink-0 {wordmark_fade}",
+                                    ParallaxWordmark { height: 15 }
                                 }
                             }
                             div { class: "flex-1 min-h-0 flex flex-col gap-1 w-full px-2.5 overflow-y-auto overflow-x-hidden",
@@ -1968,7 +1908,7 @@ pub fn AppShell(
                         // Workspace + on-demand inspector (right panel on lg+, bottom sheet on <lg)
                         div { class: "flex-1 min-w-0 min-h-0 flex",
                             // Mobile single-pane view (< md)
-                            main { class: "md:hidden flex-1 min-w-0 p-3.5 pb-mobile-nav overflow-y-auto",
+                            main { class: "md:hidden flex-1 min-w-0 p-3.5 pb-mobile-content overflow-y-auto",
                                 if let Some(tab) = active_tab_opt.clone() {
                                     PaneViewBody {
                                         pane_id: ws_snap.active_pane,
@@ -2016,9 +1956,8 @@ pub fn AppShell(
                                     node: ws_snap.root.clone(),
                                     active_pane: ws_snap.active_pane,
                                     tabbed_mode: is_tabbed,
-                                    header_pane,
                                     tabs_closable,
-                                    multi_pane,
+                                    pane_count,
                                     pane_zoomed,
                                     zoom_target,
                                     zoom_anim,
@@ -2163,69 +2102,13 @@ pub fn AppShell(
                         }
                     }
 
-                    // Mobile bottom navigation bar (4 primary tabs + More sheet)
-                    nav {
-                        class: "md:hidden fixed bottom-0 inset-x-0 z-30 bg-px-rail/95 backdrop-blur-md border-t border-px-border pb-safe select-none",
-                        "aria-label": "Mobile navigation",
-                        div { class: "grid grid-cols-5 h-14",
-                            for item in NavView::PRIMARY_MOBILE {
-                                {
-                                    let active = !is_more_open && view == item;
-                                    let tab_cls = if active {
-                                        "text-px-ink"
-                                    } else {
-                                        "text-px-muted hover:text-px-ink"
-                                    };
-                                    rsx! {
-                                        button {
-                                            key: "mob-{item.path()}",
-                                            r#type: "button",
-                                            "aria-current": if active { "page" } else { "false" },
-                                            class: "relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition cursor-pointer {tab_cls}",
-                                            onclick: move |_| navigate_focus(item),
-                                            span { class: if active { "px-rail-active px-nav-pill" } else { "px-nav-pill" },
-                                                {nav_icon_for(item, active)}
-                                                span { class: "px-nav-label", "{item.short_title()}" }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            {
-                                let more_active = is_more_open || view.is_in_mobile_more();
-                                let more_cls = if more_active {
-                                    "text-px-ink"
-                                } else {
-                                    "text-px-muted hover:text-px-ink"
-                                };
-                                rsx! {
-                                    button {
-                                        r#type: "button",
-                                        "aria-expanded": if is_more_open { "true" } else { "false" },
-                                        "aria-haspopup": "dialog",
-                                        class: "relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 transition cursor-pointer {more_cls}",
-                                        onclick: move |_| {
-                                            inspector_open.set(false);
-                                            notifications_open.set(false);
-                                            more_sheet_open.set(!is_more_open);
-                                        },
-                                        span { class: if more_active { "px-rail-active px-nav-pill relative" } else { "px-nav-pill relative" },
-                                            IconMore {}
-                                            if view.is_in_mobile_more() && !is_more_open {
-                                                span { class: "absolute top-1 right-3 w-1.5 h-1.5 rounded-full bg-px-crimson" }
-                                            }
-                                            span { class: "px-nav-label", "More" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Mobile "More" bottom sheet (Settings replaces theme switcher)
+                    // Mobile slide-over navigation drawer (mirrors the desktop simple-layout sidebar)
                     if is_more_open {
-                        MobileMoreSheet {
+                        MobileNavDrawer {
                             active_view: view,
+                            settings_open: is_settings_open,
+                            status_word: status_word.to_string(),
+                            status_dot_bg: status_dot_bg.to_string(),
                             listen_label: listen_label.clone(),
                             rev_text: rev_text.clone(),
                             on_navigate: navigate_focus,
@@ -2338,9 +2221,8 @@ fn SplitNodeView(
     node: SplitNode,
     active_pane: PaneId,
     tabbed_mode: bool,
-    header_pane: PaneId,
     tabs_closable: bool,
-    multi_pane: bool,
+    pane_count: usize,
     pane_zoomed: bool,
     zoom_target: Option<PaneId>,
     zoom_anim: bool,
@@ -2390,9 +2272,8 @@ fn SplitNodeView(
                     pane,
                     is_active_pane: active_pane == pid,
                     tabbed_mode,
-                    header_pane,
                     tabs_closable,
-                    multi_pane,
+                    pane_count,
                     pane_zoomed,
                     zoom_target,
                     zoom_anim,
@@ -2503,9 +2384,8 @@ fn SplitNodeView(
                             node: *first,
                             active_pane,
                             tabbed_mode,
-                            header_pane,
                             tabs_closable,
-                            multi_pane,
+                            pane_count,
                             pane_zoomed,
                             zoom_target,
                             zoom_anim,
@@ -2579,9 +2459,8 @@ fn SplitNodeView(
                             node: *second,
                             active_pane,
                             tabbed_mode,
-                            header_pane,
                             tabs_closable,
-                            multi_pane,
+                            pane_count,
                             pane_zoomed,
                             zoom_target,
                             zoom_anim,
@@ -2634,9 +2513,8 @@ fn PaneLeafView(
     pane: PaneGroup,
     is_active_pane: bool,
     tabbed_mode: bool,
-    header_pane: PaneId,
     tabs_closable: bool,
-    multi_pane: bool,
+    pane_count: usize,
     pane_zoomed: bool,
     zoom_target: Option<PaneId>,
     zoom_anim: bool,
@@ -2681,16 +2559,14 @@ fn PaneLeafView(
 
     let pane_cls =
         "px-pane relative flex-1 min-w-0 min-h-0 flex flex-col bg-px-canvas overflow-hidden";
-    let ctl = use_context::<PaneCtl>();
     let page_heading = active_tab.as_ref().map(|t| (t.view, t.view.title()));
     let _ = zoom_anim; // used by the split around this pane, not by the pane itself
-                       // this pane is the zoomed one; while another pane is zoomed this one is squeezed out of sight, so it gets
-                       // no corner buttons (they would be reachable by keyboard only, and zoom the wrong pane)
     let pane_zoomed = pane_zoomed && zoom_target == Some(pane_id);
-    let show_ctl = tabbed_mode && multi_pane && (zoom_target.is_none() || pane_zoomed);
+    let show_pane_ctl = pane_count > 1 && (zoom_target.is_none() || pane_zoomed);
     rsx! {
         div {
             class: "{pane_cls}",
+            "data-pane-active": if is_active_pane { "1" } else { "0" },
             onmouseenter: move |_| {
                 if tabbed_mode && !is_active_pane && dragging.is_none() {
                     on_focus_pane.call(pane_id);
@@ -2701,13 +2577,15 @@ fn PaneLeafView(
                     on_focus_pane.call(pane_id);
                 }
             },
-            // Its own tab strip, unless this is the pane whose tabs sit in the top bar
-            // (a pane holding one tab needs no row: the page itself says what it is, and the corner buttons close it)
-            if tabbed_mode && pane_id != header_pane && pane.tabs.len() > 1 {
+            // Every pane group renders its own tab strip in tabbed mode
+            if tabbed_mode {
                 PaneTabStrip {
                     pane: pane.clone(),
                     is_active_pane,
                     closable: tabs_closable,
+                    pane_count,
+                    pane_zoomed,
+                    show_pane_ctl,
                     tab_menu_open,
                     dragging,
                     tab_drop_target,
@@ -2726,34 +2604,6 @@ fn PaneLeafView(
 
             // Pane content
             div { class: "relative flex-1 min-h-0 flex flex-col overflow-hidden",
-                // Corner buttons, shown on hover while there is more than one pane: zoom, and close this pane
-                if show_ctl {
-                    div { class: if pane_zoomed { "px-pane-ctl px-pane-ctl-on" } else { "px-pane-ctl" },
-                        button {
-                            r#type: "button",
-                            title: if pane_zoomed { "Back to the split" } else { "Zoom this pane" },
-                            "aria-label": if pane_zoomed { "Back to the split" } else { "Zoom this pane" },
-                            "aria-pressed": if pane_zoomed { "true" } else { "false" },
-                            class: if pane_zoomed { "px-pane-btn px-pane-btn-on" } else { "px-pane-btn" },
-                            onclick: move |ev: MouseEvent| {
-                                ev.stop_propagation();
-                                ctl.zoom.call(pane_id);
-                            },
-                            if pane_zoomed { IconMinimize {} } else { IconMaximize {} }
-                        }
-                        button {
-                            r#type: "button",
-                            title: "Close this pane",
-                            "aria-label": "Close this pane",
-                            class: "px-pane-btn",
-                            onclick: move |ev: MouseEvent| {
-                                ev.stop_propagation();
-                                ctl.close.call(pane_id);
-                            },
-                            IconClose {}
-                        }
-                    }
-                }
                 main { class: "px-pane-scroll flex-1 min-w-0 p-5 overflow-auto",
                     if !tabbed_mode {
                         if let Some((view, heading)) = page_heading {
@@ -3112,8 +2962,8 @@ fn NotificationPopover(
     }
 }
 
-/// Sign out in the phone's More sheet. It sits right where the More tab was tapped, so the first tap only arms
-/// it ("Tap again to sign out"); the second signs out.
+/// Sign out in the phone's navigation drawer: neutral sidebar row on first tap ("Tap again to sign out") so
+/// thumb taps don't accidentally end the session.
 #[component]
 fn SheetSignOut(on_logout: EventHandler<MouseEvent>) -> Element {
     let mut armed = use_signal(|| false);
@@ -3124,9 +2974,9 @@ fn SheetSignOut(on_logout: EventHandler<MouseEvent>) -> Element {
         "Sign out"
     };
     let cls = if is_armed {
-        "w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-px-crimson-ring bg-px-crimson text-white flex items-center justify-between gap-3 transition cursor-pointer"
+        "w-full min-h-[44px] px-3 rounded-lg bg-px-crimson text-white flex items-center gap-3 text-sm font-medium transition cursor-pointer"
     } else {
-        "w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border border-px-crimson-ring bg-px-crimson-soft text-px-crimson flex items-center justify-between gap-3 transition cursor-pointer"
+        "w-full min-h-[44px] px-3 rounded-lg text-px-ink-2 hover:text-px-ink hover:bg-px-hover flex items-center gap-3 text-sm font-medium transition cursor-pointer"
     };
     rsx! {
         button {
@@ -3139,17 +2989,20 @@ fn SheetSignOut(on_logout: EventHandler<MouseEvent>) -> Element {
                     armed.set(true);
                 }
             },
-            div { class: "flex items-center gap-3",
-                IconLogout {}
-                span { class: "text-sm font-medium", "{label}" }
+            span { class: "flex items-center justify-center shrink-0",
+                Kubai { name: "log-out" }
             }
+            span { class: "truncate", "{label}" }
         }
     }
 }
 
 #[component]
-fn MobileMoreSheet(
+fn MobileNavDrawer(
     active_view: NavView,
+    settings_open: bool,
+    status_word: String,
+    status_dot_bg: String,
     listen_label: String,
     rev_text: String,
     on_navigate: EventHandler<NavView>,
@@ -3158,60 +3011,97 @@ fn MobileMoreSheet(
 ) -> Element {
     rsx! {
         div {
-            class: "md:hidden fixed inset-0 z-40 flex flex-col justify-end bg-black/60 backdrop-blur-[2px]",
+            class: "md:hidden fixed inset-0 z-40 flex bg-black/60 backdrop-blur-[2px]",
             role: "dialog",
             "aria-modal": "true",
-            "aria-label": "More navigation and settings",
+            "aria-label": "Navigation menu",
             onclick: move |_| on_close.call(()),
-            div {
-                class: "w-full max-h-[85dvh] rounded-t-2xl bg-px-surface border-t border-px-border shadow-2xl flex flex-col overflow-hidden pb-safe",
+            nav {
+                class: "px-drawer-in w-64 max-w-[82vw] h-full bg-px-rail border-r border-px-border shadow-2xl flex flex-col justify-between pt-safe pb-safe select-none",
+                "aria-label": "Primary navigation",
                 onclick: move |e| e.stop_propagation(),
-                div { class: "flex justify-center pt-2.5 pb-0.5 shrink-0",
-                    span { class: "w-9 h-1 rounded-full bg-px-border-strong" }
-                }
-                div { class: "px-4 py-2.5 border-b border-px-border flex items-center justify-between gap-2 shrink-0",
-                    div {
-                        div { class: "text-sm font-semibold text-px-ink", "More" }
-                        div { class: "text-xs tabular-mono text-px-muted", "{rev_text} · {listen_label}" }
+                div { class: "flex flex-col min-h-0 flex-1",
+                    // Brand header (mirrors desktop expanded sidebar top row)
+                    div { class: "h-11 px-3 border-b border-px-border/60 flex items-center justify-between gap-2 shrink-0",
+                        button {
+                            r#type: "button",
+                            "aria-label": "Go to Overview",
+                            class: "flex items-center gap-2 py-1 rounded-lg cursor-pointer",
+                            onclick: move |_| on_navigate.call(NavView::Overview),
+                            BeadSolo { size: 20 }
+                            ParallaxWordmark { height: 15 }
+                        }
+                        button {
+                            r#type: "button",
+                            "aria-label": "Close navigation menu",
+                            class: "min-w-[40px] min-h-[40px] -mr-1.5 rounded-lg text-px-muted hover:text-px-ink hover:bg-px-hover inline-flex items-center justify-center cursor-pointer",
+                            onclick: move |_| on_close.call(()),
+                            IconClose {}
+                        }
                     }
-                    button {
-                        r#type: "button",
-                        "aria-label": "Close menu",
-                        class: "min-w-[44px] min-h-[44px] -mr-2 rounded-lg text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center cursor-pointer",
-                        onclick: move |_| on_close.call(()),
-                        IconClose {}
-                    }
-                }
-                div { class: "p-3 overflow-y-auto overscroll-contain space-y-1.5",
-                    div { class: "px-label px-2 pt-1", "Views" }
-                    for item in NavView::MORE_MOBILE {
-                        {
-                            let active = active_view == item;
-                            let row_cls = if active {
-                                "px-rail-active border-transparent text-px-ink"
-                            } else {
-                                "bg-px-elevated border-px-border text-px-ink hover:bg-px-hover"
-                            };
-                            rsx! {
-                                button {
-                                    key: "more-{item.path()}",
-                                    r#type: "button",
-                                    "aria-current": if active { "page" } else { "false" },
-                                    class: "w-full min-h-[48px] px-3.5 py-2.5 rounded-xl border flex items-center justify-between gap-3 transition cursor-pointer {row_cls}",
-                                    onclick: move |_| on_navigate.call(item),
-                                    div { class: "flex items-center gap-3 min-w-0",
-                                        span { class: if active { "text-px-ink" } else { "text-px-ink-2" },
-                                            {nav_icon_for(item, active)}
+
+                    // Primary views (exact same order as desktop sidebar)
+                    div { class: "flex-1 min-h-0 overflow-y-auto overscroll-contain p-2.5 space-y-1",
+                        for section in NavSection::ALL.iter() {
+                            for item in NavView::in_section(*section) {
+                                {
+                                    let target = *item;
+                                    let active = !settings_open && active_view == target;
+                                    let row_cls = if active {
+                                        "px-rail-active text-px-ink"
+                                    } else {
+                                        "text-px-ink-2 hover:text-px-ink hover:bg-px-hover"
+                                    };
+                                    rsx! {
+                                        button {
+                                            key: "drawer-{target.path()}",
+                                            r#type: "button",
+                                            "aria-current": if active { "page" } else { "false" },
+                                            class: "w-full min-h-[44px] px-3 rounded-lg flex items-center gap-3 text-sm font-medium transition cursor-pointer {row_cls}",
+                                            onclick: move |_| on_navigate.call(target),
+                                            span { class: "flex items-center justify-center shrink-0",
+                                                {nav_icon_for(target, active)}
+                                            }
+                                            span { class: "truncate", "{target.title()}" }
                                         }
-                                        span { class: "text-sm font-medium truncate", "{item.title()}" }
                                     }
-                                    span { class: "text-px-muted", IconChevronRight {} }
                                 }
                             }
                         }
                     }
+                }
 
-                    div { class: "border-t border-px-border my-2" }
+                // Bottom utility group (mirrors desktop simple-layout sidebar footer)
+                div { class: "p-2.5 pt-2 border-t border-px-border/60 space-y-1 shrink-0",
+                    button {
+                        r#type: "button",
+                        class: "w-full min-h-[44px] px-2.5 rounded-lg hover:bg-px-hover flex items-center gap-2.5 text-left transition cursor-pointer",
+                        onclick: move |_| on_navigate.call(NavView::Overview),
+                        span { class: "relative shrink-0 size-7",
+                            span { class: "px-bead-icon relative size-7 flex items-center justify-center", "data-bead": "",
+                                BeadOutline { size: 18 }
+                            }
+                            span { class: "px-bead-dot {status_dot_bg}" }
+                        }
+                        span { class: "min-w-0",
+                            span { class: "block text-xs font-medium text-px-ink-2 truncate leading-4", "{status_word} · {rev_text}" }
+                            span { class: "block text-xs tabular-mono text-px-muted truncate leading-4", "{listen_label}" }
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        "aria-current": if settings_open { "page" } else { "false" },
+                        class: if settings_open {
+                            "px-rail-active w-full min-h-[44px] px-3 rounded-lg flex items-center gap-3 text-sm font-medium text-px-ink transition cursor-pointer"
+                        } else {
+                            "w-full min-h-[44px] px-3 rounded-lg flex items-center gap-3 text-sm font-medium text-px-ink-2 hover:text-px-ink hover:bg-px-hover transition cursor-pointer"
+                        },
+                        onclick: move |_| on_navigate.call(NavView::Settings),
+                        span { class: "flex items-center justify-center shrink-0",
+                            {nav_icon_for(NavView::Settings, settings_open)}
+                        }
+                        span { class: "truncate", "Settings" }
+                    }
                     SheetSignOut { on_logout }
                 }
             }
@@ -3569,14 +3459,16 @@ fn TabContextMenuPopover(
     }
 }
 
-/// One pane's tabs, with its "+" menu and split buttons. Shown inside the pane, or (`in_header`) as the top
-/// bar for the first pane. `closable` is false while the whole workspace holds a single tab.
+/// One pane group's tab strip, with its "+" menu, split buttons, and (when split) zoom/close controls.
+/// `closable` is false while the whole workspace holds a single tab.
 #[component]
 fn PaneTabStrip(
     pane: PaneGroup,
     is_active_pane: bool,
-    #[props(default)] in_header: bool,
     closable: bool,
+    pane_count: usize,
+    pane_zoomed: bool,
+    show_pane_ctl: bool,
     tab_menu_open: bool,
     dragging: Option<DragPayload>,
     tab_drop_target: Option<(PaneId, usize)>,
@@ -3594,12 +3486,10 @@ fn PaneTabStrip(
     let pane_id = pane.id;
     let active_view = pane.active().map(|t| t.view).unwrap_or(NavView::Overview);
     let ctl = use_context::<PaneCtl>();
-    let strip_cls = if in_header {
-        "px-tabstrip-top flex-1 min-w-0 h-full flex items-center justify-start gap-0.5 select-none"
-    } else if is_active_pane {
-        "h-9 pr-1.5 bg-px-surface/90 border-b border-px-border flex items-center justify-start gap-0.5 shrink-0 select-none transition-colors"
+    let strip_cls = if is_active_pane {
+        "h-10 pr-2 bg-px-surface/90 border-b border-px-border flex items-center justify-between gap-1 shrink-0 select-none transition-colors"
     } else {
-        "h-9 pr-1.5 bg-px-surface/50 border-b border-px-border flex items-center justify-start gap-0.5 shrink-0 select-none transition-colors"
+        "h-10 pr-2 bg-px-surface/50 border-b border-px-border flex items-center justify-between gap-1 shrink-0 select-none transition-colors"
     };
     let same_pane_drag_idx = match dragging {
         Some(DragPayload::ExistingTab { from_pane, tab_id }) if from_pane == pane_id => {
@@ -3615,82 +3505,133 @@ fn PaneTabStrip(
     let is_drop_start = tab_drop_target == Some((pane_id, 0)) && !start_noop;
     let is_drop_end = tab_drop_target == Some((pane_id, end_idx)) && !end_noop;
 
-    rsx! {
-            div {
-                class: "{strip_cls}",
-                role: "tablist",
-                "aria-label": "Pane tabs",
-                div { class: "px-tabs-scroll h-full flex items-center min-w-0 shrink overflow-x-auto",
-                    // Leading drop slot for position 0 (always visible, never clipped)
-                    div {
-                        class: "w-1.5 h-full shrink-0 flex items-center justify-center",
-                        ondragover: move |ev: DragEvent| {
-                            ev.prevent_default();
-                            ev.stop_propagation();
-                            let target = (!start_noop).then_some((pane_id, 0));
-                            on_hover_tab_drop.call(target);
-                        },
-                        ondrop: move |ev: DragEvent| {
-                            ev.prevent_default();
-                            ev.stop_propagation();
-                            on_drop_tab_at.call((pane_id, 0));
-                        },
-                        if is_drop_start {
-                            span { class: "pointer-events-none w-[2px] h-4 rounded-full bg-px-crimson" }
-                        }
-                    }
+    let trailing_cls = if is_drop_end {
+        "flex-1 min-w-2 h-full flex items-center pl-0.5 rounded-r bg-px-crimson/5 transition-colors"
+    } else {
+        "flex-1 min-w-2 h-full flex items-center pl-0.5"
+    };
 
-                    for (idx, tab) in pane.tabs.iter().enumerate() {
-                        {
-                            let is_tab_active = idx == pane.active_tab;
-                            let tid = tab.id;
-                            let view = tab.view;
-                            let filter_badge = tab.filter_badge();
-                            let hover_slot = match same_pane_drag_idx {
-                                Some(fi) if fi == idx => None,
-                                Some(fi) if fi < idx => Some(idx + 1),
-                                _ => Some(idx),
-                            };
-                            let gap_noop = slot_noop(idx);
-                            let show_gap_indicator = idx > 0
-                                && tab_drop_target == Some((pane_id, idx))
-                                && !gap_noop;
-                            let tab_cls = if is_tab_active && is_active_pane {
-                        "px-tab px-tab-on"
-                    } else if is_tab_active {
-                        "px-tab px-tab-on px-tab-idle"
-                    } else {
-                        "px-tab"
-                    };
-                            rsx! {
-                                div {
-                                    key: "tab-{tid}",
-                                    class: "h-full flex items-center shrink-0",
-                                    if idx > 0 {
-                                        div {
-                                            class: "w-1 h-full shrink-0 flex items-center justify-center",
-                                            ondragover: move |ev: DragEvent| {
-                                                ev.prevent_default();
-                                                ev.stop_propagation();
-                                                let target = (!gap_noop).then_some((pane_id, idx));
-                                                on_hover_tab_drop.call(target);
-                                            },
-                                            ondrop: move |ev: DragEvent| {
-                                                ev.prevent_default();
-                                                ev.stop_propagation();
-                                                on_drop_tab_at.call((pane_id, idx));
-                                            },
-                                            if show_gap_indicator {
-                                                span { class: "pointer-events-none w-[2px] h-4 rounded-full bg-px-crimson" }
-                                            }
+    rsx! {
+        div {
+            class: "{strip_cls}",
+            role: "tablist",
+            "aria-label": "Pane tabs",
+            // Catch-all for the entire tab bar (including right-side actions and padding):
+            // drops into this pane's tab strip at the end.
+            ondragover: move |ev: DragEvent| {
+                if dragging.is_none() {
+                    return;
+                }
+                ev.prevent_default();
+                ev.stop_propagation();
+                let target = (!end_noop).then_some((pane_id, end_idx));
+                on_hover_tab_drop.call(target);
+            },
+            ondrop: move |ev: DragEvent| {
+                if dragging.is_none() {
+                    return;
+                }
+                ev.prevent_default();
+                ev.stop_propagation();
+                if !end_noop {
+                    on_drop_tab_at.call((pane_id, end_idx));
+                } else {
+                    on_end_drag.call(());
+                }
+            },
+            div { class: "px-tabs-scroll flex-1 h-full flex items-center min-w-0 overflow-x-auto",
+                // Leading drop slot for position 0 (always visible, never clipped)
+                div {
+                    class: "w-1.5 h-full shrink-0 flex items-center justify-center",
+                    ondragover: move |ev: DragEvent| {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        let target = (!start_noop).then_some((pane_id, 0));
+                        on_hover_tab_drop.call(target);
+                    },
+                    ondrop: move |ev: DragEvent| {
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        on_drop_tab_at.call((pane_id, 0));
+                    },
+                    if is_drop_start {
+                        span { class: "pointer-events-none w-[2px] h-4 rounded-full bg-px-crimson" }
+                    }
+                }
+
+                for (idx, tab) in pane.tabs.iter().enumerate() {
+                    {
+                        let is_tab_active = idx == pane.active_tab;
+                        let tid = tab.id;
+                        let view = tab.view;
+                        let filter_badge = tab.filter_badge();
+                        let hover_slot = match same_pane_drag_idx {
+                            Some(fi) if fi == idx => None,
+                            Some(fi) if fi < idx => Some(idx + 1),
+                            _ => Some(idx),
+                        };
+                        let gap_noop = slot_noop(idx);
+                        let show_gap_indicator = idx > 0
+                            && tab_drop_target == Some((pane_id, idx))
+                            && !gap_noop;
+                        let tab_cls = if is_tab_active && is_active_pane {
+                    "px-tab px-tab-on"
+                } else if is_tab_active {
+                    "px-tab px-tab-on px-tab-idle"
+                } else {
+                    "px-tab"
+                };
+                        rsx! {
+                            div {
+                                key: "tab-{tid}",
+                                class: "h-full flex items-center shrink-0",
+                                if idx > 0 {
+                                    div {
+                                        class: "w-1 h-full shrink-0 flex items-center justify-center",
+                                        ondragover: move |ev: DragEvent| {
+                                            ev.prevent_default();
+                                            ev.stop_propagation();
+                                            let target = (!gap_noop).then_some((pane_id, idx));
+                                            on_hover_tab_drop.call(target);
+                                        },
+                                        ondrop: move |ev: DragEvent| {
+                                            ev.prevent_default();
+                                            ev.stop_propagation();
+                                            on_drop_tab_at.call((pane_id, idx));
+                                        },
+                                        if show_gap_indicator {
+                                            span { class: "pointer-events-none w-[2px] h-4 rounded-full bg-px-crimson" }
                                         }
                                     }
-                                    {
-                                        let tab_tooltip = match filter_badge.as_deref() {
-                                            Some(b) => format!("{} ({b})", view.title()),
-                                            None => view.title().to_string(),
-                                        };
-                                        rsx! {
+                                }
+                                {
+                                    let tab_tooltip = match filter_badge.as_deref() {
+                                        Some(b) => format!("{} ({b})", view.title()),
+                                        None => view.title().to_string(),
+                                    };
+                                    rsx! {
+                                        div {
+                                            class: "h-full flex items-center",
+                                            ondragover: move |ev: DragEvent| {
+                                                if dragging.is_none() {
+                                                    return;
+                                                }
+                                                ev.prevent_default();
+                                                ev.stop_propagation();
+                                                on_hover_tab_drop.call(hover_slot.map(|s| (pane_id, s)));
+                                            },
+                                            ondrop: move |ev: DragEvent| {
+                                                if dragging.is_none() {
+                                                    return;
+                                                }
+                                                ev.prevent_default();
+                                                ev.stop_propagation();
+                                                if let Some(slot) = hover_slot {
+                                                    on_drop_tab_at.call((pane_id, slot));
+                                                } else {
+                                                    on_end_drag.call(());
+                                                }
+                                            },
                                             div {
                                                 role: "tab",
                                                 title: "{tab_tooltip}",
@@ -3715,20 +3656,6 @@ fn PaneTabStrip(
                                                     let _ = ev.data_transfer().set_data("text/plain", view.path());
                                                     on_start_tab_drag.call((pane_id, tid));
                                                 },
-                                                ondragover: move |ev: DragEvent| {
-                                                    ev.prevent_default();
-                                                    ev.stop_propagation();
-                                                    on_hover_tab_drop.call(hover_slot.map(|s| (pane_id, s)));
-                                                },
-                                                ondrop: move |ev: DragEvent| {
-                                                    ev.prevent_default();
-                                                    ev.stop_propagation();
-                                                    if let Some(slot) = hover_slot {
-                                                        on_drop_tab_at.call((pane_id, slot));
-                                                    } else {
-                                                        on_end_drag.call(());
-                                                    }
-                                                },
                                                 ondragend: move |_| on_end_drag.call(()),
                                                 span { class: "scale-75 -mx-0.5 flex shrink-0",
                                                     {nav_icon(view)}
@@ -3742,19 +3669,19 @@ fn PaneTabStrip(
                                                     }
                                                 }
                                                 if closable {
-    button {
-                                                    r#type: "button",
-                                                    title: "Close tab",
-                                                    "aria-label": "Close {view.title()} tab",
-                                                    // shown when the tab is hovered (or the button itself has keyboard focus)
-                                                    class: "w-4 h-4 rounded text-px-muted hover:text-px-ink hover:bg-px-border-strong inline-flex items-center justify-center shrink-0 cursor-pointer opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity",
-                                                    onclick: move |ev: MouseEvent| {
-                                                        ev.stop_propagation();
-                                                        on_close_tab.call((pane_id, idx));
-                                                    },
-                                                    IconClose {}
+                                                    button {
+                                                        r#type: "button",
+                                                        title: "Close tab",
+                                                        "aria-label": "Close {view.title()} tab",
+                                                        // shown when the tab is hovered (or the button itself has keyboard focus)
+                                                        class: "w-4 h-4 rounded text-px-muted hover:text-px-ink hover:bg-px-border-strong inline-flex items-center justify-center shrink-0 cursor-pointer opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity",
+                                                        onclick: move |ev: MouseEvent| {
+                                                            ev.stop_propagation();
+                                                            on_close_tab.call((pane_id, idx));
+                                                        },
+                                                        IconClose {}
+                                                    }
                                                 }
-    }
                                             }
                                         }
                                     }
@@ -3762,98 +3689,145 @@ fn PaneTabStrip(
                             }
                         }
                     }
+                }
 
-                    // Trailing drop slot for the end of the tab strip
-                    div {
-                        class: "w-1.5 h-full shrink-0 flex items-center",
-                        ondragover: move |ev: DragEvent| {
-                            ev.prevent_default();
-                            ev.stop_propagation();
-                            let target = (!end_noop).then_some((pane_id, end_idx));
-                            on_hover_tab_drop.call(target);
-                        },
-                        ondrop: move |ev: DragEvent| {
-                            ev.prevent_default();
-                            ev.stop_propagation();
-                            on_drop_tab_at.call((pane_id, end_idx));
-                        },
-                        if is_drop_end {
-                            span { class: "pointer-events-none w-[2px] h-4 rounded-full bg-px-crimson" }
+                // Trailing drop slot fills the rest of the tab bar so dragging into
+                // empty tab-bar space or past the last tab always drops at the end.
+                div {
+                    class: "{trailing_cls}",
+                    ondragover: move |ev: DragEvent| {
+                        if dragging.is_none() {
+                            return;
                         }
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        let target = (!end_noop).then_some((pane_id, end_idx));
+                        on_hover_tab_drop.call(target);
+                    },
+                    ondrop: move |ev: DragEvent| {
+                        if dragging.is_none() {
+                            return;
+                        }
+                        ev.prevent_default();
+                        ev.stop_propagation();
+                        if !end_noop {
+                            on_drop_tab_at.call((pane_id, end_idx));
+                        } else {
+                            on_end_drag.call(());
+                        }
+                    },
+                    if is_drop_end {
+                        span { class: "pointer-events-none w-[2px] h-4 rounded-full bg-px-crimson" }
+                    }
+                }
+            }
+
+            // Pane actions: "+" menu, split right/down, and (when split) zoom + close pane
+            div { class: "relative shrink-0 flex items-center gap-0.5",
+                button {
+                    r#type: "button",
+                    title: "Open or duplicate tab in this pane",
+                    "aria-label": "Open new tab",
+                    "aria-expanded": if tab_menu_open { "true" } else { "false" },
+                    class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                    onclick: move |ev: MouseEvent| {
+                        ev.stop_propagation();
+                        on_toggle_tab_menu.call(pane_id);
+                    },
+                    IconPlus {}
+                }
+                button {
+                    r#type: "button",
+                    title: "Split right",
+                    "aria-label": "Split pane right",
+                    class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                    onclick: move |ev: MouseEvent| {
+                        ev.stop_propagation();
+                        on_split_pane.call((pane_id, SplitAxis::Horizontal));
+                    },
+                    IconSplitHorizontal {}
+                }
+                button {
+                    r#type: "button",
+                    title: "Split down",
+                    "aria-label": "Split pane down",
+                    class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                    onclick: move |ev: MouseEvent| {
+                        ev.stop_propagation();
+                        on_split_pane.call((pane_id, SplitAxis::Vertical));
+                    },
+                    IconSplitVertical {}
+                }
+                if show_pane_ctl {
+                    span { class: "w-px h-3.5 bg-px-border mx-0.5" }
+                    if pane_zoomed {
+                        span { class: "inline-flex items-center h-5 text-[11px] tabular-mono px-1.5 mr-0.5 rounded bg-px-elevated border border-px-border text-px-muted shrink-0",
+                            "zoomed · {pane_count}"
+                        }
+                    }
+                    button {
+                        r#type: "button",
+                        title: if pane_zoomed { "Back to the split" } else { "Zoom this pane" },
+                        "aria-label": if pane_zoomed { "Back to the split" } else { "Zoom this pane" },
+                        "aria-pressed": if pane_zoomed { "true" } else { "false" },
+                        class: if pane_zoomed {
+                            "w-6 h-6 rounded text-px-ink bg-px-hover flex items-center justify-center transition cursor-pointer"
+                        } else {
+                            "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer"
+                        },
+                        onclick: move |ev: MouseEvent| {
+                            ev.stop_propagation();
+                            ctl.zoom.call(pane_id);
+                        },
+                        if pane_zoomed { IconMinimize {} } else { IconMaximize {} }
+                    }
+                    button {
+                        r#type: "button",
+                        title: "Close this pane",
+                        "aria-label": "Close this pane",
+                        class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                        onclick: move |ev: MouseEvent| {
+                            ev.stop_propagation();
+                            ctl.close.call(pane_id);
+                        },
+                        IconClose {}
                     }
                 }
 
-                // Pane actions: "+" right after the last tab; the two split buttons pushed to the far right
-                div { class: "relative grow shrink-0 flex items-center gap-0.5",
-                    button {
-                        r#type: "button",
-                        title: "Open or duplicate tab in this pane",
-                        "aria-label": "Open new tab",
-                        "aria-expanded": if tab_menu_open { "true" } else { "false" },
-                        class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                if tab_menu_open {
+                    div {
+                        class: "fixed inset-0 z-20",
                         onclick: move |ev: MouseEvent| {
                             ev.stop_propagation();
                             on_toggle_tab_menu.call(pane_id);
                         },
-                        IconPlus {}
                     }
-                    button {
-                        r#type: "button",
-                        title: "Split right",
-                        "aria-label": "Split pane right",
-                        class: "ml-auto w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
-                        onclick: move |ev: MouseEvent| {
-                            ev.stop_propagation();
-                            on_split_pane.call((pane_id, SplitAxis::Horizontal));
-                        },
-                        IconSplitHorizontal {}
-                    }
-                    button {
-                        r#type: "button",
-                        title: "Split down",
-                        "aria-label": "Split pane down",
-                        class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
-                        onclick: move |ev: MouseEvent| {
-                            ev.stop_propagation();
-                            on_split_pane.call((pane_id, SplitAxis::Vertical));
-                        },
-                        IconSplitVertical {}
-                    }
-
-                    if tab_menu_open {
-                        div {
-                            class: "fixed inset-0 z-20",
-                            onclick: move |ev: MouseEvent| {
-                                ev.stop_propagation();
-                                on_toggle_tab_menu.call(pane_id);
-                            },
+                    div {
+                        class: "absolute right-0 top-full mt-1 z-30 w-52 px-panel shadow-2xl p-1.5 space-y-0.5",
+                        onclick: move |ev: MouseEvent| ev.stop_propagation(),
+                        button {
+                            r#type: "button",
+                            class: "w-full px-2.5 py-1.5 rounded-lg text-xs font-medium text-px-ink bg-px-crimson-soft border border-px-crimson-ring hover:brightness-110 flex items-center gap-2 transition cursor-pointer",
+                            onclick: move |_| on_open_tab_in_pane.call((pane_id, active_view)),
+                            IconPlus {}
+                            span { class: "truncate", "Duplicate {active_view.short_title()}" }
                         }
-                        div {
-                            class: "absolute left-0 top-full mt-1 z-30 w-52 px-panel shadow-2xl p-1.5 space-y-0.5",
-                            onclick: move |ev: MouseEvent| ev.stop_propagation(),
+                        div { class: "border-t border-px-border my-1" }
+                        for item in NavView::ALL {
                             button {
+                                key: "newtab-{item.path()}",
                                 r#type: "button",
-                                class: "w-full px-2.5 py-1.5 rounded-lg text-xs font-medium text-px-ink bg-px-crimson-soft border border-px-crimson-ring hover:brightness-110 flex items-center gap-2 transition cursor-pointer",
-                                onclick: move |_| on_open_tab_in_pane.call((pane_id, active_view)),
-                                IconPlus {}
-                                span { class: "truncate", "Duplicate {active_view.short_title()}" }
-                            }
-                            div { class: "border-t border-px-border my-1" }
-                            for item in NavView::ALL {
-                                button {
-                                    key: "newtab-{item.path()}",
-                                    r#type: "button",
-                                    class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink-2 hover:text-px-ink hover:bg-px-hover flex items-center gap-2 transition cursor-pointer",
-                                    onclick: move |_| on_open_tab_in_pane.call((pane_id, item)),
-                                    span { class: "text-px-muted scale-90 flex", {nav_icon(item)} }
-                                    span { class: "truncate", "{item.title()}" }
-                                }
+                                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink-2 hover:text-px-ink hover:bg-px-hover flex items-center gap-2 transition cursor-pointer",
+                                onclick: move |_| on_open_tab_in_pane.call((pane_id, item)),
+                                span { class: "text-px-muted scale-90 flex", {nav_icon(item)} }
+                                span { class: "truncate", "{item.title()}" }
                             }
                         }
                     }
                 }
             }
         }
+    }
 }
 
 /// Covers the side of a split that will close if the divider is let go where it is.

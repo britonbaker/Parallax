@@ -688,7 +688,7 @@ mod tests {
         assert!(html.contains("apple-mobile-web-app-capable"), "{html}");
         assert!(html.contains("href=\"/brand/mark-color.svg\""), "{html}");
         assert!(html.contains("href=\"/apple-touch-icon.png\""), "{html}");
-        assert!(html.contains("Mobile navigation"), "{html}");
+        assert!(html.contains("Open navigation menu"), "{html}");
         assert!(html.contains("Expand sidebar"), "{html}");
         assert!(html.contains("Pane tabs"), "{html}");
         assert!(html.contains("Notifications"), "{html}");

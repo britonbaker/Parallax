@@ -15,8 +15,8 @@ use super::NavView;
 pub struct LiveConn(pub Signal<bool>, pub Signal<bool>);
 
 /// Bead, standing for this node, large and rising from the bottom edge of the gateway card, with the status as a
-/// glowing orb beside him. pages.rs mounts the chrome renderer over the flat mark (which stays where WebGL is
-/// missing) and makes the orb a light on his chrome, in the status colour named by `data-tone`.
+/// glowing orb beside him. pages.rs renders a cached static chrome image for every Overview card and animates a
+/// single live WebGL instance on the active pane while the browser tab is focused (flat mark kept as no-WebGL fallback).
 #[component]
 fn NodeBead(tone: &'static str, tone_name: &'static str) -> Element {
     rsx! {

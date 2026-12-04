@@ -206,44 +206,173 @@ document.documentElement.addEventListener('pointerleave',()=>{px=null;run()});
 addEventListener('click',e=>{if(e.target instanceof Element&&e.target.closest('[data-bead]'))blink()});
 const next=()=>setTimeout(()=>{if(!document.hidden)blink();next()},2400+Math.random()*4200);next()})();
 
-// The gateway card's Bead ([data-bead-chrome]): the chrome renderer mounted over the flat mark, beams off, eyes after
-// the pointer. The status orb beside him is a light on his chrome, in the colour named by data-tone. Where WebGL
-// is missing the flat mark stays.
-// The orb is held near him as if by a magnet, not fixed: it trails where he looks on a soft spring (so it lags and
-// settles) and drifts a little on its own; the light on his chrome moves with it. Under Reduce motion it is still.
-// While the pointer is inside the banner he keeps his eyes on it (his own glances elsewhere wait).
-(()=>{const tones={ok:[.1,.95,.38],warn:[1.,.58,.08],err:[1.,.1,.14]},R=85;let live=null,ox=0,oy=0,vx=0,vy=0,last=0,raf=0,ptr=null;
+// The gateway card's Bead ([data-bead-chrome]): every Overview card keeps a 2D <canvas data-bead-snap> holding a
+// synchronous pixel snapshot of the chrome shader (never PNG-encoded/decoded asynchronously, so zero blank frames).
+// While the browser tab/window is focused (and reduced motion is off), one live WebGL Bead animates ambiently
+// (blinks, glances, drifting orb light; no mouse tracking) on the active Overview pane, reparenting across split
+// panes without recompiling shaders, keeping the 2D snapshot visible underneath until the WebGL layer commits, and
+// freezing synchronously onto its latest open-eyed frame + orb position on blur/hide for 0% idle cost.
+(()=>{const tones={ok:[.1,.95,.38],warn:[1.,.58,.08],err:[1.,.1,.14]},R=85,cache=new Map(),poses=new WeakMap();
 const still=matchMedia('(prefers-reduced-motion: reduce)');
-const light=()=>{if(live&&live.bead.mark.setOrb)live.bead.mark.setOrb({at:[.86+ox/R,.60-oy/R,.78],color:tones[live.host.dataset.tone]||tones.ok,power:1})};
-const step=now=>{raf=0;if(!live)return;const dt=Math.min(.05,last?(now-last)/1000:.016);last=now;let tx=0,ty=0;
-  if(!still.matches){const L=live.bead.mark.eyes.state.look;tx=L[0]*10+Math.sin(now/1700)*1.6;ty=-L[1]*8+Math.cos(now/2300)*2.2}
+let unsupported=false,busy=false,winFocused=!document.hidden&&document.hasFocus();
+let live=null,ox=0,oy=0,vx=0,vy=0,last=0,raf=0,hideRaf=0;
+const toneKey=h=>{const t=h&&h.dataset.tone;return tones[t]?t:'ok'};
+const copyToCanvas=(src,dst)=>{
+  const w=src.width||274,h=src.height||274;
+  if(dst.width!==w||dst.height!==h){dst.width=w;dst.height=h}
+  const g=dst.getContext('2d');if(!g)return false;
+  g.clearRect(0,0,w,h);g.drawImage(src,0,0,w,h);return true;
+};
+const ensureSnap=host=>{
+  let c=host.querySelector('canvas[data-bead-snap]');
+  if(!c){
+    c=document.createElement('canvas');
+    c.setAttribute('aria-hidden','true');c.dataset.beadSnap='1';
+    c.style.cssText='position:absolute;left:50%;top:50%;transform:translate(-50%,-54.17%);width:274px;height:274px;pointer-events:none;display:block;z-index:1';
+    host.append(c);
+  }
+  return c;
+};
+const renderBase=(pale,t)=>{
+  const key=(pale?'L:':'D:')+t;
+  if(cache.has(key))return cache.get(key);
+  if(unsupported||!window.Bead)return null;
+  const box=document.createElement('div');
+  box.style.cssText='position:fixed;left:-9999px;top:0;width:274px;height:274px;visibility:hidden;pointer-events:none';
+  document.body.append(box);
+  let out=null;
+  try{
+    const bead=Bead.mount(box,{state:'off',size:274,look:[0,0],follow:false,blur:false});
+    if(!bead){unsupported=true;return null}
+    try{
+      if(bead.mark.setPointerShown)bead.mark.setPointerShown(false);
+      if(bead.mark.setBright)bead.mark.setBright(pale?1:0);
+      if(bead.mark.setOrb)bead.mark.setOrb({at:[.86,.60,.78],color:tones[t],power:1});
+      bead.mark.draw();
+      const c=document.createElement('canvas');
+      if(copyToCanvas(bead.mark.canvas,c))out=c;
+    }finally{bead.destroy()}
+  }catch(_){unsupported=true;return null}
+  finally{box.remove()}
+  if(out)cache.set(key,out);
+  return out;
+};
+const cancelHide=()=>{if(hideRaf){cancelAnimationFrame(hideRaf);hideRaf=0}};
+const scheduleHideSnap=host=>{
+  cancelHide();
+  // Keep the 2D snapshot visible underneath the WebGL canvas for 2 frames so a newly mounted or
+  // reparented WebGL layer is guaranteed composited before the snapshot hides (zero 1-frame flicker).
+  hideRaf=requestAnimationFrame(()=>{
+    hideRaf=requestAnimationFrame(()=>{
+      hideRaf=0;
+      if(!live||live.host!==host)return;
+      const snap=host.querySelector('canvas[data-bead-snap]');
+      if(snap)snap.style.visibility='hidden';
+    });
+  });
+};
+const light=()=>{if(live&&live.bead.mark.setOrb)live.bead.mark.setOrb({at:[.86+ox/R,.60-oy/R,.78],color:tones[toneKey(live.host)],power:1})};
+const freezeHost=h=>{
+  cancelHide();
+  if(!live||!h)return;
+  const snap=h.querySelector('canvas[data-bead-snap]');
+  if(h.isConnected&&snap){
+    try{
+      const L=live.bead.mark.eyes.state.look;
+      // If he was mid-blink when losing focus, open his eyes while keeping his exact gaze.
+      if(live.bead.mark.eyes.snap)live.bead.mark.eyes.snap(L[0],L[1]);
+      live.bead.mark.draw();
+      copyToCanvas(live.bead.mark.canvas,snap);
+      poses.set(h,{look:[L[0],L[1]],ox,oy});
+    }catch(_){}
+  }
+  if(snap)snap.style.visibility='';
+};
+const stopLive=()=>{
+  if(raf){cancelAnimationFrame(raf);raf=0}
+  cancelHide();
+  if(!live)return;
+  freezeHost(live.host);
+  try{live.bead.destroy()}catch(_){}
+  live.rig.remove();live=null;ox=oy=vx=vy=last=0;
+};
+const step=now=>{
+  raf=0;if(!live)return;
+  if(!winFocused||document.hidden||still.matches||!live.host.isConnected){stopLive();return}
+  const dt=Math.min(.05,last?(now-last)/1000:.016);last=now;
+  const L=live.bead.mark.eyes.state.look,tx=L[0]*10+Math.sin(now/1700)*1.6,ty=-L[1]*8+Math.cos(now/2300)*2.2;
   vx+=((tx-ox)*38-vx*7)*dt;vy+=((ty-oy)*38-vy*7)*dt;ox+=vx*dt;oy+=vy*dt;
   if(live.orb)live.orb.style.transform='translate('+ox.toFixed(2)+'px,'+oy.toFixed(2)+'px)';
   light();
-  if(!still.matches&&!document.hidden)run()};
-const run=()=>{if(!raf)raf=requestAnimationFrame(step)};
-// (the page holds a phone copy and a desktop copy of the card; he is mounted in whichever is showing)
-const check=()=>{const host=[...document.querySelectorAll('[data-bead-chrome]')].find(h=>h.offsetWidth)||null;
-  if(live&&live.host!==host){try{live.bead.destroy()}catch(_){}delete live.host.dataset.live;if(live.orb)live.orb.style.transform='';live=null}
-  if(!host||!window.Bead)return;
-  if(!live){if(host.dataset.failed)return;const bead=Bead.mount(host,{state:'off',size:274,follow:true,blur:false});
-    if(!bead){host.dataset.failed='1';return}if(bead.mark.setPointerShown)bead.mark.setPointerShown(false);host.dataset.live='1';
-    live={host,bead,tone:'',orb:host.querySelector('.px-ov-orb')};last=0;run()}
-  if(live.tone!==host.dataset.tone){live.tone=host.dataset.tone;light()}
-  // on the light theme's white card he sits in a light room, pale silver instead of near black
-  const pale=document.documentElement.classList.contains('light');
-  if(live.pale!==pale){live.pale=pale;if(live.bead.mark.setBright)live.bead.mark.setBright(pale?1:0)}};
-addEventListener('pointermove',e=>{ptr=[e.clientX,e.clientY]},{passive:true});
-document.documentElement.addEventListener('pointerleave',()=>{ptr=null});
-setInterval(()=>{if(!live||!ptr||document.hidden)return;const card=live.host.closest('.px-ov-hero');if(!card)return;
-  const b=card.getBoundingClientRect();if(ptr[0]<b.left||ptr[0]>b.right||ptr[1]<b.top||ptr[1]>b.bottom)return;
-  const r=live.host.getBoundingClientRect(),cx=r.left+r.width/2,cy=r.top+r.height/2,c=v=>Math.max(-1,Math.min(1,v));
-  live.bead.mark.eyes.follow(c((ptr[0]-cx)/(innerWidth/2))*.55,-c((ptr[1]-cy)/(innerHeight/2))*.4)},600);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&live){last=0;run()}});
-new MutationObserver(check).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['data-tone']});
-document.readyState==='loading'?addEventListener('DOMContentLoaded',check):check();
-new MutationObserver(check).observe(document.documentElement,{attributes:true,attributeFilter:['class']});
-addEventListener('load',check);addEventListener('resize',check);
+  raf=requestAnimationFrame(step);
+};
+const isActiveHost=h=>{const p=h.closest('.px-pane');return !p||p.dataset.paneActive==='1'};
+const sync=()=>{
+  if(busy||unsupported||!window.Bead)return;
+  busy=true;
+  try{
+    const pale=document.documentElement.classList.contains('light');
+    const hosts=[...document.querySelectorAll('[data-bead-chrome]')];
+    for(const host of hosts){
+      const t=toneKey(host),key=(pale?'L:':'D:')+t;
+      const existing=host.querySelector('canvas[data-bead-snap]');
+      if(!existing||host.dataset.beadKey!==key||host.dataset.live!=='1'){
+        const base=renderBase(pale,t);
+        if(!base)break;
+        const snap=ensureSnap(host);
+        copyToCanvas(base,snap);
+        host.dataset.beadKey=key;host.dataset.live='1';
+        const orb=host.querySelector('.px-ov-orb');if(orb&&(!live||live.host!==host))orb.style.transform='';
+      }
+    }
+    const wantLive=winFocused&&!document.hidden&&!still.matches;
+    const activeHost=wantLive?hosts.find(h=>h.offsetWidth&&isActiveHost(h))||null:null;
+    if(!activeHost){stopLive();return}
+    const restorePose=h=>{
+      const saved=poses.get(h);
+      ox=saved?saved.ox:0;oy=saved?saved.oy:0;vx=0;vy=0;last=0;
+      if(live){
+        const L=saved?saved.look:[0,0];
+        if(live.bead.mark.eyes.snap)live.bead.mark.eyes.snap(L[0],L[1]);
+        live.tone=toneKey(h);live.pale=pale;
+        if(live.bead.mark.setBright)live.bead.mark.setBright(pale?1:0);
+        light();
+        live.bead.mark.draw();
+      }
+    };
+    if(!live){
+      const rig=document.createElement('div');
+      rig.dataset.beadRig='1';
+      rig.style.cssText='position:absolute;inset:0;pointer-events:none;z-index:1';
+      activeHost.append(rig);
+      const bead=Bead.mount(rig,{state:'off',size:274,follow:false,blur:false});
+      if(!bead){rig.remove();return}
+      if(bead.mark.setPointerShown)bead.mark.setPointerShown(false);
+      live={host:activeHost,rig,bead,tone:'',pale:null,orb:activeHost.querySelector('.px-ov-orb')};
+      restorePose(activeHost);
+      scheduleHideSnap(activeHost);
+    }else if(live.host!==activeHost){
+      freezeHost(live.host);
+      activeHost.append(live.rig);
+      live.host=activeHost;live.orb=activeHost.querySelector('.px-ov-orb');live.tone='';
+      restorePose(activeHost);
+      scheduleHideSnap(activeHost);
+    }
+    const t=toneKey(activeHost);
+    if(live.tone!==t){live.tone=t;light()}
+    if(live.pale!==pale){live.pale=pale;if(live.bead.mark.setBright)live.bead.mark.setBright(pale?1:0)}
+    if(!raf){last=0;raf=requestAnimationFrame(step)}
+  }finally{busy=false}
+};
+new MutationObserver(sync).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['data-tone','data-pane-active']});
+new MutationObserver(sync).observe(document.documentElement,{attributes:true,attributeFilter:['class']});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){winFocused=false;stopLive()}else{winFocused=document.hasFocus();sync()}});
+addEventListener('focus',()=>{winFocused=true;sync()});
+addEventListener('blur',()=>{winFocused=false;stopLive()});
+addEventListener('resize',sync);
+still.addEventListener('change',sync);
+document.readyState==='loading'?addEventListener('DOMContentLoaded',sync):sync();
+addEventListener('load',sync);
 })();
 
 // The active tab is kept in view: when a tab becomes the selected one (clicked, opened, restored) its strip

@@ -39,6 +39,9 @@ function fDripEyes(apply,{wander,glance=true,slow=1}={}){
   setBlinking(on){s.blinking=!!on},
   // Stretches the wait between his own blinks (1 is the usual 2.2 to 6.5 s; 2 is twice as long).
   setBlinkGap(k){s.gap=k},
+  // Jump straight to a gaze with eyes open (used to freeze cleanly on blur and resume without easing from center).
+  snap(x,y){s.blinks=[];s.blink=0;s.look=[Math.max(-1,Math.min(1,x)),Math.max(-1,Math.min(1,y))];s.target=[...s.look];apply(0,s.look[0],s.look[1])},
+  stop(){clearTimeout(s.timers.blink);clearTimeout(s.timers.glance);if(s.raf){cancelAnimationFrame(s.raf);s.raf=0}},
   get state(){return {blink:s.blink,look:[...s.look]}}};
 }
 const dripMarkVertex="attribute vec2 a;varying vec2 v;void main(){v=a*.5+.5;gl_Position=vec4(a,0.,1.);}";
@@ -380,7 +383,7 @@ const beadMount=(plate,{state='watching',size=0,look=null,reach=0,pose=null,plac
   // glass that width, which gathers his light that many times over where a beam crosses it. null takes the glass away.
   setGlass(g){pane=g},
   // how fast the streaks of energy run along his beams (1: as drawn)
-  setFlow(k){flowK=k},destroy(){cancelAnimationFrame(raf);removeEventListener('resize',fit);removeEventListener('pointermove',onPointer);document.documentElement.removeEventListener('pointerleave',offPointer);for(const c of [mark.canvas,beams]){try{(c.getContext('webgl2')||c.getContext('webgl')).getExtension('WEBGL_lose_context').loseContext()}catch(e){}}well.remove();beams.remove()}};
+  setFlow(k){flowK=k},destroy(){cancelAnimationFrame(raf);if(mark.eyes&&mark.eyes.stop)mark.eyes.stop();removeEventListener('resize',fit);removeEventListener('pointermove',onPointer);document.documentElement.removeEventListener('pointerleave',offPointer);for(const c of [mark.canvas,beams]){try{(c.getContext('webgl2')||c.getContext('webgl')).getExtension('WEBGL_lose_context').loseContext()}catch(e){}}well.remove();beams.remove()}};
  };
 window.Bead={mount:beadMount,
  // named poses for mount's `pose` option: 'icon' is the app icon's (the Character tab's default)
