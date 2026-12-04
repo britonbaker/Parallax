@@ -144,6 +144,10 @@ pub fn SettingsPanel(
 ) -> Element {
     let mut section = use_signal(|| Section::Security);
     let current = *section.read();
+    // On a phone the modal is two screens: the list of sections, then the one that was picked. This says which
+    // (wider screens show both side by side and ignore it).
+    let mut phone_detail = use_signal(|| false);
+    let in_detail = *phone_detail.read();
     let tabs = use_context::<TabsPref>();
     let tabs_on = *tabs.enabled.read();
     // The saved choice (System / Dark / Light) is read back on each render; `light_mode` only says how the
@@ -173,7 +177,18 @@ pub fn SettingsPanel(
 
     rsx! {
         div { class: "px-settings", role: "dialog", "aria-modal": "true", "aria-label": "Settings",
+            "data-detail": if in_detail { "true" } else { "false" },
+            if let Some(on_close) = on_close {
+                button {
+                    r#type: "button",
+                    "aria-label": "Close settings",
+                    class: "px-settings-x",
+                    onclick: move |_| on_close.call(()),
+                    super::icons::IconClose {}
+                }
+            }
             nav { class: "px-settings-nav", "aria-label": "Settings sections",
+                div { class: "px-settings-phone-title", "Settings" }
                 for (group , items) in Section::GROUPS {
                     div { class: "px-settings-group",
                         if !group.is_empty() {
@@ -183,23 +198,31 @@ pub fn SettingsPanel(
                             button {
                                 r#type: "button",
                                 "aria-current": if s == current { "page" } else { "false" },
-                                class: if s == current { "px-settings-link px-settings-link-on" } else { "px-settings-link" },
-                                onclick: move |_| section.set(s),
-                                "{s.title()}"
+                                // (tabs and splits are for wider screens, so a phone's list leaves that section out)
+                                class: match (s == current, s == Section::Workspace) {
+                                    (true, true) => "px-settings-link px-settings-link-on px-settings-wide",
+                                    (true, false) => "px-settings-link px-settings-link-on",
+                                    (false, true) => "px-settings-link px-settings-wide",
+                                    (false, false) => "px-settings-link",
+                                },
+                                onclick: move |_| {
+                                    section.set(s);
+                                    phone_detail.set(true);
+                                },
+                                span { "{s.title()}" }
+                                span { class: "px-settings-chev", "aria-hidden": "true", super::icons::IconChevronRight {} }
                             }
                         }
                     }
                 }
             }
             div { class: "px-settings-body",
-                if let Some(on_close) = on_close {
-                    button {
-                        r#type: "button",
-                        "aria-label": "Close settings",
-                        class: "px-settings-x",
-                        onclick: move |_| on_close.call(()),
-                        super::icons::IconClose {}
-                    }
+                button {
+                    r#type: "button",
+                    class: "px-settings-back",
+                    onclick: move |_| phone_detail.set(false),
+                    super::icons::IconArrowLeft {}
+                    span { "Settings" }
                 }
                 div { class: "px-settings-page",
                     h2 { class: "px-settings-title", "{current.title()}" }

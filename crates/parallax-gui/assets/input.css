@@ -675,13 +675,23 @@ main { scrollbar-gutter: stable; }
 @media (max-width: 767px) {
   .px-settings-overlay { padding: 0; }
   .px-settings-overlay .px-settings { flex-direction: column; width: 100%; height: 100%; border-radius: 0; }
-  .px-settings-overlay .px-settings-nav { flex: 0 0 auto; flex-direction: row; align-items: center; gap: 4px; overflow-x: auto; overflow-y: hidden; padding: 10px 52px 10px 12px; padding-top: calc(10px + env(safe-area-inset-top)); border-right: 0; border-bottom: 1px solid var(--px-edge); scrollbar-width: none; }
-  .px-settings-overlay .px-settings-group { flex-direction: row; gap: 4px; margin: 0; }
-  .px-settings-overlay .px-settings-group:last-child { margin: 0; }
-  .px-settings-overlay .px-settings-group-label { display: none; }
-  .px-settings-overlay .px-settings-link { width: auto; white-space: nowrap; margin: 0; }
-  .px-settings-overlay .px-settings-page { padding: 20px 16px 32px; }
-  .px-settings-overlay .px-settings-x { top: calc(8px + env(safe-area-inset-top)); right: 8px; background: var(--px-rail); }
+  /* two screens: the list of sections, then the picked one (data-detail on the modal says which) */
+  .px-settings-overlay .px-settings-nav { flex: 1 1 auto; width: 100%; padding: 14px 14px 28px; padding-top: calc(14px + env(safe-area-inset-top)); border-right: 0; background: var(--px-canvas); }
+  .px-settings-overlay .px-settings[data-detail="true"] .px-settings-nav { display: none; }
+  .px-settings-overlay .px-settings[data-detail="false"] .px-settings-body { display: none; }
+  .px-settings-overlay .px-settings-phone-title { display: block; }
+  .px-settings-overlay .px-settings-group { margin-bottom: 22px; }
+  .px-settings-overlay .px-settings-group:last-child { margin-top: 0; }
+  .px-settings-overlay .px-settings-group-label { padding: 0 6px 8px; font-size: 13px; }
+  .px-settings-overlay .px-settings-link { display: flex; align-items: center; justify-content: space-between; min-height: 50px; margin: 0 0 1px; padding: 0 12px 0 16px; border-radius: 0; font-size: 15px; color: var(--px-ink); background: var(--px-surface); }
+  .px-settings-overlay .px-settings-link-on { background: var(--px-surface); }
+  .px-settings-overlay .px-settings-link:first-of-type { border-top-left-radius: 14px; border-top-right-radius: 14px; }
+  .px-settings-overlay .px-settings-link:last-of-type { border-bottom-left-radius: 14px; border-bottom-right-radius: 14px; margin-bottom: 0; }
+  .px-settings-overlay .px-settings-wide { display: none; }
+  .px-settings-overlay .px-settings-chev { display: inline-flex; color: var(--px-muted); }
+  .px-settings-overlay .px-settings-back { display: inline-flex; }
+  .px-settings-overlay .px-settings-page { padding: 6px 16px 32px; }
+  .px-settings-overlay .px-settings-x { top: calc(10px + env(safe-area-inset-top)); right: 10px; width: 36px; height: 36px; background: var(--px-surface); }
 }
 
 /* Bead among the sidebar's icons: their size and their grey. */
@@ -730,3 +740,10 @@ main { scrollbar-gutter: stable; }
   .px-drawer-catch { position: fixed; z-index: 40; top: 0; bottom: 0; right: 0; left: var(--px-drawer-w); }
 }
 @media (prefers-reduced-motion: reduce) { .px-drawer-page { transition: none; } .px-drawer-nav { transition: none; } }
+
+/* Parts of the settings modal that only a phone shows: the list's heading, the row chevrons, the way back. */
+.px-settings-phone-title { display: none; font-family: var(--font-display); font-size: 24px; font-weight: 650; letter-spacing: -0.02em; color: var(--px-ink); padding: 2px 6px 18px; }
+.px-settings-chev { display: none; }
+.px-settings-back { display: none; align-items: center; gap: 6px; height: 44px; margin: calc(8px + env(safe-area-inset-top)) 0 0 8px; padding: 0 10px 0 6px; border-radius: 10px; font-size: 14px; color: var(--px-ink-2); cursor: pointer; }
+/* (the row before a section a phone leaves out is the last one showing in its group, so it takes the rounded end) */
+@media (max-width: 767px) { .px-settings-overlay .px-settings-link:has(+ .px-settings-wide) { border-bottom-left-radius: 14px; border-bottom-right-radius: 14px; } }
