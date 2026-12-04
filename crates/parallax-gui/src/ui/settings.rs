@@ -293,8 +293,8 @@ pub fn SettingsPanel(
                             }
                         }
                         Group { label: "Motion",
-                            Row { title: "Reduce motion", sub: "Follows your system's Reduce motion setting",
-                                span { class: "px-pill px-pill-neutral", "System" }
+                            Row { title: "Reduce motion", sub: "Set in your device's accessibility settings",
+                                span { class: "text-xs text-px-muted", "Follows your device" }
                             }
                         }
                     },
@@ -330,6 +330,8 @@ pub fn SettingsPanel(
                                 span { class: "px-chip-mono", "{snap.overview.log_level}" } }
                             Row { title: "DNS query logging", sub: "",
                                 span { class: "px-chip-mono", if snap.overview.log_dns { "enabled" } else { "off" } } }
+                            Row { title: "Turn logging on", sub: "On the gateway; this records every connection, for everyone",
+                                CopyCommand { cmd: "parallax log level connections" } }
                         }
                         ReadOnlyNote {}
                     },

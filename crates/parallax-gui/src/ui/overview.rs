@@ -82,7 +82,7 @@ fn StatCard(
             span { class: "block mb-2.5", Glyph { d } }
             span { class: if small { "block text-base font-semibold text-px-ink leading-7" } else { "block text-xl font-semibold text-px-ink px-figure leading-7" }, "{value}" }
             span { class: "block text-xs text-px-ink", "{label}" }
-            span { class: "block text-xs text-px-muted truncate", "{sub}" }
+            span { class: "block text-xs text-px-muted md:truncate", "{sub}" }
         }
     };
     match onclick {
@@ -312,7 +312,7 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
                         h2 { class: "px-label-lg", "Logging & Backups" }
                         button {
                             r#type: "button",
-                            class: "px-go min-h-[44px] md:min-h-0 text-xs text-px-ink-2 hover:text-px-ink cursor-pointer",
+                            class: "px-go min-h-[44px] md:min-h-7 md:px-2 md:-mr-2 md:-my-1.5 rounded-md text-xs text-px-ink-2 hover:text-px-ink cursor-pointer",
                             onclick: move |_| on_open_logs.call(()),
                             "Open activity logs"
                             super::icons::IconArrowRight {}

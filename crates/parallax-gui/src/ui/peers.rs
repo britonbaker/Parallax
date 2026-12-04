@@ -1,6 +1,7 @@
 //! Peers & Headscale Users view with responsive desktop tables and stacked
 //! mobile cards.
 
+use dioxus::html::input_data::keyboard_types::Key;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -47,12 +48,14 @@ pub fn PeersPanel(
                         th { class: "px-th", "Grants" }
                         th { class: "px-th", "Logging" }
                         th { class: "px-th", "Status" }
+                        th { class: "px-th w-8", span { class: "sr-only", "Open" } }
                     }
                 }
                 tbody { class: "divide-y divide-px-border",
                     for p in &filtered {
                         {
                             let name = p.name.clone();
+                            let name_key = p.name.clone();
                             let active_row = selected_peer.as_deref() == Some(p.name.as_str());
                             let row_cls = if active_row {
                                 "bg-px-hover cursor-pointer"
@@ -68,7 +71,15 @@ pub fn PeersPanel(
                                 tr {
                                     key: "{p.name}",
                                     class: "{row_cls}",
+                                    // a row opens the peer's panel: by click, or Enter when it has keyboard focus
+                                    tabindex: "0",
                                     onclick: move |_| on_select_peer.call(name.clone()),
+                                    onkeydown: move |ev: KeyboardEvent| {
+                                        if ev.key() == Key::Enter {
+                                            ev.prevent_default();
+                                            on_select_peer.call(name_key.clone());
+                                        }
+                                    },
                                     td { class: "px-td font-semibold text-px-ink",
                                         span { class: "flex items-center gap-2.5",
                                             DeviceIcon { icon: icons.read().get(&p.name).cloned() }
@@ -100,6 +111,7 @@ pub fn PeersPanel(
                                             }
                                         }
                                     }
+                                    td { class: "px-td w-8 text-px-muted", "aria-hidden": "true", IconChevronRight {} }
                                 }
                             }
                         }

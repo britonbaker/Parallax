@@ -401,16 +401,33 @@ new MutationObserver(find).observe(document.documentElement,{childList:true,subt
 addEventListener('resize',find);document.readyState==='loading'?addEventListener('DOMContentLoaded',find):find();
 })();
 
+// Leaving animations: when the settings modal, the peer panel or a pop-up panel (.px-pop) is taken out of the page, a copy
+// of it is put back in the same place with .px-exit (see the stylesheet) and removed when its animation ends.
+// Not after Escape (keyboard closes are instant) and not with reduced motion.
+(()=>{let esc=-1e9;addEventListener('keydown',e=>{if(e.key==='Escape')esc=performance.now()},true);
+const still=matchMedia('(prefers-reduced-motion: reduce)');
+new MutationObserver(ms=>{if(still.matches||performance.now()-esc<250)return;
+  for(const m of ms)for(const n of m.removedNodes){
+    if(!(n instanceof HTMLElement)||n.isConnected||n.classList.contains('px-exit'))continue;
+    if(!n.matches('.px-settings-overlay,.px-insp,.px-pop')||!m.target.isConnected)continue;
+    const c=n.cloneNode(true);c.classList.add('px-exit');c.setAttribute('aria-hidden','true');c.setAttribute('inert','');
+    c.querySelectorAll('[id]').forEach(x=>x.removeAttribute('id'));
+    const next=m.nextSibling&&m.nextSibling.parentNode===m.target?m.nextSibling:null;m.target.insertBefore(c,next);
+    const done=()=>c.remove();c.addEventListener('animationend',e=>{if(e.target===c)done()});setTimeout(done,450)}
+}).observe(document.documentElement,{childList:true,subtree:true})})();
+
 // Tooltips for anything with data-tip (the sidebar's buttons): one box, fixed to the viewport beside the
 // element, so a scrolling sidebar can't clip it. Pointer only; it goes away on press, scroll or leave.
-(()=>{let box=null,over=null;
-const hide=()=>{over=null;if(box)box.classList.remove('on')};
+(()=>{let box=null,over=null,wait=0,hidAt=-1e9;
+const hide=()=>{clearTimeout(wait);over=null;if(box&&box.classList.contains('on')){box.classList.remove('on');hidAt=performance.now()}};
 const show=el=>{const tip=el.getAttribute('data-tip');if(!tip){hide();return}
   if(!box){box=document.createElement('div');box.className='px-tipbox';box.setAttribute('role','tooltip');document.body.append(box)}
   over=el;box.textContent=tip;const r=el.getBoundingClientRect();
   box.style.left=Math.round(r.right+10)+'px';box.style.top=Math.round(r.top+r.height/2)+'px';box.classList.add('on')};
 addEventListener('mouseover',e=>{const el=e.target instanceof Element?e.target.closest('.px-tip[data-tip]'):null;
-  if(el===over)return;el?show(el):hide()});
+  if(el===over)return;if(!el){hide();return}
+  const warm=(box&&box.classList.contains('on'))||performance.now()-hidAt<400;clearTimeout(wait);
+  if(warm)show(el);else{if(box)box.classList.remove('on');over=el;wait=setTimeout(()=>{if(over===el)show(el)},350)}});
 addEventListener('mousedown',hide);addEventListener('scroll',hide,true);addEventListener('blur',hide);
 addEventListener('focusin',e=>{const el=e.target instanceof Element&&e.target.matches(':focus-visible')?e.target.closest('.px-tip[data-tip]'):null;if(el)show(el)});
 addEventListener('focusout',hide)})();

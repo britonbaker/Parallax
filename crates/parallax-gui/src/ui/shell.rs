@@ -1631,7 +1631,7 @@ pub fn AppShell(
                                 "aria-label": if is_more_open { "Close navigation menu" } else { "Open navigation menu" },
                                 "aria-expanded": if is_more_open { "true" } else { "false" },
                                 "aria-haspopup": "dialog",
-                                class: "min-w-[40px] min-h-[40px] -ml-1 rounded-lg text-px-ink-2 hover:text-px-ink hover:bg-px-hover inline-flex items-center justify-center transition cursor-pointer shrink-0",
+                                class: "min-w-[44px] min-h-[44px] -ml-1.5 rounded-lg text-px-ink-2 hover:text-px-ink hover:bg-px-hover inline-flex items-center justify-center transition cursor-pointer shrink-0",
                                 onclick: move |_| {
                                     inspector_open.set(false);
                                     notifications_open.set(false);
@@ -2865,7 +2865,7 @@ fn NotificationPopover(
         div {
             role: "dialog",
             "aria-label": "Notifications",
-            class: "fixed inset-x-0 bottom-0 z-50 {pos} sm:w-96 max-h-[80dvh] sm:max-h-[480px] rounded-t-2xl sm:rounded-xl bg-px-surface border-t sm:border border-px-border shadow-2xl flex flex-col overflow-hidden pb-safe sm:pb-0",
+            class: "px-pop fixed inset-x-0 bottom-0 z-50 {pos} sm:w-96 max-h-[80dvh] sm:max-h-[480px] rounded-t-2xl sm:rounded-xl bg-px-surface border-t sm:border border-px-border shadow-2xl flex flex-col overflow-hidden pb-safe sm:pb-0",
             onclick: move |e| e.stop_propagation(),
             div { class: "sm:hidden flex justify-center pt-2.5 pb-0.5 shrink-0",
                 span { class: "w-9 h-1 rounded-full bg-px-border-strong" }
@@ -3037,7 +3037,7 @@ fn MobileNavDrawer(
                         button {
                             r#type: "button",
                             "aria-label": "Close navigation menu",
-                            class: "min-w-[40px] min-h-[40px] -mr-1.5 rounded-lg text-px-muted hover:text-px-ink hover:bg-px-hover inline-flex items-center justify-center cursor-pointer",
+                            class: "min-w-[44px] min-h-[44px] -mr-2 rounded-lg text-px-muted hover:text-px-ink hover:bg-px-hover inline-flex items-center justify-center cursor-pointer",
                             onclick: move |_| on_close.call(()),
                             IconClose {}
                         }
@@ -3154,7 +3154,7 @@ fn SidebarLayoutsAutocomplete(
 
     let placeholder = match active_name.as_deref() {
         Some(name) => format!("Layout: {name}"),
-        None => "Layouts…".to_string(),
+        None => "Name this layout…".to_string(),
     };
 
     let filtered_for_key = filtered.clone();
@@ -3319,9 +3319,9 @@ fn SidebarLayoutsAutocomplete(
 
     // fixed to the viewport beside the button: the sidebar clips anything drawn inside it
     let pop_cls = if expanded {
-        "fixed left-56 bottom-[178px] ml-2 z-40 w-64 px-panel shadow-2xl overflow-hidden"
+        "fixed left-56 bottom-[178px] ml-2 z-40 w-64 px-panel px-pop shadow-2xl overflow-hidden"
     } else {
-        "fixed left-14 bottom-[178px] ml-2 z-40 w-64 px-panel shadow-2xl overflow-hidden"
+        "fixed left-14 bottom-[178px] ml-2 z-40 w-64 px-panel px-pop shadow-2xl overflow-hidden"
     };
     rsx! {
         RailButton {
@@ -3401,7 +3401,7 @@ fn TabContextMenuPopover(
             role: "menu",
             "aria-label": "{tab_title} tab actions",
             style: "{pos_style}",
-            class: "fixed z-50 w-52 px-panel shadow-2xl p-1.5 space-y-0.5 select-none",
+            class: "fixed z-50 w-52 px-panel px-pop shadow-2xl p-1.5 space-y-0.5 select-none",
             onclick: move |ev: MouseEvent| ev.stop_propagation(),
             button {
                 r#type: "button",
@@ -3640,8 +3640,15 @@ fn PaneTabStrip(
                                                 title: "{tab_tooltip}",
                                                 "aria-selected": if is_tab_active { "true" } else { "false" },
                                                 draggable: true,
+                                                tabindex: "0",
                                                 class: "relative group px-tab-base {tab_cls}",
                                                 onclick: move |_| on_activate_tab.call((pane_id, idx)),
+                                                onkeydown: move |ev: KeyboardEvent| {
+                                                    if ev.key() == Key::Enter || ev.key() == Key::Character(" ".to_string()) {
+                                                        ev.prevent_default();
+                                                        on_activate_tab.call((pane_id, idx));
+                                                    }
+                                                },
                                                 ondoubleclick: move |_| ctl.zoom.call(pane_id),
                                                 oncontextmenu: move |ev: MouseEvent| {
                                                     ev.prevent_default();
@@ -3664,7 +3671,7 @@ fn PaneTabStrip(
                                                     {nav_icon(view)}
                                                 }
                                                 div { class: "flex-1 min-w-0 flex items-center gap-1.5 overflow-hidden",
-                                                    span { class: "truncate", "{view.short_title()}" }
+                                                    span { class: "truncate", "{view.title()}" }
                                                     if let Some(badge) = filter_badge {
                                                         span { class: "text-xs tabular-mono px-1 rounded bg-px-canvas/80 border border-px-border text-px-ink-2 truncate max-w-[68px] shrink",
                                                             "{badge}"
@@ -3677,7 +3684,7 @@ fn PaneTabStrip(
                                                         title: "Close tab",
                                                         "aria-label": "Close {view.title()} tab",
                                                         // shown when the tab is hovered (or the button itself has keyboard focus)
-                                                        class: "w-4 h-4 rounded text-px-muted hover:text-px-ink hover:bg-px-border-strong inline-flex items-center justify-center shrink-0 cursor-pointer opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity",
+                                                        class: "w-6 h-6 -my-1 -mr-1 rounded-md text-px-muted hover:text-px-ink hover:bg-px-border-strong inline-flex items-center justify-center shrink-0 cursor-pointer opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity",
                                                         onclick: move |ev: MouseEvent| {
                                                             ev.stop_propagation();
                                                             on_close_tab.call((pane_id, idx));
@@ -3732,7 +3739,7 @@ fn PaneTabStrip(
                     title: "Open or duplicate tab in this pane",
                     "aria-label": "Open new tab",
                     "aria-expanded": if tab_menu_open { "true" } else { "false" },
-                    class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                    class: "w-7 h-7 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
                     onclick: move |ev: MouseEvent| {
                         ev.stop_propagation();
                         on_toggle_tab_menu.call(pane_id);
@@ -3743,7 +3750,7 @@ fn PaneTabStrip(
                     r#type: "button",
                     title: "Split right",
                     "aria-label": "Split pane right",
-                    class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                    class: "w-7 h-7 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
                     onclick: move |ev: MouseEvent| {
                         ev.stop_propagation();
                         on_split_pane.call((pane_id, SplitAxis::Horizontal));
@@ -3754,7 +3761,7 @@ fn PaneTabStrip(
                     r#type: "button",
                     title: "Split down",
                     "aria-label": "Split pane down",
-                    class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                    class: "w-7 h-7 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
                     onclick: move |ev: MouseEvent| {
                         ev.stop_propagation();
                         on_split_pane.call((pane_id, SplitAxis::Vertical));
@@ -3788,7 +3795,7 @@ fn PaneTabStrip(
                         r#type: "button",
                         title: "Close this pane",
                         "aria-label": "Close this pane",
-                        class: "w-6 h-6 rounded text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                        class: "w-7 h-7 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
                         onclick: move |ev: MouseEvent| {
                             ev.stop_propagation();
                             ctl.close.call(pane_id);
@@ -3806,17 +3813,17 @@ fn PaneTabStrip(
                         },
                     }
                     div {
-                        class: "absolute right-0 top-full mt-1 z-30 w-52 px-panel shadow-2xl p-1.5 space-y-0.5",
+                        class: "absolute right-0 top-full mt-1 z-30 w-52 px-panel px-pop shadow-2xl p-1.5 space-y-0.5",
                         onclick: move |ev: MouseEvent| ev.stop_propagation(),
                         button {
                             r#type: "button",
-                            class: "w-full px-2.5 py-1.5 rounded-lg text-xs font-medium text-px-ink bg-px-crimson-soft border border-px-crimson-ring hover:brightness-110 flex items-center gap-2 transition cursor-pointer",
+                            class: "w-full px-2.5 py-1.5 rounded-lg text-xs font-medium text-px-ink hover:bg-px-hover flex items-center gap-2 transition cursor-pointer",
                             onclick: move |_| on_open_tab_in_pane.call((pane_id, active_view)),
                             IconPlus {}
-                            span { class: "truncate", "Duplicate {active_view.short_title()}" }
+                            span { class: "truncate", "Duplicate this tab" }
                         }
                         div { class: "border-t border-px-border my-1" }
-                        for item in NavView::ALL {
+                        for item in NavView::ALL.into_iter().filter(|v| *v != NavView::Settings) {
                             button {
                                 key: "newtab-{item.path()}",
                                 r#type: "button",

@@ -142,7 +142,7 @@ pub fn RailButton(
                 }
             },
             span { class: "shrink-0 size-[18px] flex items-center justify-center", {children} }
-            span { class: "text-xs font-medium whitespace-nowrap text-left", "{label}" }
+            span { class: "px-rail-label text-xs font-medium whitespace-nowrap text-left", "{label}" }
         }
     }
 }

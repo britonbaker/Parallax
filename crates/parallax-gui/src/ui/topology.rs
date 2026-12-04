@@ -148,7 +148,7 @@ pub fn TopologyPanel(
                         role: "tab",
                         "aria-selected": if stage == MobileStage::Peers { "true" } else { "false" },
                         class: if stage == MobileStage::Peers {
-                            "min-h-[44px] rounded-lg bg-px-crimson-soft border border-px-crimson-ring text-xs font-semibold text-px-ink px-2 transition cursor-pointer"
+                            "min-h-[44px] rounded-lg bg-px-hover border border-px-border-strong text-xs font-semibold text-px-ink px-2 transition cursor-pointer"
                         } else {
                             "min-h-[44px] rounded-lg border border-transparent text-xs font-medium text-px-ink-2 hover:text-px-ink px-2 transition cursor-pointer"
                         },
@@ -164,7 +164,7 @@ pub fn TopologyPanel(
                         role: "tab",
                         "aria-selected": if stage == MobileStage::Grants { "true" } else { "false" },
                         class: if stage == MobileStage::Grants {
-                            "min-h-[44px] rounded-lg bg-px-crimson-soft border border-px-crimson-ring text-xs font-semibold text-px-ink px-2 transition cursor-pointer"
+                            "min-h-[44px] rounded-lg bg-px-hover border border-px-border-strong text-xs font-semibold text-px-ink px-2 transition cursor-pointer"
                         } else {
                             "min-h-[44px] rounded-lg border border-transparent text-xs font-medium text-px-ink-2 hover:text-px-ink px-2 transition cursor-pointer"
                         },
@@ -180,7 +180,7 @@ pub fn TopologyPanel(
                         role: "tab",
                         "aria-selected": if stage == MobileStage::Targets { "true" } else { "false" },
                         class: if stage == MobileStage::Targets {
-                            "min-h-[44px] rounded-lg bg-px-crimson-soft border border-px-crimson-ring text-xs font-semibold text-px-ink px-2 transition cursor-pointer"
+                            "min-h-[44px] rounded-lg bg-px-hover border border-px-border-strong text-xs font-semibold text-px-ink px-2 transition cursor-pointer"
                         } else {
                             "min-h-[44px] rounded-lg border border-transparent text-xs font-medium text-px-ink-2 hover:text-px-ink px-2 transition cursor-pointer"
                         },
