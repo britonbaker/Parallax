@@ -416,6 +416,13 @@ new MutationObserver(ms=>{if(still.matches||performance.now()-esc<250)return;
     const done=()=>c.remove();c.addEventListener('animationend',e=>{if(e.target===c)done()});setTimeout(done,450)}
 }).observe(document.documentElement,{childList:true,subtree:true})})();
 
+// Arrow keys on a focused tab go to the tab beside it (Home and End to the ends), in the same pane.
+addEventListener('keydown',e=>{const t=e.target instanceof Element&&e.target.matches('.px-tab-base[role=tab]')?e.target:null;
+  if(!t||e.altKey||e.ctrlKey||e.metaKey)return;
+  const all=[...(t.closest('.px-pane')||document).querySelectorAll('.px-tab-base[role=tab]')],i=all.indexOf(t);
+  const to=e.key==='ArrowRight'?i+1:e.key==='ArrowLeft'?i-1:e.key==='Home'?0:e.key==='End'?all.length-1:-2;
+  if(to<0||to>=all.length||to===i)return;e.preventDefault();all[to].focus();all[to].click()});
+
 // Tooltips for anything with data-tip (the sidebar's buttons): one box, fixed to the viewport beside the
 // element, so a scrolling sidebar can't clip it. Pointer only; it goes away on press, scroll or leave.
 (()=>{let box=null,over=null,wait=0,hidAt=-1e9;

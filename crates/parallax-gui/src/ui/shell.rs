@@ -798,12 +798,20 @@ pub fn AppShell(
                 let mut settings_esc = settings_open;
                 let mut zoom_esc = zoomed_pane;
                 let mut zoom_motion_esc = zoom_motion;
+                let mut ws_key = workspace;
                 let rt_key = runtime.clone();
                 let closure =
                     Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
                         let Ok(ke) = ev.dyn_into::<web_sys::KeyboardEvent>() else {
                             return;
                         };
+                        // F6 goes to the next pane, Shift+F6 to the one before
+                        if ke.key() == "F6" {
+                            ke.prevent_default();
+                            let back = ke.shift_key();
+                            rt_key.in_scope(scope, || ws_key.write().focus_next_pane(back));
+                            return;
+                        }
                         if ke.key() != "Escape" {
                             return;
                         }
@@ -1837,7 +1845,7 @@ pub fn AppShell(
                                         }
                                         span { class: "px-bead-dot {status_dot_bg}" }
                                     }
-                                    span { class: "min-w-0",
+                                    span { class: "px-rail-label min-w-0",
                                         span { class: "block text-xs text-px-ink-2 whitespace-nowrap leading-4", "{status_word}" }
                                         span { class: "block text-xs tabular-mono text-px-muted whitespace-nowrap leading-4", "{listen_label}" }
                                     }
@@ -2061,6 +2069,9 @@ pub fn AppShell(
                                     on_reset_divider: move |split_id| {
                                         workspace.write().set_split_ratio(split_id, 0.5);
                                     },
+                                    on_nudge_divider: move |(split_id, ratio): (SplitId, f32)| {
+                                        workspace.write().set_split_ratio(split_id, ratio);
+                                    },
                                     on_open_logs: open_peer_logs,
                                     on_set_peer_filter: move |(pid, f)| {
                                         workspace.write().set_peer_filter(pid, f);
@@ -2252,6 +2263,7 @@ fn SplitNodeView(
     on_drop_tab_at: EventHandler<(PaneId, usize)>,
     on_start_divider_drag: EventHandler<(SplitId, SplitAxis, f32, f64)>,
     on_reset_divider: EventHandler<SplitId>,
+    on_nudge_divider: EventHandler<(SplitId, f32)>,
     on_open_logs: EventHandler<Option<String>>,
     on_set_peer_filter: EventHandler<(PaneId, PeerFilter)>,
     on_select_node: EventHandler<(PaneId, Option<String>)>,
@@ -2360,8 +2372,12 @@ fn SplitNodeView(
             };
             let first_style = format!("flex: {:.4} 1 0%;", grow_first);
             let second_style = format!("flex: {:.4} 1 0%;", grow_second);
+            // px-half keeps a side from being squeezed below a usable pane (see the stylesheet); not while a side is
+            // zoomed away or closing, when it has to reach nothing.
             let half_cls = if zoom_anim {
                 "px-split-anim relative min-w-0 min-h-0 flex overflow-hidden"
+            } else if zoom_side.is_none() && closing_side.is_none() {
+                "px-half relative flex overflow-hidden"
             } else {
                 "relative min-w-0 min-h-0 flex overflow-hidden"
             };
@@ -2415,6 +2431,7 @@ fn SplitNodeView(
                             on_drop_tab_at,
                             on_start_divider_drag,
                             on_reset_divider,
+                            on_nudge_divider,
                             on_open_logs,
                             on_set_peer_filter,
                             on_select_node,
@@ -2430,8 +2447,18 @@ fn SplitNodeView(
                     div {
                         role: "separator",
                         "aria-orientation": if axis == SplitAxis::Horizontal { "vertical" } else { "horizontal" },
-                        title: "Drag to resize · Double-click to reset",
+                        title: "Drag to resize · Double-click to reset · Arrow keys when focused",
+                        tabindex: "0",
                         class: "{divider_cls}",
+                        onkeydown: move |ev: KeyboardEvent| {
+                            let step = match (axis, ev.key()) {
+                                (SplitAxis::Horizontal, Key::ArrowLeft) | (SplitAxis::Vertical, Key::ArrowUp) => -0.03,
+                                (SplitAxis::Horizontal, Key::ArrowRight) | (SplitAxis::Vertical, Key::ArrowDown) => 0.03,
+                                _ => return,
+                            };
+                            ev.prevent_default();
+                            on_nudge_divider.call((id, ratio + step));
+                        },
                         onmousedown: move |ev: MouseEvent| {
                             if ev.trigger_button() != Some(MouseButton::Primary) {
                                 return;
@@ -2490,6 +2517,7 @@ fn SplitNodeView(
                             on_drop_tab_at,
                             on_start_divider_drag,
                             on_reset_divider,
+                            on_nudge_divider,
                             on_open_logs,
                             on_set_peer_filter,
                             on_select_node,
@@ -2556,8 +2584,14 @@ fn PaneLeafView(
     let active_tab = pane.active().cloned();
     let hover_zone = drag_hover.and_then(|(pid, z)| (pid == pane_id).then_some(z));
 
-    let pane_cls =
-        "px-pane relative flex-1 min-w-0 min-h-0 flex flex-col bg-px-canvas overflow-hidden";
+    // while a tab is held over one of this pane's edges, the pane's own content moves over to make room there
+    let pane_cls = match hover_zone {
+        Some(DropZone::Left) => "px-pane px-pane-room-l relative flex-1 min-w-0 min-h-0 flex flex-col bg-px-canvas overflow-hidden",
+        Some(DropZone::Right) => "px-pane px-pane-room-r relative flex-1 min-w-0 min-h-0 flex flex-col bg-px-canvas overflow-hidden",
+        Some(DropZone::Top) => "px-pane px-pane-room-t relative flex-1 min-w-0 min-h-0 flex flex-col bg-px-canvas overflow-hidden",
+        Some(DropZone::Bottom) => "px-pane px-pane-room-b relative flex-1 min-w-0 min-h-0 flex flex-col bg-px-canvas overflow-hidden",
+        _ => "px-pane relative flex-1 min-w-0 min-h-0 flex flex-col bg-px-canvas overflow-hidden",
+    };
     let page_heading = active_tab.as_ref().map(|t| (t.view, t.view.title()));
     let _ = zoom_anim; // used by the split around this pane, not by the pane itself
     let pane_zoomed = pane_zoomed && zoom_target == Some(pane_id);
@@ -2602,7 +2636,7 @@ fn PaneLeafView(
             }
 
             // Pane content
-            div { class: "relative flex-1 min-h-0 flex flex-col overflow-hidden",
+            div { class: "px-pane-body relative flex-1 min-h-0 flex flex-col overflow-hidden",
                 main { class: "px-pane-scroll flex-1 min-w-0 p-5 overflow-auto",
                     if !tabbed_mode {
                         if let Some((view, heading)) = page_heading {
@@ -2659,19 +2693,27 @@ fn PaneDropOverlay(
     on_drop_zone: EventHandler<(PaneId, DropZone)>,
 ) -> Element {
     let preview_cls = match hover_zone {
-        Some(DropZone::Left) => Some(("inset-y-1 left-1 w-1/2", "Split Left")),
-        Some(DropZone::Right) => Some(("inset-y-1 right-1 w-1/2", "Split Right")),
-        Some(DropZone::Top) => Some(("inset-x-1 top-1 h-1/2", "Split Top")),
-        Some(DropZone::Bottom) => Some(("inset-x-1 bottom-1 h-1/2", "Split Bottom")),
-        Some(DropZone::Center) => Some(("inset-1", "Open Tab Here")),
+        Some(DropZone::Left) => Some(("px-drop-slot top-0 bottom-0 left-0 w-1/2", "New pane here")),
+        Some(DropZone::Right) => {
+            Some(("px-drop-slot top-0 bottom-0 right-0 w-1/2", "New pane here"))
+        }
+        Some(DropZone::Top) => Some(("px-drop-slot left-0 right-0 top-0 h-1/2", "New pane here")),
+        Some(DropZone::Bottom) => Some((
+            "px-drop-slot left-0 right-0 bottom-0 h-1/2",
+            "New pane here",
+        )),
+        Some(DropZone::Center) => Some((
+            "px-drop-slot px-drop-slot-over inset-0",
+            "Add as a tab here",
+        )),
         None => None,
     };
 
     rsx! {
         div { class: "absolute inset-0 z-20",
             if let Some((pos_cls, label)) = preview_cls {
-                div { class: "pointer-events-none absolute {pos_cls} rounded-md bg-px-crimson-soft border-2 border-px-crimson flex items-center justify-center transition-all duration-75",
-                    span { class: "px-3 py-1 rounded-full bg-px-surface/95 border border-px-crimson-ring text-xs font-semibold text-px-ink shadow-lg",
+                div { class: "pointer-events-none absolute {pos_cls} flex items-center justify-center",
+                    span { class: "px-3 py-1 rounded-full bg-px-surface border border-px-border-strong text-xs font-medium text-px-ink-2",
                         "{label}"
                     }
                 }
@@ -3750,7 +3792,7 @@ fn PaneTabStrip(
                     r#type: "button",
                     title: "Split right",
                     "aria-label": "Split pane right",
-                    class: "w-7 h-7 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                    class: "px-split-h w-7 h-7 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
                     onclick: move |ev: MouseEvent| {
                         ev.stop_propagation();
                         on_split_pane.call((pane_id, SplitAxis::Horizontal));
@@ -3761,7 +3803,7 @@ fn PaneTabStrip(
                     r#type: "button",
                     title: "Split down",
                     "aria-label": "Split pane down",
-                    class: "w-7 h-7 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
+                    class: "px-split-v w-7 h-7 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer",
                     onclick: move |ev: MouseEvent| {
                         ev.stop_propagation();
                         on_split_pane.call((pane_id, SplitAxis::Vertical));

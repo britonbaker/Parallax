@@ -216,16 +216,73 @@ impl SplitNode {
             SplitNode::Leaf(_) => false,
             SplitNode::Split {
                 id,
+                axis,
                 ratio: r,
                 first,
                 second,
-                ..
             } => {
                 if *id == split_id {
-                    *r = ratio.clamp(0.15, 0.85);
+                    let (before, after) = (*r, ratio.clamp(0.15, 0.85));
+                    *r = after;
+                    // Each side changed size; splits inside it along the same axis take that change in the
+                    // pane beside this divider and leave the panes further away as they were.
+                    if before > 0.0 && before < 1.0 {
+                        first.absorb(*axis, after / before, false);
+                        second.absorb(*axis, (1.0 - after) / (1.0 - before), true);
+                    }
                     return true;
                 }
                 first.set_ratio(split_id, ratio) || second.set_ratio(split_id, ratio)
+            }
+        }
+    }
+
+    /// This node's extent along `axis` was multiplied by `k` because the divider on one of its edges moved
+    /// (`near_start`: the edge at its start). A split along the same axis gives the whole change to the child
+    /// beside that divider, so the child further away keeps the size it had; once the near child is as small
+    /// as it may be, the far one is pushed. A split along the other axis passes the change to both children.
+    fn absorb(&mut self, axis: SplitAxis, k: f32, near_start: bool) {
+        let SplitNode::Split {
+            axis: own,
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        else {
+            return;
+        };
+        if !k.is_finite() || k <= 0.0 || (k - 1.0).abs() < 1e-5 {
+            return;
+        }
+        if *own != axis {
+            first.absorb(axis, k, near_start);
+            second.absorb(axis, k, near_start);
+            return;
+        }
+        let before = *ratio;
+        let wanted = if near_start {
+            (k - (1.0 - before)) / k
+        } else {
+            before / k
+        };
+        let after = if wanted.is_finite() {
+            wanted.clamp(0.15, 0.85)
+        } else {
+            before
+        };
+        *ratio = after;
+        first.absorb(axis, k * after / before, near_start);
+        second.absorb(axis, k * (1.0 - after) / (1.0 - before), near_start);
+    }
+
+    /// Every pane's id, in reading order (first side before second).
+    fn pane_ids(&self, out: &mut Vec<PaneId>) {
+        match self {
+            SplitNode::Leaf(p) => out.push(p.id),
+            SplitNode::Split { first, second, .. } => {
+                first.pane_ids(out);
+                second.pane_ids(out);
             }
         }
     }
@@ -523,6 +580,22 @@ impl WorkspaceState {
                 tab.log_peer_filter = filter;
             }
         }
+    }
+
+    /// Make the next pane (or the one before) the active one, wrapping round.
+    pub fn focus_next_pane(&mut self, back: bool) {
+        let mut ids = Vec::new();
+        self.root.pane_ids(&mut ids);
+        if ids.len() < 2 {
+            return;
+        }
+        let at = ids.iter().position(|p| *p == self.active_pane).unwrap_or(0);
+        let next = if back {
+            (at + ids.len() - 1) % ids.len()
+        } else {
+            (at + 1) % ids.len()
+        };
+        self.active_pane = ids[next];
     }
 
     pub fn focus_pane(&mut self, pane_id: PaneId) {
@@ -1010,6 +1083,50 @@ mod tests {
         assert_eq!(ws.pane_count(), 1);
         assert_eq!(ws.active_pane_ref().unwrap().tabs.len(), 1);
         assert_eq!(ws.active_view(), NavView::Grants);
+    }
+
+    #[test]
+    fn a_divider_resizes_its_neighbours_and_pushes_only_at_the_limit() {
+        // [ A | [ B | C ] ], all side by side, each divider in the middle
+        let mut ws = WorkspaceState::new(NavView::Overview);
+        let a = ws.active_pane;
+        ws.apply_drop(DragPayload::NavItem(NavView::Topology), a, DropZone::Right);
+        let b = ws.active_pane;
+        ws.apply_drop(DragPayload::NavItem(NavView::Logs), b, DropZone::Right);
+        let (outer, inner) = match &ws.root {
+            SplitNode::Split { id, second, .. } => match second.as_ref() {
+                SplitNode::Split { id: inner, .. } => (*id, *inner),
+                _ => panic!("the right side should be a split"),
+            },
+            _ => panic!("the root should be a split"),
+        };
+        let ratios = |ws: &WorkspaceState| match &ws.root {
+            SplitNode::Split { ratio, second, .. } => match second.as_ref() {
+                SplitNode::Split { ratio: inner, .. } => (*ratio, *inner),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        let _ = inner;
+        // A grows from 50% to 60%: B gives up the space and C keeps its quarter of the window
+        ws.set_split_ratio(outer, 0.6);
+        let (o, i) = ratios(&ws);
+        assert!((o - 0.6).abs() < 1e-4);
+        assert!(
+            ((1.0 - o) * (1.0 - i) - 0.25).abs() < 1e-3,
+            "C moved: {o} {i}"
+        );
+        // A keeps growing: B stops at its smallest and C is pushed
+        ws.set_split_ratio(outer, 0.8);
+        let (o, i) = ratios(&ws);
+        assert!((i - 0.15).abs() < 1e-4, "B should be at its smallest: {i}");
+        assert!((1.0 - o) * (1.0 - i) < 0.25);
+        // Tab order through the panes wraps round
+        ws.focus_pane(a);
+        ws.focus_next_pane(true);
+        assert_ne!(ws.active_pane, a);
+        ws.focus_next_pane(false);
+        assert_eq!(ws.active_pane, a);
     }
 
     #[test]

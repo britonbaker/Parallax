@@ -785,3 +785,30 @@ nav.px-rail.w-14:not(.px-rail-drag) .px-rail-label { opacity: 0; }
 
 /* Phone: tighter listener rows so an address fits beside its status. */
 @media (max-width: 639px) { .px-ov-row { gap: 10px; padding-left: 14px; padding-right: 14px; } .px-ov-row > div.flex-1 { min-width: 72px; } }
+
+/* How far splitting goes: a pane can be split while both halves would still be usable (about 340px wide, 230px
+   tall). Below that its split button is switched off, so the limit follows the window's size, not a count. */
+@media (min-width: 768px) {
+  .px-pane { container: px-pane / size; }
+  @container px-pane (max-width: 680px) { .px-split-h { opacity: .3; pointer-events: none; } }
+  @container px-pane (max-height: 460px) { .px-split-v { opacity: .3; pointer-events: none; } }
+}
+
+/* Dropping a tab on a pane's edge: the pane's content (under its tabs) moves over to make room and the empty half is where the
+   new pane will be (no coloured box over the content). Dropping in the middle only dims the pane. */
+.px-pane-body > main { transition: margin 160ms var(--ease-out-strong); }
+.px-pane-room-l > .px-pane-body > main { margin-left: 50%; } .px-pane-room-r > .px-pane-body > main { margin-right: 50%; }
+.px-pane-body::before, .px-pane-body::after { content: ''; flex: 0 0 0%; transition: flex-basis 160ms var(--ease-out-strong); }
+.px-pane-room-t > .px-pane-body::before, .px-pane-room-b > .px-pane-body::after { flex-basis: 50%; }
+.px-drop-slot { background: var(--px-rail); box-shadow: inset 0 0 0 1px var(--px-border-strong); border-radius: 8px; animation: px-fade-in 160ms ease both; }
+.px-drop-slot-over { background: color-mix(in srgb, var(--px-rail) 72%, transparent); }
+@media (prefers-reduced-motion: reduce) { .px-pane-body > main, .px-pane-body::before, .px-pane-body::after { transition: none; } .px-drop-slot { animation: none; } }
+/* a divider that has keyboard focus shows it */
+[role="separator"]:focus-visible { outline: 2px solid var(--px-ink-2); outline-offset: -1px; }
+
+/* The smallest a pane gets: a divider pushed all the way stops here and the panes past it give way instead. A pane
+   is size-contained (above), so a side's smallest size is the sum of the panes in it. */
+@media (min-width: 768px) {
+  .px-half { min-width: min-content; min-height: min-content; }
+  .px-half > .px-pane { min-width: 160px; min-height: 112px; }
+}
