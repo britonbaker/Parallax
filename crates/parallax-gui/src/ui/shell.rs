@@ -1620,10 +1620,10 @@ pub fn AppShell(
             let tabs_closable = ws_snap.tab_count() > 1;
 
             rsx! {
-                div { class: "min-h-[100dvh] md:h-[100dvh] md:overflow-hidden bg-px-canvas md:bg-px-rail text-px-ink flex flex-col",
+                div { class: if is_more_open { "px-drawer-root px-drawer-open min-h-[100dvh] md:h-[100dvh] md:overflow-hidden bg-px-canvas md:bg-px-rail text-px-ink flex flex-col" } else { "px-drawer-root min-h-[100dvh] md:h-[100dvh] md:overflow-hidden bg-px-canvas md:bg-px-rail text-px-ink flex flex-col" },
                     // Compact top bar on phone only (hamburger menu + title + status/bell);
                     // on desktop the sidebar holds the toggle/wordmark and each pane holds its own tab strip.
-                    header { class: "md:hidden sticky top-0 z-20 min-h-11 pt-safe px-3 bg-px-surface border-b border-px-border flex items-center justify-between gap-2 shrink-0 select-none",
+                    header { class: "px-drawer-page md:hidden sticky top-0 z-20 min-h-11 pt-safe px-3 bg-px-surface border-b border-px-border flex items-center justify-between gap-2 shrink-0 select-none",
                         div { class: "flex items-center gap-1.5 min-w-0 flex-1 self-stretch",
                             button {
                                 r#type: "button",
@@ -1695,7 +1695,7 @@ pub fn AppShell(
                     }
 
                     // Below top bar: desktop sidebar + workspace + on-demand inspector
-                    div { class: "flex-1 min-h-0 flex",
+                    div { class: "px-drawer-page flex-1 min-h-0 flex",
                         // Desktop expandable icon rail
                         nav {
                             class: "{rail_cls} {rail_drag_cls}",
@@ -2102,9 +2102,9 @@ pub fn AppShell(
                         }
                     }
 
-                    // Mobile slide-over navigation drawer (mirrors the desktop simple-layout sidebar)
-                    if is_more_open {
+                    // Phone navigation drawer: always there under the page; the page slides off it
                         MobileNavDrawer {
+                            open: is_more_open,
                             active_view: view,
                             settings_open: is_settings_open,
                             status_word: status_word.to_string(),
@@ -2114,7 +2114,6 @@ pub fn AppShell(
                             on_navigate: navigate_focus,
                             on_logout: do_logout,
                             on_close: move |_| more_sheet_open.set(false),
-                        }
                     }
 
                     // Right-click tab context menu
@@ -2999,6 +2998,7 @@ fn SheetSignOut(on_logout: EventHandler<MouseEvent>) -> Element {
 
 #[component]
 fn MobileNavDrawer(
+    open: bool,
     active_view: NavView,
     settings_open: bool,
     status_word: String,
@@ -3010,16 +3010,19 @@ fn MobileNavDrawer(
     on_close: EventHandler<()>,
 ) -> Element {
     rsx! {
+        // The drawer lies under the page and never moves; the page slides off it (see .px-drawer-page). While
+        // open, the strip of page still showing closes it when tapped.
         div {
-            class: "md:hidden fixed inset-0 z-40 flex bg-black/60 backdrop-blur-[2px]",
+            class: if open { "px-drawer md:hidden px-drawer-on" } else { "px-drawer md:hidden" },
             role: "dialog",
-            "aria-modal": "true",
             "aria-label": "Navigation menu",
-            onclick: move |_| on_close.call(()),
+            "aria-hidden": if open { "false" } else { "true" },
+            if open {
+                div { class: "px-drawer-catch", onclick: move |_| on_close.call(()) }
+            }
             nav {
-                class: "px-drawer-in w-64 max-w-[82vw] h-full bg-px-rail border-r border-px-border shadow-2xl flex flex-col justify-between pt-safe pb-safe select-none",
+                class: "px-drawer-nav bg-px-rail flex flex-col justify-between pt-safe pb-safe select-none",
                 "aria-label": "Primary navigation",
-                onclick: move |e| e.stop_propagation(),
                 div { class: "flex flex-col min-h-0 flex-1",
                     // Brand header (mirrors desktop expanded sidebar top row)
                     div { class: "h-11 px-3 border-b border-px-border/60 flex items-center justify-between gap-2 shrink-0",

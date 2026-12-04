@@ -693,3 +693,40 @@ main { scrollbar-gutter: stable; }
 .px-switch:not([aria-checked="true"]) .px-switch-knob { background: color-mix(in srgb, var(--px-ink) 72%, var(--px-surface)); }
 .light .px-switch:not([aria-checked="true"]) { background: #d6d6da; }
 .light .px-switch:not([aria-checked="true"]) .px-switch-knob { background: #fff; }
+
+/* The sidebar is already there, full width, behind the page: nothing in it moves or resizes when it opens. Its
+   rows are always laid out at the open width and the page, a layer on top with a soft edge, slides off them.
+   (Collapsed, the page covers the labels and the far end of the current row's marker.) */
+@media (min-width: 768px) {
+  nav.px-rail { align-items: flex-start; }
+  nav.px-rail > div { width: 14rem; min-width: 14rem; max-width: 14rem; }
+  nav.px-rail .px-rail-btn { width: 100% !important; transition: none; }
+  .px-work-edge { position: relative; z-index: 1; box-shadow: -10px 0 28px -14px rgb(0 0 0 / .55), -1px 0 0 rgb(0 0 0 / .25); }
+  .light .px-work-edge { box-shadow: -10px 0 28px -14px rgb(0 0 0 / .18), -1px 0 0 rgb(0 0 0 / .05); }
+}
+
+/* Opening the sidebar: the page keeps its width and rides right with its edge (its far side goes off screen),
+   then its far side settles back in. Closing is the same in reverse. The page's contents so move as one piece;
+   resizing it in place while its edge moved left them nearly still, which read as the sidebar doing the moving.
+   168px is the difference between the sidebar's two widths. pages.rs adds these classes on a toggle. */
+@media (min-width: 768px) {
+  .px-work-edge.px-slide-open { animation: px-slide-open 520ms var(--ease-out-strong) both; }
+  .px-work-edge.px-slide-shut { animation: px-slide-shut 520ms var(--ease-out-strong) both; }
+}
+@keyframes px-slide-open { 0%, 50% { margin-right: -168px; } 100% { margin-right: 0; } }
+@keyframes px-slide-shut { 0%, 50% { margin-right: 168px; } 100% { margin-right: 0; } }
+@media (prefers-reduced-motion: reduce) { .px-work-edge.px-slide-open, .px-work-edge.px-slide-shut { animation: none; } }
+
+/* Phone menu: the drawer is under the page and still; the page (top bar and content) slides right off it and back.
+   The drawer stays drawn until the page has slid back over it, then stops being reachable. */
+:root { --px-drawer-w: min(16rem, 82vw); }
+@media (max-width: 767px) {
+  .px-drawer-root { overflow-x: clip; }
+  .px-drawer-page { position: relative; z-index: 1; background: var(--px-canvas); transition: transform 280ms var(--ease-out-strong); }
+  header.px-drawer-page { position: sticky; z-index: 20; background: var(--px-surface); }
+  .px-drawer-open > .px-drawer-page { transform: translateX(var(--px-drawer-w)); box-shadow: -12px 0 30px -12px rgb(0 0 0 / .6); }
+  .px-drawer-nav { position: fixed; z-index: 0; top: 0; bottom: 0; left: 0; width: var(--px-drawer-w); visibility: hidden; transition: visibility 0s linear 280ms; }
+  .px-drawer-on .px-drawer-nav { visibility: visible; transition-delay: 0s; }
+  .px-drawer-catch { position: fixed; z-index: 40; top: 0; bottom: 0; right: 0; left: var(--px-drawer-w); }
+}
+@media (prefers-reduced-motion: reduce) { .px-drawer-page { transition: none; } .px-drawer-nav { transition: none; } }

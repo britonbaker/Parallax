@@ -384,6 +384,23 @@ new MutationObserver(ms=>{for(const m of ms){
 }).observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['aria-selected']});
 })();
 
+// The sidebar toggle: when the sidebar's width class flips (not while its edge is being dragged, and not on
+// load), the page gets a class that makes it travel as one piece (see .px-slide-open in the stylesheet).
+(()=>{let rail=null,was=null;
+const wide=el=>el.classList.contains('w-56');
+const watch=new MutationObserver(ms=>{for(const m of ms){const el=m.target;if(el!==rail)continue;
+  const now=wide(el),dragged=(m.oldValue||'').includes('px-rail-drag')||el.classList.contains('px-rail-drag');
+  if(was!==null&&now!==was&&!dragged){const page=document.querySelector('.px-work-edge');
+    if(page){page.classList.remove('px-slide-open','px-slide-shut');void page.offsetWidth;page.classList.add(now?'px-slide-open':'px-slide-shut');
+      page.addEventListener('animationend',()=>page.classList.remove('px-slide-open','px-slide-shut'),{once:true})}}
+  was=now}});
+const find=()=>{const el=[...document.querySelectorAll('nav.px-rail')].find(n=>n.offsetWidth)||null;
+  if(el===rail)return;watch.disconnect();rail=el;was=el?wide(el):null;
+  if(el)watch.observe(el,{attributes:true,attributeFilter:['class'],attributeOldValue:true})};
+new MutationObserver(find).observe(document.documentElement,{childList:true,subtree:true});
+addEventListener('resize',find);document.readyState==='loading'?addEventListener('DOMContentLoaded',find):find();
+})();
+
 // Tooltips for anything with data-tip (the sidebar's buttons): one box, fixed to the viewport beside the
 // element, so a scrolling sidebar can't clip it. Pointer only; it goes away on press, scroll or leave.
 (()=>{let box=null,over=null;
