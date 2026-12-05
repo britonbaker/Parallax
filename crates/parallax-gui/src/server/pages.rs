@@ -401,7 +401,7 @@ new MutationObserver(find).observe(document.documentElement,{childList:true,subt
 addEventListener('resize',find);document.readyState==='loading'?addEventListener('DOMContentLoaded',find):find();
 })();
 
-// Leaving animations: when the settings modal, the peer panel or a pop-up panel (.px-pop) is taken out of the page, a copy
+// Leaving animations: when the settings modal, the peer panel, a pop-up panel (.px-pop) or its backdrop, or a toast is taken out of the page, a copy
 // of it is put back in the same place with .px-exit (see the stylesheet) and removed when its animation ends.
 // Not after Escape (keyboard closes are instant) and not with reduced motion.
 (()=>{let esc=-1e9;addEventListener('keydown',e=>{if(e.key==='Escape')esc=performance.now()},true);
@@ -409,7 +409,7 @@ const still=matchMedia('(prefers-reduced-motion: reduce)');
 new MutationObserver(ms=>{if(still.matches||performance.now()-esc<250)return;
   for(const m of ms)for(const n of m.removedNodes){
     if(!(n instanceof HTMLElement)||n.isConnected||n.classList.contains('px-exit'))continue;
-    if(!n.matches('.px-settings-overlay,.px-insp,.px-pop')||!m.target.isConnected)continue;
+    if(!n.matches('.px-settings-overlay,.px-insp,.px-pop,.px-pop-scrim,.px-toast-row')||!m.target.isConnected)continue;
     const c=n.cloneNode(true);c.classList.add('px-exit');c.setAttribute('aria-hidden','true');c.setAttribute('inert','');
     c.querySelectorAll('[id]').forEach(x=>x.removeAttribute('id'));
     const next=m.nextSibling&&m.nextSibling.parentNode===m.target?m.nextSibling:null;m.target.insertBefore(c,next);
@@ -439,6 +439,11 @@ addEventListener('mouseover',e=>{const el=e.target instanceof Element?e.target.c
 addEventListener('mousedown',hide);addEventListener('scroll',hide,true);addEventListener('blur',hide);
 addEventListener('focusin',e=>{const el=e.target instanceof Element&&e.target.matches(':focus-visible')?e.target.closest('.px-tip[data-tip]'):null;if(el)show(el)});
 addEventListener('focusout',hide)})();
+// Anything cut short with an ellipsis (.truncate) shows its whole text on hover, as the browser's own tooltip.
+addEventListener('mouseover',e=>{const el=e.target instanceof Element?e.target.closest('.truncate'):null;
+  if(!el||el.hasAttribute('title')||el.closest('[title]'))return;
+  if(el.scrollWidth>el.clientWidth+1)el.setAttribute('title',el.textContent.trim())});
+
 // Zip ties on the Topology wires: drag a line across two or more wires to tie them. Each tied wire is rerouted
 // through the tie as smooth curves, side by side in the order the line crossed them, so they run as one neat ribbon;
 // it springs into place like a rubber band. Drag a tie to move the bundle, double-click it to let the wires go.

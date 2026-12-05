@@ -84,11 +84,15 @@ pub fn PeersPanel(
                                     td { class: "px-td",
                                         span { class: "px-tag", "{p.transport}" }
                                     }
-                                    td { class: "px-td tabular-mono text-px-ink-2", "{p.identity}" }
+                                    td { class: "px-td tabular-mono text-px-ink-2 break-all", "{p.identity}" }
                                     td { class: "px-td",
-                                        div { class: "flex flex-wrap gap-1",
-                                            for g in &p.grants {
-                                                span { class: "px-tag", "{g}" }
+                                        if p.grants.is_empty() {
+                                            span { class: "text-px-muted", "—" }
+                                        } else {
+                                            div { class: "flex flex-wrap gap-1",
+                                                for g in &p.grants {
+                                                    span { class: "px-tag", "{g}" }
+                                                }
                                             }
                                         }
                                     }
@@ -117,22 +121,18 @@ pub fn PeersPanel(
     };
 
     let peers_cards = rsx! {
-        div { class: "space-y-2.5",
+        div { class: "px-panel overflow-hidden divide-y divide-px-border",
             for p in &filtered {
                 {
                     let name = p.name.clone();
                     let active_card = selected_peer.as_deref() == Some(p.name.as_str());
-                    let card_cls = if active_card {
-                        "border-px-border-strong bg-px-hover"
-                    } else {
-                        "border-px-border bg-px-surface hover:bg-px-hover"
-                    };
+                    let card_cls = if active_card { "bg-px-hover" } else { "hover:bg-px-hover" };
                     let t_short = if p.transport == "tailscale" { "TS" } else { "WG" };
                     rsx! {
                         button {
                             key: "card-{p.name}",
                             r#type: "button",
-                            class: "w-full min-h-[64px] text-left rounded-xl border p-3.5 transition cursor-pointer flex flex-col gap-2 {card_cls}",
+                            class: "w-full min-h-[64px] text-left p-3.5 transition cursor-pointer flex flex-col gap-2 {card_cls}",
                             onclick: move |_| on_select_peer.call(name.clone()),
                             div { class: "flex items-center justify-between gap-2 w-full",
                                 div { class: "flex items-center gap-2 min-w-0",
@@ -154,7 +154,7 @@ pub fn PeersPanel(
                                 }
                             }
                             div { class: "flex flex-wrap items-center justify-between gap-2 text-xs tabular-mono text-px-ink-2 w-full",
-                                span { class: "truncate", "{p.identity}" }
+                                span { class: "break-all", "{p.identity}" }
                                 span { class: "text-px-muted shrink-0",
                                     if p.log_dns { "log: {p.log_level} + dns" } else { "log: {p.log_level}" }
                                 }
@@ -193,7 +193,7 @@ pub fn PeersPanel(
                         td { class: "px-td text-px-ink-2",
                             "{n.mapped_peer.as_deref().unwrap_or(\"unmanaged\")}"
                         }
-                        td { class: "px-td tabular-mono text-px-muted",
+                        td { class: "px-td tabular-mono text-px-muted break-words max-w-[36ch]",
                             if n.routes.is_empty() { "—" } else { "{n.routes.join(\", \")}" }
                         }
                     }
@@ -267,7 +267,7 @@ pub fn PeersPanel(
 
             if !snap.headscale_nodes.is_empty() {
                 div { class: "px-panel overflow-hidden",
-                    div { class: "px-4 py-2.5 border-b border-px-border flex items-center justify-between",
+                    div { class: "px-panel-head",
                         h3 { class: "px-label-lg", "Headscale Nodes" }
                         span { class: "text-xs tabular-mono text-px-muted", {crate::ui::components::plural(snap.headscale_nodes.len(), "node", "nodes")} }
                     }

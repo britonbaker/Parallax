@@ -31,7 +31,7 @@ pub fn NetworksServicesPanel(snap: DashboardSnapshot) -> Element {
                         td { class: "px-td tabular-mono text-px-wg",
                             "{n.mapped_to.as_deref().unwrap_or(\"unmapped\")}"
                         }
-                        td { class: "px-td tabular-mono text-px-ink-2",
+                        td { class: "px-td tabular-mono text-px-ink-2 break-words max-w-[36ch]",
                             if n.domains.is_empty() { "—" } else { "{n.domains.join(\", \")}" }
                         }
                         td { class: "px-td",
@@ -87,14 +87,16 @@ pub fn NetworksServicesPanel(snap: DashboardSnapshot) -> Element {
                 for s in &snap.services {
                     tr { key: "{s.name}",
                         td { class: "px-td font-semibold text-px-ink", "{s.name}" }
-                        td { class: "px-td tabular-mono text-px-ink-2", "{s.host}" }
-                        td { class: "px-td tabular-mono text-px-ink", "{s.ports.join(\", \")}" }
+                        td { class: "px-td tabular-mono text-px-ink-2 break-all", "{s.host}" }
+                        td { class: "px-td tabular-mono text-px-ink",
+                            if s.ports.is_empty() { "—" } else { "{s.ports.join(\", \")}" }
+                        }
                         td { class: "px-td",
                             if s.proxied {
                                 div { class: "flex flex-wrap gap-1 items-center",
                                     span { class: "px-tag", "HTTPS proxy" }
                                     for h in &s.hostnames {
-                                        span { class: "text-xs tabular-mono text-px-ink", "{h}" }
+                                        span { class: "text-xs tabular-mono text-px-ink break-all", "{h}" }
                                     }
                                 }
                             } else {
@@ -137,7 +139,7 @@ pub fn NetworksServicesPanel(snap: DashboardSnapshot) -> Element {
     rsx! {
         div { class: "space-y-5 px-page",
             div { class: "px-panel overflow-hidden",
-                div { class: "px-4 py-2.5 border-b border-px-border flex items-center justify-between",
+                div { class: "px-panel-head",
                     h2 { class: "px-label-lg", "Networks" }
                     span { class: "text-xs tabular-mono text-px-muted", "{snap.networks.len()}" }
                 }
@@ -156,7 +158,7 @@ pub fn NetworksServicesPanel(snap: DashboardSnapshot) -> Element {
             }
 
             div { class: "px-panel overflow-hidden",
-                div { class: "px-4 py-2.5 border-b border-px-border flex items-center justify-between",
+                div { class: "px-panel-head",
                     h2 { class: "px-label-lg", "Services" }
                     span { class: "text-xs tabular-mono text-px-muted", "{snap.services.len()}" }
                 }

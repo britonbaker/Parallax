@@ -6,7 +6,9 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{DashboardSnapshot, SessionRow};
-use crate::ui::components::{CopyCommand, FloatField, ToggleSwitch};
+use crate::ui::components::{
+    AlertKind, CopyCommand, FloatField, InlineAlert, Loading, ToggleSwitch,
+};
 
 /// Viewport width breakpoint at which the desktop sidebar automatically expands,
 /// following desktop-oriented breakpoints (`md` 960px, `lg` 1280px, `xl` 1920px,
@@ -418,7 +420,7 @@ fn Row(title: String, sub: String, children: Element) -> Element {
                     div { class: "text-xs text-px-ink-2 mt-0.5", "{sub}" }
                 }
             }
-            div { class: "shrink-0", {children} }
+            div { class: "min-w-0 max-w-[60%] text-right", {children} }
         }
     }
 }
@@ -430,11 +432,6 @@ fn ReadOnlyNote() -> Element {
             "Set in the gateway's config; shown here read-only."
         }
     }
-}
-
-#[component]
-fn Loading() -> Element {
-    rsx! { p { class: "text-xs text-px-muted", "Loading the gateway's settings…" } }
 }
 
 /// The password row; "Change password" opens the form in place. The server checks the current
@@ -537,7 +534,7 @@ fn ChangePassword() -> Element {
                     onchange: move |v| sign_out_others.set(v),
                 }
                 if let Some(e) = err.read().as_ref() {
-                    p { role: "alert", class: "text-xs text-px-crimson", "{e}" }
+                    InlineAlert { kind: AlertKind::Error, message: e.clone() }
                 }
                 div { class: "flex justify-end gap-2 pt-1",
                     button {
@@ -630,10 +627,12 @@ fn SessionsList() -> Element {
         .map_or(0, |l| l.iter().filter(|s| !s.current).count());
     rsx! {
         if let Some(e) = err.read().as_ref() {
-            p { role: "alert", class: "text-xs text-px-crimson mb-3", "{e}" }
+            div { class: "mb-3",
+                InlineAlert { kind: AlertKind::Error, message: e.clone() }
+            }
         }
         match list {
-            None => rsx! { p { class: "text-xs text-px-muted", "Loading sessions…" } },
+            None => rsx! { Loading { text: "Loading sessions…" } },
             Some(list) => rsx! {
                 Group { label: "Signed in",
                     for s in list {

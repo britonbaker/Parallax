@@ -282,8 +282,11 @@
   .px-th { padding: var(--spacing-row-y) var(--spacing-row-x); font-weight: 600; }
   .px-td { padding: calc(var(--spacing-row-y) + 0.125rem) var(--spacing-row-x); }
 
-  .px-inspector { width: 18rem; flex-shrink: 0; background: var(--px-surface); border-left: 1px solid var(--px-border); padding: 1rem; }
-  .px-kv { display: flex; justify-content: space-between; gap: 0.75rem; padding-block: var(--spacing-row-y); }
+  /* A panel's title row (title on the left, a count or action on the right) and an inset box inside a panel. */
+  .px-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--px-border); }
+  .px-well { background: var(--px-canvas); border: 1px solid var(--px-border); border-radius: var(--radius-control); padding: 10px 12px; }
+  /* a panel that is set apart (a direct grant): a dashed amber edge in place of the ring */
+  .px-panel-dashed { box-shadow: var(--px-shadow-card); outline: 1px dashed var(--px-amber); outline-offset: -1px; }
 
   /* Badges come in three kinds, and only one of them has colour:
      - Status: how something is doing. A dot and a word: ok (green), wait (amber), err (crimson), off (grey),
@@ -302,9 +305,15 @@
   .px-status-off::before { background: var(--px-muted); }
   .px-status-info { background: var(--px-ts-soft); color: var(--px-ts); }
 
-  .px-value { @apply text-xs; display: inline-flex; align-items: center; box-shadow: inset 0 0 0 1px var(--px-edge-inset); font-family: var(--font-mono); font-variant-numeric: tabular-nums; padding: 0.25rem 0.625rem; border-radius: var(--radius-control); background: var(--px-canvas); color: var(--px-ink); }
-  .px-tag.px-sm, .px-status.px-sm, .px-value.px-sm { height: 18px; padding: 0 0.375rem; font-size: 11px; border-radius: 0.3125rem; }
-  .px-status.px-sm, .px-tag.px-sm { border-radius: 9999px; }
+  /* (a block, not a flex box, so a long value wraps anywhere instead of running out of its panel, and a chip that
+     has to stay on one line can still end in an ellipsis) */
+  .px-value { @apply text-xs; display: inline-block; max-width: 100%; vertical-align: middle; overflow-wrap: anywhere; box-shadow: inset 0 0 0 1px var(--px-edge-inset); font-family: var(--font-mono); font-variant-numeric: tabular-nums; padding: 0.25rem 0.625rem; border-radius: var(--radius-control); background: var(--px-canvas); color: var(--px-ink); }
+  .px-tag.px-sm, .px-status.px-sm { height: 18px; padding: 0 0.375rem; font-size: 11px; }
+  .px-value.px-sm { padding: 1px 0.375rem; font-size: 11px; line-height: 16px; border-radius: 0.3125rem; }
+  /* A value cut in the middle, where its space is fixed (a topology card): the start gives way, the end stays. */
+  .px-mid { display: flex; min-width: 0; white-space: nowrap; }
+  .px-mid > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .px-mid > :last-child { flex: none; }
 
   .px-node { position: relative; width: 100%; height: 62px; text-align: left; border-radius: var(--radius-control); border-width: 1px; padding: 0.5rem 0.75rem; display: flex; flex-direction: column; justify-content: center; cursor: pointer;
     transition-property: background-color, border-color, opacity; transition-duration: 150ms; transition-timing-function: var(--ease-out-strong); }
@@ -435,7 +444,7 @@ main { scrollbar-gutter: stable; }
 .px-alert svg { width: 14px; height: 14px; }
 /* As a bar across the top of a page: no wider than a line of text reads comfortably, with a close button. */
 .px-alert-bar { max-width: 560px; align-items: center; }
-.px-alert-x { flex-shrink: 0; display: grid; place-items: center; width: 22px; height: 22px; margin: -3px -5px -3px 4px; border-radius: 7px; color: inherit; opacity: .7; cursor: pointer; transition: opacity 150ms ease, background-color 150ms ease; }
+.px-alert-x { flex-shrink: 0; display: grid; place-items: center; width: 24px; height: 24px; margin: -4px -6px -4px 4px; border-radius: 8px; color: inherit; opacity: .7; cursor: pointer; transition: opacity 150ms ease, background-color 150ms ease; }
 .px-alert-x svg { width: 12px; height: 12px; }
 @media (hover: hover) and (pointer: fine) { .px-alert-x:hover { opacity: 1; background: color-mix(in srgb, var(--px-crimson) 14%, transparent); } }
 
@@ -499,12 +508,19 @@ main { scrollbar-gutter: stable; }
 .px-ov-card { display: flex; align-items: flex-start; gap: 12px; padding: 16px 18px; width: 100%; }
 .px-ov-card-link { cursor: pointer; }
 @media (hover: hover) and (pointer: fine) { .px-ov-card-link:hover { background: var(--px-elevated); } .px-ov-card-link:hover .px-ov-glyph-plain { color: var(--px-ink); } }
-.px-ov-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px 12px; }
-.px-ov-row { display: flex; align-items: center; gap: 14px; padding: 11px 18px; }
+
+.px-ov-row { display: flex; align-items: center; gap: 14px; padding: 11px 16px; }
 .px-ov-row:last-child { padding-bottom: 16px; }
 /* A listener's state sits in a column of its own, the same place on every row; its address ends the row. */
 .px-ov-status { flex: 0 0 96px; }
-.px-ov-addr { flex: 0 1 168px; min-width: 0; text-align: right; }
+.px-ov-addr { flex: 0 1 auto; min-width: 0; text-align: right; overflow-wrap: anywhere; }
+.px-ov-row > div.flex-1 { min-width: 88px; }
+.px-ov-list { container-type: inline-size; }
+@container (max-width: 440px) {
+  .px-ov-list .px-ov-row { flex-wrap: wrap; row-gap: 2px; }
+  .px-ov-list .px-ov-status { order: 2; flex: 0 0 auto; }
+  .px-ov-list .px-ov-addr { order: 3; flex: 1 0 100%; text-align: left; padding-left: 46px; }
+}
 /* (on a phone there is no room for a middle column: the state ends the row, and the name keeps a minimum) */
 @media (max-width: 639px) { .px-ov-status { order: 2; flex: 0 0 auto; } .px-ov-addr { flex: 0 1 auto; } .px-ov-row > div.flex-1 { min-width: 86px; } }
 .px-ov-dot { flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--px-wg); }
@@ -667,8 +683,7 @@ main { scrollbar-gutter: stable; }
 
 /* Settings as a modal: dimmed page behind, the box in the middle; on a phone it fills the screen and its
    sections become one scrolling row across the top. */
-.px-settings-overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 28px; background: rgb(0 0 0 / .55); animation: px-fade-in 160ms ease both; }
-.light .px-settings-overlay { background: rgb(20 21 24 / .32); }
+.px-settings-overlay { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 28px; background: var(--px-scrim); animation: px-fade-in 160ms ease both; }
 .px-settings-wrap { display: grid; place-items: center; width: 100%; height: 100%; min-height: 0; pointer-events: none; }
 .px-settings-wrap > .px-settings { pointer-events: auto; animation: px-pop-in 220ms var(--ease-out-strong) both; }
 .px-settings-group { display: flex; flex-direction: column; margin-bottom: 14px; }
@@ -676,7 +691,7 @@ main { scrollbar-gutter: stable; }
 .px-settings-nav { gap: 0; }
 .px-settings-group-label { font-size: 12px; font-weight: 550; color: var(--px-muted); padding: 0 10px 6px; }
 .px-settings-title { font-family: var(--font-display); font-size: 20px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.2; color: var(--px-ink); margin: 0 0 20px; }
-.px-settings-x { position: absolute; top: 14px; right: 14px; z-index: 2; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 9px; color: var(--px-muted); cursor: pointer; }
+.px-settings-x { position: absolute; top: 14px; right: 14px; z-index: 2; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 8px; color: var(--px-muted); cursor: pointer; }
 @media (hover: hover) and (pointer: fine) { .px-settings-x:hover { background: var(--px-hover); color: var(--px-ink); } }
 @keyframes px-fade-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes px-pop-in { from { opacity: 0; transform: translateY(6px) scale(.985); } to { opacity: 1; transform: none; } }
@@ -782,7 +797,7 @@ nav.px-rail.px-rail-drag .px-rail-label .px-ch { transition: none; }
 .px-exit, .px-exit * { pointer-events: none !important; }
 .px-settings-overlay.px-exit { animation: px-fade-out 130ms ease both !important; }
 .px-settings-overlay.px-exit .px-settings { animation: px-pop-out 130ms var(--ease-out-strong) both !important; }
-.px-pop.px-exit { animation: px-fade-out 110ms ease both !important; }
+.px-pop.px-exit, .px-pop-scrim.px-exit, .px-toast-row.px-exit { animation: px-fade-out 110ms ease both !important; }
 .px-insp.px-exit { animation: px-fade-out 160ms ease both !important; }
 .px-insp.px-exit .px-insp-card { animation: px-sheet-out 180ms var(--ease-out-strong) both !important; }
 @media (min-width: 1024px) {
@@ -807,13 +822,13 @@ nav.px-rail.px-rail-drag .px-rail-label .px-ch { transition: none; }
 
 /* Dropping a tab on a pane's edge: the pane's content (under its tabs) moves over to make room and the empty half is where the
    new pane will be (no coloured box over the content). Dropping in the middle only dims the pane. */
-.px-pane-body > main { transition: margin 160ms var(--ease-out-strong); }
-.px-pane-room-l > .px-pane-body > main { margin-left: 50%; } .px-pane-room-r > .px-pane-body > main { margin-right: 50%; }
+.px-pane-body > .px-pane-row { transition: margin 160ms var(--ease-out-strong); }
+.px-pane-room-l > .px-pane-body > .px-pane-row { margin-left: 50%; } .px-pane-room-r > .px-pane-body > .px-pane-row { margin-right: 50%; }
 .px-pane-body::before, .px-pane-body::after { content: ''; flex: 0 0 0%; transition: flex-basis 160ms var(--ease-out-strong); }
 .px-pane-room-t > .px-pane-body::before, .px-pane-room-b > .px-pane-body::after { flex-basis: 50%; }
 .px-drop-slot { background: var(--px-rail); box-shadow: inset 0 0 0 1px var(--px-border-strong); border-radius: 8px; animation: px-fade-in 160ms ease both; }
 .px-drop-slot-over { background: color-mix(in srgb, var(--px-rail) 72%, transparent); }
-@media (prefers-reduced-motion: reduce) { .px-pane-body > main, .px-pane-body::before, .px-pane-body::after { transition: none; } .px-drop-slot { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .px-pane-body > .px-pane-row, .px-pane-body::before, .px-pane-body::after { transition: none; } .px-drop-slot { animation: none; } }
 /* a divider that has keyboard focus shows it */
 [role="separator"]:focus-visible { outline: 2px solid var(--px-ink-2); outline-offset: -1px; }
 
@@ -865,3 +880,46 @@ nav.px-rail.px-rail-drag .px-rail-label .px-ch { transition: none; }
 .px-tie:hover rect:not(.px-tie-hit) { opacity: 1; fill: var(--px-ink); }
 /* the wires a line being drawn would tie */
 .px-wires path.px-tie-pick { stroke: var(--px-ink); opacity: 1; }
+
+/* Overlays share one set of parts.
+   - The backdrop colour behind a dialog, sheet or the settings window (lighter in the light theme).
+   - .px-pop: a popover or menu. The panel's edge plus the raised shadow, and it pops in as it fades out.
+   - .px-menu-item: a row in a menu.
+   - .px-close: the close button on a dialog, sheet, popover or the phone menu (bigger for a finger). */
+:root { --px-scrim: rgb(0 0 0 / .55); }
+.light { --px-scrim: rgb(20 21 24 / .32); }
+@layer components {
+  .px-scrim-bg { background: var(--px-scrim); }
+  .px-pop { box-shadow: var(--shadow-px-raised); animation: px-pop-in 140ms var(--ease-out-strong) both; }
+  .px-pop-scrim { animation: px-fade-in 140ms ease both; }
+  .px-menu-item { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: 8px; font-size: 12px; line-height: 1.4; color: var(--px-ink); text-align: left; cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }
+  .px-menu-item:hover { background: var(--px-hover); }
+  .px-menu-item:disabled { opacity: .4; cursor: not-allowed; }
+  .px-menu-item-danger { color: var(--px-crimson); }
+  .px-menu-item-danger:hover { background: var(--px-crimson-soft); }
+  .px-close { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 32px; height: 32px; border-radius: 8px; color: var(--px-muted); cursor: pointer; transition: color 120ms ease, background-color 120ms ease; }
+  .px-close:hover { color: var(--px-ink); background: var(--px-hover); }
+  .px-close-sm { width: 24px; height: 24px; }
+  @media (pointer: coarse) { .px-close { width: 40px; height: 40px; } .px-close-sm { width: 32px; height: 32px; } }
+}
+/* the phone inspector's backdrop fades in too (on a wide screen it slides in as a column instead) */
+@media (max-width: 1023px) { .px-insp:not(.px-exit) { animation: px-fade-in 160ms ease both; } }
+@media (prefers-reduced-motion: reduce) { .px-pop, .px-pop-scrim { animation: none; } }
+
+/* The inspector inside a pane. The pane's page and the inspector sit in one row, sized by the pane (not the window,
+   since a split pane can be narrow on a wide screen).
+   - Wide pane: a column on the pane's right; the page makes room as it widens, like a split.
+   - Narrow pane (640px or less): it slides over the pane's right side, so the page keeps its full width under it. */
+.px-pane-row { position: relative; flex: 1; min-height: 0; display: flex; container: pane / inline-size; }
+.px-insp.px-insp-pane { flex: none; width: 20rem; display: flex; flex-direction: column; padding: 0 6px 6px 0; overflow: hidden; animation: px-insp-in 300ms var(--ease-out-strong) both; }
+.px-insp-pane .px-insp-card { min-width: calc(20rem - 6px); animation: none; }
+.px-insp.px-insp-pane.px-exit { animation: px-insp-out 200ms var(--ease-out-strong) both !important; }
+.px-insp.px-insp-pane.px-exit .px-insp-card { animation: none !important; }
+@container pane (max-width: 640px) {
+  .px-insp.px-insp-pane { position: absolute; z-index: 6; top: 0; right: 0; bottom: 0; width: min(20rem, calc(100% - 36px)); padding: 0 6px 6px 0; animation: px-insp-slide 240ms var(--ease-out-strong) both; }
+  .px-insp-pane .px-insp-card { min-width: 0; box-shadow: var(--shadow-px-overlay); }
+  .px-insp.px-insp-pane.px-exit { animation: px-insp-slide-out 160ms ease both !important; }
+}
+@keyframes px-insp-slide { from { transform: translateX(28px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes px-insp-slide-out { from { transform: none; opacity: 1; } to { transform: translateX(28px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .px-insp.px-insp-pane { animation: none; } }

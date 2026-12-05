@@ -65,17 +65,6 @@ pub fn StatusPill(label: String, tone: Status) -> Element {
 }
 
 #[component]
-pub fn MetricCard(label: &'static str, value: String, sub: String) -> Element {
-    rsx! {
-        div { class: "px-panel p-3.5",
-            div { class: "px-label", "{label}" }
-            div { class: "text-xl font-semibold mt-1 px-figure text-px-ink", "{value}" }
-            div { class: "text-xs text-px-ink-2 mt-0.5 truncate", "{sub}" }
-        }
-    }
-}
-
-#[component]
 pub fn FilterChip(label: &'static str, active: bool, onclick: EventHandler<MouseEvent>) -> Element {
     // like the sidebar's buttons: only the current one has a background
     let cls = if active {
@@ -462,6 +451,14 @@ pub fn EmptyState(
     }
 }
 
+/// A line saying something is still on its way, the same size and place on every page.
+#[component]
+pub fn Loading(text: String) -> Element {
+    rsx! {
+        div { class: "text-xs text-px-muted py-6", role: "status", "{text}" }
+    }
+}
+
 #[component]
 pub fn ModalShell(
     title: String,
@@ -472,7 +469,7 @@ pub fn ModalShell(
 ) -> Element {
     rsx! {
         div {
-            class: "fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/60 backdrop-blur-[2px] px-scrim",
+            class: "fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 px-scrim-bg px-scrim",
             role: "dialog",
             "aria-modal": "true",
             onclick: move |_| on_close.call(()),
@@ -492,7 +489,7 @@ pub fn ModalShell(
                     button {
                         r#type: "button",
                         "aria-label": "Close dialog",
-                        class: "px-icon-btn min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0",
+                        class: "px-close",
                         onclick: move |_| on_close.call(()),
                         IconClose {}
                     }
@@ -597,12 +594,6 @@ pub fn SectionLabel(#[props(default)] large: bool, children: Element) -> Element
     rsx! { div { class: "{cls}", {children} } }
 }
 
-/// The standard surface: background, border, panel radius.
-#[component]
-pub fn Panel(#[props(default)] class: String, children: Element) -> Element {
-    rsx! { div { class: "px-panel {class}", {children} } }
-}
-
 /// What something is (GUI, everyone, direct, WG, network): a grey pill.
 #[component]
 pub fn Tag(children: Element) -> Element {
@@ -615,18 +606,6 @@ pub fn ValueChip(children: Element) -> Element {
     rsx! { span { class: "px-value", {children} } }
 }
 
-/// Label on the left, value on the right.
-#[component]
-pub fn KeyValue(label: String, children: Element) -> Element {
-    rsx! { div { class: "px-kv", span { class: "text-px-muted", "{label}" } span { class: "text-px-ink", {children} } } }
-}
-
-/// The right-hand inspector column.
-#[component]
-pub fn InspectorPanel(children: Element) -> Element {
-    rsx! { aside { class: "px-inspector", {children} } }
-}
-
 /// A button that reads as a link.
 #[component]
 pub fn TextButton(
@@ -636,12 +615,6 @@ pub fn TextButton(
 ) -> Element {
     let cls = if quiet { "px-link-quiet" } else { "px-link" };
     rsx! { button { r#type: "button", class: "{cls}", onclick: move |e| onclick.call(e), "{label}" } }
-}
-
-/// A square icon-only button (close, dismiss).
-#[component]
-pub fn IconButton(label: String, onclick: EventHandler<MouseEvent>, children: Element) -> Element {
-    rsx! { button { r#type: "button", class: "px-icon-btn", "aria-label": "{label}", onclick: move |e| onclick.call(e), {children} } }
 }
 
 /// "1 node", "2 nodes": a count with the right word form.
@@ -684,6 +657,22 @@ pub fn RailText(text: String) -> Element {
     rsx! {
         for (i, c) in text.chars().enumerate() {
             span { key: "{i}", class: "px-ch", style: "--i: {i}; --n: {n};", "{c}" }
+        }
+    }
+}
+
+/// A value (an address, a CIDR) cut in the middle when its space is fixed, so the end, which is usually the part that
+/// tells two values apart, stays. The whole value shows on hover.
+#[component]
+pub fn MidClip(text: String, #[props(default)] class: String) -> Element {
+    let chars: Vec<char> = text.chars().collect();
+    let keep = 12.min(chars.len());
+    let head: String = chars[..chars.len() - keep].iter().collect();
+    let tail: String = chars[chars.len() - keep..].iter().collect();
+    rsx! {
+        div { class: "px-mid {class}", title: "{text}",
+            span { "{head}" }
+            span { "{tail}" }
         }
     }
 }

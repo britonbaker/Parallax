@@ -110,7 +110,7 @@ fn OvRow(
             Glyph { d }
             div { class: "min-w-0 flex-1",
                 div { class: "text-xs text-px-ink truncate", "{title}" }
-                div { class: if mono { "text-xs text-px-muted tabular-mono truncate" } else { "text-xs text-px-muted truncate" }, "{sub}" }
+                div { class: if mono { "text-xs text-px-muted tabular-mono break-all" } else { "text-xs text-px-muted break-words" }, "{sub}" }
             }
             {children}
         }
@@ -270,10 +270,10 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
             }
 
             div { class: "grid grid-cols-1 lg:grid-cols-2 gap-3.5 items-start",
-                div { class: "px-panel overflow-hidden",
-                    div { class: "px-ov-head",
+                div { class: "px-panel px-ov-list overflow-hidden",
+                    div { class: "px-panel-head",
                         h2 { class: "px-label-lg", "Listeners" }
-                        span { class: if up == total { "px-status px-status-ok" } else { "px-status px-status-off" },
+                        span { class: if total > 0 && up == total { "px-status px-status-ok" } else { "px-status px-status-off" },
                             "{up} of {total} up"
                         }
                     }
@@ -299,7 +299,7 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
                                             "{word}"
                                         }
                                     }
-                                    span { class: "px-ov-addr text-xs tabular-mono text-px-ink truncate", "{l.address}" }
+                                    span { class: "px-ov-addr text-xs tabular-mono text-px-ink", "{l.address}" }
                                 }
                             }
                         }
@@ -307,7 +307,7 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
                 }
 
                 div { class: "px-panel overflow-hidden",
-                    div { class: "px-ov-head",
+                    div { class: "px-panel-head",
                         h2 { class: "px-label-lg", "Logging & Backups" }
                         button {
                             r#type: "button",

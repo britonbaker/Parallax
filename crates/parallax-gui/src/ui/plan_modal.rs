@@ -167,7 +167,7 @@ pub fn PlanApplyModal(
                     }
                 }
                 if plan.config_diff.trim().is_empty() {
-                    div { class: "p-3 rounded-lg bg-px-canvas border border-px-border text-xs text-px-muted",
+                    div { class: "px-well text-xs text-px-muted",
                         "No configuration changes."
                     }
                 } else {
@@ -196,9 +196,9 @@ pub fn PlanApplyModal(
                             for art in changed_artifacts {
                                 div {
                                     key: "{art.path}",
-                                    class: "rounded-lg border border-px-border bg-px-canvas p-2.5 space-y-1.5",
+                                    class: "px-well space-y-1.5",
                                     div { class: "flex items-center justify-between gap-2 text-xs",
-                                        span { class: "tabular-mono text-px-ink font-medium truncate", "{art.path}" }
+                                        super::components::MidClip { class: "tabular-mono text-px-ink font-medium", text: art.path.clone() }
                                         StatusPill {
                                             label: art.change.clone(),
                                             tone: match art.change.as_str() {
@@ -228,7 +228,7 @@ pub fn PlanApplyModal(
 #[component]
 fn DiffBlock(diff: String) -> Element {
     rsx! {
-        pre { class: "p-3 rounded-lg bg-px-canvas border border-px-border text-xs tabular-mono overflow-x-auto max-h-64 overflow-y-auto leading-relaxed",
+        pre { class: "px-well text-xs tabular-mono overflow-x-auto max-h-64 overflow-y-auto leading-relaxed",
             for (idx, line) in diff.lines().enumerate() {
                 {
                     let cls = if line.starts_with('+') && !line.starts_with("+++") {

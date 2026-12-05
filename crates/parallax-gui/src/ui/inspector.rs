@@ -1,15 +1,19 @@
 //! On-demand inspector showing "What can this peer reach?" or details for a
 //! selected grant or target.
 //!
-//! Renders as a right-hand slide-over panel on desktop (`>= lg`) and a slide-up
-//! bottom sheet with backdrop dismiss on phones and tablets (`< lg`). Never
-//! auto-opens on initial load.
+//! In a pane it is a column on the pane's right side, or slides over that side when
+//! the pane is narrow (see `.px-insp-pane`). On a phone it is a slide-up bottom
+//! sheet with backdrop dismiss. Never auto-opens on initial load.
 
 use dioxus::prelude::*;
 
 use crate::types::DashboardSnapshot;
 
 use super::icons::IconClose;
+
+/// Provided by a pane: the inspector under it is drawn as part of that pane, not as the phone sheet.
+#[derive(Clone, Copy, Debug)]
+pub struct InspectorInPane;
 
 #[component]
 pub fn InspectorDrawer(
@@ -53,7 +57,7 @@ pub fn InspectorDrawer(
                     div { class: "space-y-1.5",
                         div { class: "px-label", "Rules ({g.rules.len()})" }
                         if g.rules.is_empty() {
-                            div { class: "text-xs text-px-muted", "No rules (grants nothing)." }
+                            div { class: "text-xs text-px-muted", "No rules, so it reaches nothing." }
                         } else {
                             for r in &g.rules {
                                 div { class: "px-value break-words", "{r}" }
@@ -63,7 +67,7 @@ pub fn InspectorDrawer(
                     div { class: "space-y-1.5",
                         div { class: "px-label", "Attached Peers ({g.peers.len()})" }
                         if g.peers.is_empty() {
-                            div { class: "text-xs text-px-muted", "No peer currently attached." }
+                            div { class: "text-xs text-px-muted", "No peer has it yet." }
                         } else {
                             for p in &g.peers {
                                 div { class: "text-xs tabular-mono text-px-ink-2", "• {p}" }
@@ -243,13 +247,13 @@ pub fn InspectorDrawer(
             div { class: "space-y-1.5",
                 div { class: "px-label", "What can this peer reach?" }
                 if p.reaches.is_empty() {
-                    div { class: "text-xs text-px-muted bg-px-canvas border border-px-border rounded-lg p-2.5",
+                    div { class: "px-well text-xs text-px-muted",
                         "Nothing granted (default deny)."
                     }
                 } else {
                     div { class: "space-y-1.5",
                         for r in &p.reaches {
-                            div { class: "bg-px-canvas border border-px-border rounded-lg p-2.5 space-y-0.5",
+                            div { class: "px-well space-y-0.5",
                                 div { class: "flex items-center justify-between gap-1",
                                     span { class: "text-xs font-medium text-px-ink truncate", "{r.label}" }
                                     span { class: "px-tag lowercase shrink-0", "{r.mode}" }
@@ -335,17 +339,36 @@ fn InspectorFrame(
     on_close: EventHandler<()>,
     children: Element,
 ) -> Element {
+    let in_pane = try_use_context::<InspectorInPane>().is_some();
+    let (root_cls, card_cls) = if in_pane {
+        (
+            "px-insp px-insp-pane",
+            "px-insp-card flex-1 rounded-md bg-px-surface border border-px-border flex flex-col overflow-hidden",
+        )
+    } else {
+        (
+            "px-insp fixed inset-0 z-40 flex flex-col justify-end px-scrim-bg",
+            "px-insp-card w-full max-h-[85dvh] rounded-t-2xl bg-px-surface border-t border-px-border shadow-px-overlay flex flex-col overflow-hidden pb-safe",
+        )
+    };
     rsx! {
         div {
-            class: "px-insp fixed inset-0 z-40 flex flex-col justify-end bg-black/60 backdrop-blur-[2px] lg:static lg:inset-auto lg:z-auto lg:flex lg:flex-col lg:justify-start lg:bg-transparent lg:backdrop-blur-none lg:w-80 lg:shrink-0 lg:pr-1.5 lg:pb-1.5",
+            class: "{root_cls}",
             role: "dialog",
             "aria-label": "Inspector: {title}",
-            onclick: move |_| on_close.call(()),
+            // on a phone, a tap on the backdrop closes it; in a pane there is no backdrop
+            onclick: move |_| {
+                if !in_pane {
+                    on_close.call(());
+                }
+            },
             aside {
-                class: "px-insp-card w-full max-h-[85dvh] rounded-t-2xl bg-px-surface border-t border-px-border shadow-2xl flex flex-col overflow-hidden pb-safe lg:max-h-none lg:flex-1 lg:rounded-md lg:border lg:shadow-none lg:pb-0",
+                class: "{card_cls}",
                 onclick: move |e| e.stop_propagation(),
-                div { class: "lg:hidden flex justify-center pt-2.5 pb-0.5 shrink-0",
-                    span { class: "w-9 h-1 rounded-full bg-px-border-strong" }
+                if !in_pane {
+                    div { class: "flex justify-center pt-2.5 pb-0.5 shrink-0",
+                        span { class: "w-9 h-1 rounded-full bg-px-border-strong" }
+                    }
                 }
                 div { class: "px-4 py-3 border-b border-px-border flex items-start justify-between gap-2 shrink-0",
                     if let Some(lead) = lead {
@@ -358,12 +381,12 @@ fn InspectorFrame(
                                 span { class: "shrink-0 {badge_cls}", "{badge_txt}" }
                             }
                         }
-                        div { class: "text-xs text-px-muted tabular-mono truncate mt-0.5", "{subtitle}" }
+                        div { class: "text-xs text-px-muted tabular-mono break-all mt-0.5", "{subtitle}" }
                     }
                     button {
                         r#type: "button",
                         "aria-label": "Close inspector",
-                        class: "min-w-[44px] min-h-[44px] lg:min-w-[32px] lg:min-h-[32px] -mr-2 -mt-1.5 lg:-mr-1 lg:-mt-1 rounded-lg text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center transition cursor-pointer shrink-0",
+                        class: "px-close -mr-1.5 -mt-1",
                         onclick: move |_| on_close.call(()),
                         IconClose {}
                     }

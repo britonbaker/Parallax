@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 
 use crate::types::LogsResponse;
 
-use super::components::{CopyCommand, EmptyState, ResponsiveList};
+use super::components::{CopyCommand, EmptyState, Loading, ResponsiveList};
 use super::figures::FIG_ROUTER;
 use super::icons::IconRefresh;
 
@@ -54,7 +54,7 @@ pub fn LogsPanel(
 
             match logs {
                 None => rsx! {
-                    div { class: "text-xs text-px-muted py-6", "Loading activity logs…" }
+                    Loading { text: "Loading activity…" }
                 },
                 Some(res) => {
                     let logs_table = rsx! {
@@ -78,8 +78,10 @@ pub fn LogsPanel(
                                             }
                                         }
                                         td { class: "px-td tabular-mono text-px-ink-2", "{r.kind}" }
-                                        td { class: "px-td tabular-mono text-px-ink", "{r.target}" }
-                                        td { class: "px-td tabular-mono text-px-muted", "{r.detail}" }
+                                        td { class: "px-td tabular-mono text-px-ink break-all", "{r.target}" }
+                                        td { class: "px-td tabular-mono text-px-muted break-words max-w-[44ch]",
+                                            if r.detail.is_empty() { "—" } else { "{r.detail}" }
+                                        }
                                         td { class: "px-td",
                                             span {
                                                 class: if r.verdict.contains("denied") || r.verdict.contains("refused") {
@@ -130,18 +132,24 @@ pub fn LogsPanel(
 
                     rsx! {
                         if let Some(note) = &res.note {
-                            div { class: "p-3 rounded-lg bg-px-surface border border-px-border text-xs text-px-ink-2", "{note}" }
+                            div { class: "px-well text-xs text-px-ink-2", "{note}" }
                         }
                         div { class: "px-panel overflow-hidden",
                             ResponsiveList {
                                 is_empty: res.records.is_empty(),
                                 empty: Some(rsx! {
-                                    EmptyState {
-                                        title: "No activity yet",
-                                        detail: "Nothing has been recorded. Logging is switched on from the gateway, not from this page. To record every connection, for everyone, run:",
-                                        svg: FIG_ROUTER,
-                                        CopyCommand { cmd: "parallax log level connections" }
-                                        if !peer_filter.is_empty() {
+                                    if peer_filter.is_empty() {
+                                        EmptyState {
+                                            title: "No activity yet",
+                                            detail: "Nothing has been recorded. Logging is switched on from the gateway, not from this page. To record every connection, for everyone, run:",
+                                            svg: FIG_ROUTER,
+                                            CopyCommand { cmd: "parallax log level connections" }
+                                        }
+                                    } else {
+                                        EmptyState {
+                                            title: "No activity for {peer_filter}",
+                                            detail: "Nothing has been recorded for this peer. Its logging may be off, or it hasn't connected since it was switched on.",
+                                            svg: FIG_ROUTER,
                                             button {
                                                 r#type: "button",
                                                 class: "px-empty-btn px-press",

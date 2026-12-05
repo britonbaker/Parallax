@@ -143,6 +143,13 @@ fn sidebar_drag_width(x: f64) -> f64 {
     }
 }
 
+/// The panes whose details panel is open (each pane draws its own), and how a pane opens or closes its own.
+#[derive(Clone, Copy)]
+struct InspectorHost {
+    panes: Signal<Vec<PaneId>>,
+    set: Callback<(PaneId, bool)>,
+}
+
 /// What a pane's own corner buttons do, provided by the shell.
 #[derive(Clone, Copy, Debug)]
 struct PaneCtl {
@@ -268,6 +275,31 @@ pub fn AppShell(
     // The pane whose selection the inspector shows. Hovering another pane makes that pane active, so the
     // inspector can't follow the active pane: crossing a pane on the way to it would hide it.
     let mut inspector_pane = use_signal(|| None::<PaneId>);
+    // The panes with their details panel open. `inspector_open` stays true while any is, so the places that close
+    // "the inspector" (Esc, navigating, signing out) close them all.
+    let insp_panes = use_signal(Vec::<PaneId>::new);
+    let set_pane_inspector = move |pid: PaneId, open: bool| {
+        let mut insp_panes = insp_panes;
+        let mut inspector_open = inspector_open;
+        let mut panes = insp_panes.peek().clone();
+        panes.retain(|p| *p != pid);
+        if open {
+            panes.push(pid);
+        }
+        let any = !panes.is_empty();
+        insp_panes.set(panes);
+        inspector_open.set(any);
+    };
+    use_effect(move || {
+        let mut insp_panes = insp_panes;
+        if !*inspector_open.read() && !insp_panes.peek().is_empty() {
+            insp_panes.set(Vec::new());
+        }
+    });
+    use_context_provider(|| InspectorHost {
+        panes: insp_panes,
+        set: Callback::new(move |(pid, open): (PaneId, bool)| set_pane_inspector(pid, open)),
+    });
     // Settings is a modal over whatever page is showing, not a page of its own
     let mut settings_open = use_signal(|| false);
     #[allow(unused_mut)]
@@ -556,7 +588,8 @@ pub fn AppShell(
     // a click outside), the mark goes too. (Topology keeps its trace: it is useful without the panel.)
     use_effect(move || {
         let mut workspace = workspace;
-        if *inspector_open.read() {
+        let active = workspace.peek().active_pane;
+        if *inspector_open.read() && insp_panes.read().contains(&active) {
             return;
         }
         let stale = {
@@ -829,6 +862,7 @@ pub fn AppShell(
                 let mut menu_esc = tab_menu_pane;
                 let mut ctx_esc = tab_context_menu;
                 let mut insp_esc = inspector_open;
+                let panes_esc = insp_panes;
                 let mut settings_esc = settings_open;
                 let mut zoom_esc = zoomed_pane;
                 let mut zoom_motion_esc = zoom_motion;
@@ -863,7 +897,12 @@ pub fn AppShell(
                             } else if *more_esc.peek() {
                                 more_esc.set(false);
                             } else if *insp_esc.peek() {
-                                insp_esc.set(false);
+                                let active = ws_key.peek().active_pane;
+                                if panes_esc.peek().contains(&active) {
+                                    set_pane_inspector(active, false);
+                                } else {
+                                    insp_esc.set(false);
+                                }
                             } else if zoom_esc.peek().is_some() {
                                 zoom_motion_esc.set(true);
                                 zoom_esc.set(None);
@@ -1285,7 +1324,7 @@ pub fn AppShell(
             div { class: "min-h-[100dvh] bg-px-canvas text-px-ink flex items-center justify-center p-6",
                 div { class: "flex items-center gap-3 text-sm text-px-ink-2",
                     ParallaxMark { size: 28 }
-                    span { "Loading Parallax..." }
+                    span { "Loading Parallax…" }
                 }
             }
         },
@@ -1981,12 +2020,12 @@ pub fn AppShell(
                                             if opened {
                                                 inspector_pane.set(Some(pid));
                                             }
-                                            inspector_open.set(opened);
+                                            set_pane_inspector(pid, opened);
                                         },
                                         on_open_inspector: move |pid| {
                                             workspace.write().focus_pane(pid);
                                             inspector_pane.set(Some(pid));
-                                            inspector_open.set(true);
+                                            set_pane_inspector(pid, true);
                                         },
                                         on_clear_log_filter: move |pid| {
                                             workspace.write().set_log_filter(pid, String::new());
@@ -2127,12 +2166,12 @@ pub fn AppShell(
                                         if opened {
                                             inspector_pane.set(Some(pid));
                                         }
-                                        inspector_open.set(opened);
+                                        set_pane_inspector(pid, opened);
                                     },
                                     on_open_inspector: move |pid| {
                                         workspace.write().focus_pane(pid);
                                         inspector_pane.set(Some(pid));
-                                        inspector_open.set(true);
+                                        set_pane_inspector(pid, true);
                                     },
                                     on_clear_log_filter: move |pid| {
                                         workspace.write().set_log_filter(pid, String::new());
@@ -2148,6 +2187,7 @@ pub fn AppShell(
 
                             if show_drawer {
                                 if let Some(snap) = snap_opt.as_ref() {
+                                    div { class: "md:hidden",
                                     InspectorDrawer {
                                         snap: snap.clone(),
                                         selected_node: active_sel_node,
@@ -2156,6 +2196,7 @@ pub fn AppShell(
                                             inspector_open.set(false);
                                         },
                                         on_jump_logs: move |peer: String| open_peer_logs(Some(peer)),
+                                    }
                                     }
                                 }
                             }
@@ -2633,6 +2674,17 @@ fn PaneLeafView(
     let pane_id = pane.id;
     let active_tab = pane.active().cloned();
     let hover_zone = drag_hover.and_then(|(pid, z)| (pid == pane_id).then_some(z));
+    use_context_provider(|| super::inspector::InspectorInPane);
+    let host = use_context::<InspectorHost>();
+    let _ = inspector_open; // the window's flag; this pane decides below whether the inspector is its own
+    let owns_inspector = host.panes.read().contains(&pane_id);
+    let selection = active_tab
+        .as_ref()
+        .filter(|t| matches!(t.view, NavView::Topology | NavView::Peers))
+        .map(|t| (t.selected_node.clone(), t.selected_peer.clone()))
+        .filter(|(n, p)| n.is_some() || p.is_some());
+    let inspector_here = owns_inspector && selection.is_some();
+    let inspector_snap = if inspector_here { snap.clone() } else { None };
 
     // while a tab is held over one of this pane's edges, the pane's own content moves over to make room there
     let pane_cls = match hover_zone {
@@ -2687,6 +2739,8 @@ fn PaneLeafView(
 
             // Pane content
             div { class: "px-pane-body relative flex-1 min-h-0 flex flex-col overflow-hidden",
+                // the page and, beside it, the inspector when it belongs to this pane
+                div { class: "px-pane-row",
                 main { class: "px-pane-scroll flex-1 min-w-0 p-5 overflow-auto",
                     if !tabbed_mode {
                         if let Some((view, heading)) = page_heading {
@@ -2707,7 +2761,7 @@ fn PaneLeafView(
                             light_mode,
                             sidebar_expanded,
                             sidebar_auto_expand,
-                            inspector_open,
+                            inspector_open: inspector_here,
                             on_open_logs,
                             on_set_peer_filter,
                             on_select_node,
@@ -2719,6 +2773,16 @@ fn PaneLeafView(
                             on_set_sidebar_auto_expand,
                         }
                     }
+                }
+                if let (Some(snap), Some((selected_node, selected_peer))) = (inspector_snap, selection) {
+                    InspectorDrawer {
+                        snap,
+                        selected_node,
+                        selected_peer,
+                        on_close: move |_| host.set.call((pane_id, false)),
+                        on_jump_logs: move |peer: String| on_open_logs.call(Some(peer)),
+                    }
+                }
                 }
 
                 // Drag-and-drop split placement overlay (Zed / VS Code style)
@@ -2853,7 +2917,7 @@ fn PaneViewBody(
 ) -> Element {
     let Some(snap) = snap else {
         return rsx! {
-            div { class: "text-sm text-px-ink-2 py-8", "Waiting for gateway snapshot…" }
+            super::components::Loading { text: "Waiting for the gateway…" }
         };
     };
 
@@ -2864,6 +2928,20 @@ fn PaneViewBody(
                 on_open_logs: move |_| on_open_logs.call(None),
             }
         },
+        NavView::Topology if snap.topology.peers.is_empty() && snap.topology.targets.is_empty() => {
+            rsx! {
+                div { class: "px-page",
+                    div { class: "px-panel",
+                        super::components::EmptyState {
+                            title: "Nothing to map yet",
+                            detail: "The map shows each peer, its grants and what they reach. Add a peer on the gateway to start it:",
+                            svg: super::figures::FIG_DEVICE,
+                            super::components::CopyCommand { cmd: "parallax peer add <name>" }
+                        }
+                    }
+                }
+            }
+        }
         NavView::Topology => rsx! {
             TopologyPanel {
                 topology: snap.topology.clone(),
@@ -2951,13 +3029,13 @@ fn NotificationPopover(
     rsx! {
         // Backdrop (translucent sheet backdrop on mobile, invisible click-away on desktop)
         div {
-            class: "fixed inset-0 z-40 bg-black/50 sm:bg-transparent",
+            class: "px-pop-scrim px-scrim-bg sm:bg-transparent fixed inset-0 z-40",
             onclick: move |_| on_close.call(()),
         }
         div {
             role: "dialog",
             "aria-label": "Notifications",
-            class: "px-pop fixed inset-x-0 bottom-0 z-50 {pos} sm:w-96 max-h-[80dvh] sm:max-h-[480px] rounded-t-2xl sm:rounded-xl bg-px-surface border-t sm:border border-px-border shadow-2xl flex flex-col overflow-hidden pb-safe sm:pb-0",
+            class: "px-pop fixed inset-x-0 bottom-0 z-50 {pos} sm:w-96 max-h-[80dvh] sm:max-h-[480px] rounded-t-2xl sm:rounded-xl bg-px-surface border-t sm:border-t-0 border-px-border flex flex-col overflow-hidden pb-safe sm:pb-0",
             onclick: move |e| e.stop_propagation(),
             div { class: "sm:hidden flex justify-center pt-2.5 pb-0.5 shrink-0",
                 span { class: "w-9 h-1 rounded-full bg-px-border-strong" }
@@ -2978,7 +3056,7 @@ fn NotificationPopover(
                 button {
                     r#type: "button",
                     "aria-label": "Close notifications",
-                    class: "min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 -mr-1.5 sm:mr-0 p-1.5 sm:p-1 rounded-md text-px-muted hover:text-px-ink hover:bg-px-hover flex items-center justify-center cursor-pointer",
+                    class: "px-close -mr-1.5",
                     onclick: move |_| on_close.call(()),
                     IconClose {}
                 }
@@ -3027,7 +3105,7 @@ fn NotificationPopover(
                                             button {
                                                 r#type: "button",
                                                 "aria-label": "Dismiss error",
-                                                class: "text-px-muted hover:text-px-ink cursor-pointer shrink-0",
+                                                class: "px-close px-close-sm -mr-1 -mt-0.5",
                                                 onclick: move |_| on_dismiss_error.call(()),
                                                 IconClose {}
                                             }
@@ -3129,7 +3207,7 @@ fn MobileNavDrawer(
                         button {
                             r#type: "button",
                             "aria-label": "Close navigation menu",
-                            class: "min-w-[44px] min-h-[44px] -mr-2 rounded-lg text-px-muted hover:text-px-ink hover:bg-px-hover inline-flex items-center justify-center cursor-pointer",
+                            class: "px-close -mr-1.5",
                             onclick: move |_| on_close.call(()),
                             IconClose {}
                         }
@@ -3411,9 +3489,9 @@ fn SidebarLayoutsAutocomplete(
 
     // fixed to the viewport beside the button: the sidebar clips anything drawn inside it
     let pop_cls = if expanded {
-        "fixed left-56 bottom-[178px] ml-2 z-40 w-64 px-panel px-pop shadow-2xl overflow-hidden"
+        "fixed left-56 bottom-[178px] ml-2 z-40 w-64 px-panel px-pop overflow-hidden"
     } else {
-        "fixed left-14 bottom-[178px] ml-2 z-40 w-64 px-panel px-pop shadow-2xl overflow-hidden"
+        "fixed left-14 bottom-[178px] ml-2 z-40 w-64 px-panel px-pop overflow-hidden"
     };
     rsx! {
         RailButton {
@@ -3493,19 +3571,19 @@ fn TabContextMenuPopover(
             role: "menu",
             "aria-label": "{tab_title} tab actions",
             style: "{pos_style}",
-            class: "fixed z-50 w-52 px-panel px-pop shadow-2xl p-1.5 space-y-0.5 select-none",
+            class: "fixed z-50 w-52 px-panel px-pop p-1.5 space-y-0.5 select-none",
             onclick: move |ev: MouseEvent| ev.stop_propagation(),
             button {
                 r#type: "button",
                 role: "menuitem",
-                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink hover:bg-px-hover flex items-center justify-between gap-2 transition cursor-pointer",
+                class: "px-menu-item",
                 onclick: move |_| on_duplicate.call(()),
                 span { "Duplicate tab" }
             }
             button {
                 r#type: "button",
                 role: "menuitem",
-                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink hover:bg-px-hover flex items-center justify-between gap-2 transition cursor-pointer",
+                class: "px-menu-item",
                 onclick: move |_| on_split_right.call(()),
                 span { "Open beside" }
                 span { class: "text-px-muted scale-90 flex", IconSplitHorizontal {} }
@@ -3513,7 +3591,7 @@ fn TabContextMenuPopover(
             button {
                 r#type: "button",
                 role: "menuitem",
-                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink hover:bg-px-hover flex items-center justify-between gap-2 transition cursor-pointer",
+                class: "px-menu-item",
                 onclick: move |_| on_split_down.call(()),
                 span { "Open below" }
                 span { class: "text-px-muted scale-90 flex", IconSplitVertical {} }
@@ -3522,7 +3600,7 @@ fn TabContextMenuPopover(
             button {
                 r#type: "button",
                 role: "menuitem",
-                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink hover:bg-px-hover flex items-center justify-between gap-2 transition cursor-pointer",
+                class: "px-menu-item",
                 onclick: move |_| on_close_tab.call(()),
                 span { "Close tab" }
             }
@@ -3530,7 +3608,7 @@ fn TabContextMenuPopover(
                 r#type: "button",
                 role: "menuitem",
                 disabled: !has_other_tabs,
-                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink hover:bg-px-hover disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-between gap-2 transition cursor-pointer",
+                class: "px-menu-item",
                 onclick: move |_| on_close_others.call(()),
                 span { "Close other tabs" }
             }
@@ -3538,7 +3616,7 @@ fn TabContextMenuPopover(
                 r#type: "button",
                 role: "menuitem",
                 disabled: !has_tabs_right,
-                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink hover:bg-px-hover disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-between gap-2 transition cursor-pointer",
+                class: "px-menu-item",
                 onclick: move |_| on_close_right.call(()),
                 span { "Close tabs to the right" }
             }
@@ -3546,7 +3624,7 @@ fn TabContextMenuPopover(
             button {
                 r#type: "button",
                 role: "menuitem",
-                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-crimson hover:bg-px-crimson-soft flex items-center justify-between gap-2 transition cursor-pointer",
+                class: "px-menu-item px-menu-item-danger",
                 onclick: move |_| on_close_group.call(()),
                 span { "Close group" }
             }
@@ -3905,11 +3983,11 @@ fn PaneTabStrip(
                         },
                     }
                     div {
-                        class: "absolute right-0 top-full mt-1 z-30 w-52 px-panel px-pop shadow-2xl p-1.5 space-y-0.5",
+                        class: "absolute right-0 top-full mt-1 z-30 w-52 px-panel px-pop p-1.5 space-y-0.5",
                         onclick: move |ev: MouseEvent| ev.stop_propagation(),
                         button {
                             r#type: "button",
-                            class: "w-full px-2.5 py-1.5 rounded-lg text-xs font-medium text-px-ink hover:bg-px-hover flex items-center gap-2 transition cursor-pointer",
+                            class: "px-menu-item justify-start font-medium",
                             onclick: move |_| on_open_tab_in_pane.call((pane_id, active_view)),
                             IconPlus {}
                             span { class: "truncate", "Duplicate this tab" }
@@ -3919,7 +3997,7 @@ fn PaneTabStrip(
                             button {
                                 key: "newtab-{item.path()}",
                                 r#type: "button",
-                                class: "w-full px-2.5 py-1.5 rounded-lg text-xs text-px-ink-2 hover:text-px-ink hover:bg-px-hover flex items-center gap-2 transition cursor-pointer",
+                                class: "px-menu-item justify-start text-px-ink-2 hover:text-px-ink",
                                 onclick: move |_| on_open_tab_in_pane.call((pane_id, item)),
                                 span { class: "text-px-muted scale-90 flex", {nav_icon(item)} }
                                 span { class: "truncate", "{item.title()}" }

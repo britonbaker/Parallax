@@ -212,7 +212,7 @@ pub fn TopologyPanel(
             // Mobile Tap-to-Trace segmented topology (< md)
             div { class: "md:hidden space-y-3", onclick: move |e| e.stop_propagation(),
                 div {
-                    class: "grid grid-cols-3 gap-1 p-1 rounded-xl bg-px-surface border border-px-border",
+                    class: "px-seg grid grid-cols-3",
                     role: "tablist",
                     "aria-label": "Topology stages",
                     button {
@@ -220,9 +220,9 @@ pub fn TopologyPanel(
                         role: "tab",
                         "aria-selected": if stage == MobileStage::Peers { "true" } else { "false" },
                         class: if stage == MobileStage::Peers {
-                            "min-h-[44px] rounded-lg bg-px-hover border border-px-border-strong text-xs font-semibold text-px-ink px-2 transition cursor-pointer"
+                            "px-seg-on min-h-[40px] text-xs font-semibold px-2"
                         } else {
-                            "min-h-[44px] rounded-lg border border-transparent text-xs font-medium text-px-ink-2 hover:text-px-ink px-2 transition cursor-pointer"
+                            "min-h-[40px] text-xs font-medium px-2"
                         },
                         onclick: move |_| mobile_stage.set(MobileStage::Peers),
                         if let Some(n) = traced_peers_count {
@@ -236,9 +236,9 @@ pub fn TopologyPanel(
                         role: "tab",
                         "aria-selected": if stage == MobileStage::Grants { "true" } else { "false" },
                         class: if stage == MobileStage::Grants {
-                            "min-h-[44px] rounded-lg bg-px-hover border border-px-border-strong text-xs font-semibold text-px-ink px-2 transition cursor-pointer"
+                            "px-seg-on min-h-[40px] text-xs font-semibold px-2"
                         } else {
-                            "min-h-[44px] rounded-lg border border-transparent text-xs font-medium text-px-ink-2 hover:text-px-ink px-2 transition cursor-pointer"
+                            "min-h-[40px] text-xs font-medium px-2"
                         },
                         onclick: move |_| mobile_stage.set(MobileStage::Grants),
                         if let Some(n) = traced_grants_count {
@@ -252,9 +252,9 @@ pub fn TopologyPanel(
                         role: "tab",
                         "aria-selected": if stage == MobileStage::Targets { "true" } else { "false" },
                         class: if stage == MobileStage::Targets {
-                            "min-h-[44px] rounded-lg bg-px-hover border border-px-border-strong text-xs font-semibold text-px-ink px-2 transition cursor-pointer"
+                            "px-seg-on min-h-[40px] text-xs font-semibold px-2"
                         } else {
-                            "min-h-[44px] rounded-lg border border-transparent text-xs font-medium text-px-ink-2 hover:text-px-ink px-2 transition cursor-pointer"
+                            "min-h-[40px] text-xs font-medium px-2"
                         },
                         onclick: move |_| mobile_stage.set(MobileStage::Targets),
                         if let Some(n) = traced_targets_count {
@@ -277,9 +277,9 @@ pub fn TopologyPanel(
                                     let card_cls = if is_sel {
                                         "border-px-crimson bg-px-crimson-soft"
                                     } else if is_linked {
-                                        "border-px-crimson-ring bg-px-surface"
+                                        "border-px-crimson-ring bg-px-elevated"
                                     } else {
-                                        "border-px-border bg-px-surface hover:bg-px-hover"
+                                        "border-px-border bg-px-elevated hover:border-px-border-strong"
                                     };
                                     let opacity = if is_dim { "opacity-45" } else { "opacity-100" };
                                     let badge_txt = if p.transport == "tailscale" { "TS" } else { "WG" };
@@ -288,7 +288,7 @@ pub fn TopologyPanel(
                                         button {
                                             key: "mp-{id}",
                                             r#type: "button",
-                                            class: "w-full min-h-[60px] text-left rounded-xl border px-3.5 py-2.5 transition cursor-pointer flex items-center justify-between gap-3 {card_cls} {opacity}",
+                                            class: "w-full min-h-[60px] text-left rounded-lg border px-3 py-2.5 transition cursor-pointer flex items-center justify-between gap-3 {card_cls} {opacity}",
                                             onclick: move |e| {
                                             e.stop_propagation();
                                             on_select.call(Some(id.clone()));
@@ -301,7 +301,7 @@ pub fn TopologyPanel(
                                                         span { class: "px-status px-status-trace shrink-0", "traced" }
                                                     }
                                                 }
-                                                div { class: "text-xs tabular-mono text-px-muted truncate",
+                                                div { class: "text-xs tabular-mono text-px-muted break-all",
                                                     "{p.subtitle} · "
                                                     {plural(grant_count, "grant", "grants")}
                                                 }
@@ -324,18 +324,18 @@ pub fn TopologyPanel(
                                     let card_cls = if is_sel {
                                         "border-px-crimson bg-px-crimson-soft"
                                     } else if is_linked {
-                                        "border-px-crimson-ring bg-px-surface"
+                                        "border-px-crimson-ring bg-px-elevated"
                                     } else if g.direct {
                                         "border-dashed border-px-amber bg-px-surface hover:bg-px-hover"
                                     } else {
-                                        "border-px-border bg-px-surface hover:bg-px-hover"
+                                        "border-px-border bg-px-elevated hover:border-px-border-strong"
                                     };
                                     let opacity = if is_dim { "opacity-45" } else { "opacity-100" };
                                     rsx! {
                                         button {
                                             key: "mg-{id}",
                                             r#type: "button",
-                                            class: "w-full min-h-[60px] text-left rounded-xl border px-3.5 py-2.5 transition cursor-pointer flex items-center justify-between gap-3 {card_cls} {opacity}",
+                                            class: "w-full min-h-[60px] text-left rounded-lg border px-3 py-2.5 transition cursor-pointer flex items-center justify-between gap-3 {card_cls} {opacity}",
                                             onclick: move |e| {
                                             e.stop_propagation();
                                             on_select.call(Some(id.clone()));
@@ -376,16 +376,16 @@ pub fn TopologyPanel(
                                     let card_cls = if is_sel {
                                         "border-px-crimson bg-px-crimson-soft"
                                     } else if is_linked {
-                                        "border-px-crimson-ring bg-px-surface"
+                                        "border-px-crimson-ring bg-px-elevated"
                                     } else {
-                                        "border-px-border bg-px-surface hover:bg-px-hover"
+                                        "border-px-border bg-px-elevated hover:border-px-border-strong"
                                     };
                                     let opacity = if is_dim { "opacity-45" } else { "opacity-100" };
                                     rsx! {
                                         button {
                                             key: "mt-{id}",
                                             r#type: "button",
-                                            class: "w-full min-h-[60px] text-left rounded-xl border px-3.5 py-2.5 transition cursor-pointer flex items-center justify-between gap-3 {card_cls} {opacity}",
+                                            class: "w-full min-h-[60px] text-left rounded-lg border px-3 py-2.5 transition cursor-pointer flex items-center justify-between gap-3 {card_cls} {opacity}",
                                             onclick: move |e| {
                                             e.stop_propagation();
                                             on_select.call(Some(id.clone()));
@@ -398,7 +398,7 @@ pub fn TopologyPanel(
                                                         span { class: "px-status px-status-trace", "traced" }
                                                     }
                                                 }
-                                                div { class: "text-xs tabular-mono text-px-muted truncate", "{t.subtitle}" }
+                                                super::components::MidClip { class: "text-xs tabular-mono text-px-muted", text: t.subtitle.clone() }
                                             }
                                             span { class: "text-px-muted shrink-0", IconChevronRight {} }
                                         }
@@ -446,7 +446,7 @@ pub fn TopologyPanel(
                                     button {
                                         r#type: "button",
                                         key: "{id}",
-                                        class: "relative w-full h-[62px] text-left rounded-lg border px-3 py-2 transition cursor-pointer flex flex-col justify-center {border} {opacity}",
+                                        class: "px-node {border} {opacity}",
                                         onclick: move |e| {
                                             e.stop_propagation();
                                             on_select.call(Some(id.clone()));
@@ -458,7 +458,7 @@ pub fn TopologyPanel(
                                             }
                                             span { class: "px-tag", "{badge_txt}" }
                                         }
-                                        div { class: "text-[10.5px] text-px-muted tabular-mono truncate mt-0.5", "{p.subtitle}" }
+                                        super::components::MidClip { class: "text-[10.5px] text-px-muted tabular-mono mt-0.5", text: p.subtitle.clone() }
                                         span { class: "absolute -right-1 top-1/2 -translate-y-1/2 w-2 h-2 rounded-full bg-px-surface border-2 border-px-border-strong" }
                                     }
                                 }
@@ -552,7 +552,7 @@ pub fn TopologyPanel(
                                     button {
                                         r#type: "button",
                                         key: "{id}",
-                                        class: "relative w-full h-[62px] text-left rounded-lg border px-3 py-2 transition cursor-pointer flex flex-col justify-center {border} {opacity}",
+                                        class: "px-node {border} {opacity}",
                                         onclick: move |e| {
                                             e.stop_propagation();
                                             on_select.call(Some(id.clone()));
@@ -562,7 +562,7 @@ pub fn TopologyPanel(
                                             span { class: "font-semibold text-xs text-px-ink truncate", "{t.name}" }
                                             span { class: "px-tag", "{t.kind}" }
                                         }
-                                        div { class: "text-[10.5px] text-px-muted tabular-mono truncate mt-0.5", "{t.subtitle}" }
+                                        super::components::MidClip { class: "text-[10.5px] text-px-muted tabular-mono mt-0.5", text: t.subtitle.clone() }
                                     }
                                 }
                             }
