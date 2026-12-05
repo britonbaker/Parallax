@@ -430,7 +430,8 @@ const hide=()=>{clearTimeout(wait);over=null;if(box&&box.classList.contains('on'
 const show=el=>{const tip=el.getAttribute('data-tip');if(!tip){hide();return}
   if(!box){box=document.createElement('div');box.className='px-tipbox';box.setAttribute('role','tooltip');document.body.append(box)}
   over=el;box.textContent=tip;const r=el.getBoundingClientRect();
-  box.style.left=Math.round(r.right+10)+'px';box.style.top=Math.round(r.top+r.height/2)+'px';box.classList.add('on')};
+  const w=box.offsetWidth,x=r.right+10+w>innerWidth-8?r.left-10-w:r.right+10;
+  box.style.left=Math.round(x)+'px';box.style.top=Math.round(r.top+r.height/2)+'px';box.classList.add('on')};
 addEventListener('mouseover',e=>{const el=e.target instanceof Element?e.target.closest('.px-tip[data-tip]'):null;
   if(el===over)return;if(!el){hide();return}
   const warm=(box&&box.classList.contains('on'))||performance.now()-hidAt<400;clearTimeout(wait);

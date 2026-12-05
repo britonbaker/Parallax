@@ -583,6 +583,33 @@ impl WorkspaceState {
     }
 
     /// Make the next pane (or the one before) the active one, wrapping round.
+    /// Whether any pane has a tab showing `view`.
+    pub fn has_view(&self, view: NavView) -> bool {
+        let mut ids = Vec::new();
+        self.root.pane_ids(&mut ids);
+        ids.into_iter().any(|id| {
+            self.root
+                .find_pane(id)
+                .is_some_and(|p| p.tabs.iter().any(|t| t.view == view))
+        })
+    }
+
+    /// Bring forward the first tab showing `view`, in whichever pane holds it. False when none does.
+    pub fn focus_view(&mut self, view: NavView) -> bool {
+        let mut ids = Vec::new();
+        self.root.pane_ids(&mut ids);
+        for id in ids {
+            if let Some(pane) = self.root.find_pane_mut(id) {
+                if let Some(idx) = pane.tabs.iter().position(|t| t.view == view) {
+                    pane.active_tab = idx;
+                    self.active_pane = id;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn focus_next_pane(&mut self, back: bool) {
         let mut ids = Vec::new();
         self.root.pane_ids(&mut ids);

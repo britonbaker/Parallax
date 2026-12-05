@@ -82,8 +82,13 @@ pub struct TabsPref {
     pub reset: Callback<()>,
 }
 
+/// The settings section last looked at, shared by the modal and a Settings pane, so moving Settings into a pane
+/// keeps the section that was open.
+#[derive(Clone, Copy, Debug)]
+pub struct SettingsSection(pub Signal<Section>);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Section {
+pub enum Section {
     Security,
     Sessions,
     Appearance,
@@ -141,8 +146,14 @@ pub fn SettingsPanel(
     /// Closes the modal this sits in; with it comes the close button.
     #[props(default)]
     on_close: Option<EventHandler<()>>,
+    /// Moves the modal's contents into a pane; with it comes the button beside close.
+    #[props(default)]
+    on_dock: Option<EventHandler<()>>,
 ) -> Element {
-    let mut section = use_signal(|| Section::Security);
+    let own_section = use_signal(|| Section::Security);
+    let mut section = try_use_context::<SettingsSection>()
+        .map(|s| s.0)
+        .unwrap_or(own_section);
     let current = *section.read();
     // On a phone the modal is two screens: the list of sections, then the one that was picked. This says which
     // (wider screens show both side by side and ignore it).
@@ -178,6 +189,16 @@ pub fn SettingsPanel(
     rsx! {
         div { class: "px-settings", role: "dialog", "aria-modal": "true", "aria-label": "Settings",
             "data-detail": if in_detail { "true" } else { "false" },
+            if let Some(on_dock) = on_dock {
+                button {
+                    r#type: "button",
+                    "aria-label": "Open settings in a pane",
+                    "data-tip": "Open in a pane",
+                    class: "px-tip px-settings-x px-settings-dock",
+                    onclick: move |_| on_dock.call(()),
+                    super::icons::IconSplitHorizontal {}
+                }
+            }
             if let Some(on_close) = on_close {
                 button {
                     r#type: "button",
