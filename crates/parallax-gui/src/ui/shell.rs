@@ -265,6 +265,9 @@ pub fn AppShell(
     // tabs and splits are on unless turned off in Settings; a single tab just can't be closed
     let mut tabbed_mode = use_signal(|| true);
     let mut inspector_open = use_signal(|| false);
+    // The pane whose selection the inspector shows. Hovering another pane makes that pane active, so the
+    // inspector can't follow the active pane: crossing a pane on the way to it would hide it.
+    let mut inspector_pane = use_signal(|| None::<PaneId>);
     // Settings is a modal over whatever page is showing, not a page of its own
     let mut settings_open = use_signal(|| false);
     #[allow(unused_mut)]
@@ -1330,14 +1333,17 @@ pub fn AppShell(
             let is_notif_open = *notifications_open.read();
             let is_inspector_open = *inspector_open.read();
             let is_settings_open = *settings_open.read();
-            let active_sel_node = active_tab_opt
-                .as_ref()
-                .and_then(|t| t.selected_node.clone());
-            let active_sel_peer = active_tab_opt
-                .as_ref()
-                .and_then(|t| t.selected_peer.clone());
+            let insp_tab = (*inspector_pane.read())
+                .and_then(|p| ws_snap.root.find_pane(p))
+                .and_then(|p| p.active())
+                .cloned()
+                .or_else(|| active_tab_opt.clone());
+            let active_sel_node = insp_tab.as_ref().and_then(|t| t.selected_node.clone());
+            let active_sel_peer = insp_tab.as_ref().and_then(|t| t.selected_peer.clone());
             let show_drawer = is_inspector_open
-                && matches!(view, NavView::Topology | NavView::Peers)
+                && insp_tab
+                    .as_ref()
+                    .is_some_and(|t| matches!(t.view, NavView::Topology | NavView::Peers))
                 && (active_sel_node.is_some() || active_sel_peer.is_some());
 
             let rev_text = snap_opt
@@ -1872,13 +1878,17 @@ pub fn AppShell(
                                         // (an outline, like the icons round him; the dot carries the status colour;
                                         // pages.rs moves his eyes and blinks them)
                                         span { class: "px-bead-icon relative size-7 flex items-center justify-center", "data-bead": "",
-                                            BeadOutline { size: 18 }
+                                            BeadOutline { size: 16 }
                                         }
                                         span { class: "px-bead-dot {status_dot_bg}" }
                                     }
                                     span { class: "px-rail-label min-w-0",
-                                        span { class: "block text-xs text-px-ink-2 whitespace-nowrap leading-4", "{status_word}" }
-                                        span { class: "block text-xs tabular-mono text-px-muted whitespace-nowrap leading-4", "{listen_label}" }
+                                        span { class: "block text-xs text-px-ink-2 whitespace-nowrap leading-4",
+                                            super::components::RailText { text: status_word.to_string() }
+                                        }
+                                        span { class: "block text-xs tabular-mono text-px-muted whitespace-nowrap leading-4",
+                                            super::components::RailText { text: listen_label.to_string() }
+                                        }
                                     }
                                 }
                                 // Notifications (apply errors, validation warnings)
@@ -1968,10 +1978,14 @@ pub fn AppShell(
                                         on_select_node: move |(pid, node_id): (PaneId, Option<String>)| {
                                             let opened = node_id.is_some();
                                             workspace.write().set_selection(pid, node_id);
+                                            if opened {
+                                                inspector_pane.set(Some(pid));
+                                            }
                                             inspector_open.set(opened);
                                         },
                                         on_open_inspector: move |pid| {
                                             workspace.write().focus_pane(pid);
+                                            inspector_pane.set(Some(pid));
                                             inspector_open.set(true);
                                         },
                                         on_clear_log_filter: move |pid| {
@@ -2110,10 +2124,14 @@ pub fn AppShell(
                                     on_select_node: move |(pid, node_id): (PaneId, Option<String>)| {
                                         let opened = node_id.is_some();
                                         workspace.write().set_selection(pid, node_id);
+                                        if opened {
+                                            inspector_pane.set(Some(pid));
+                                        }
                                         inspector_open.set(opened);
                                     },
                                     on_open_inspector: move |pid| {
                                         workspace.write().focus_pane(pid);
+                                        inspector_pane.set(Some(pid));
                                         inspector_open.set(true);
                                     },
                                     on_clear_log_filter: move |pid| {

@@ -756,12 +756,13 @@ main { scrollbar-gutter: stable; }
 @media (max-width: 767px) { .px-settings-overlay .px-settings-link:has(+ .px-settings-wide) { border-bottom-left-radius: 14px; border-bottom-right-radius: 14px; } }
 @media (prefers-reduced-motion: reduce) { .px-settings-overlay .px-settings-nav, .px-settings-overlay .px-settings-body { transition: none !important; } }
 
-/* The collapsed sidebar: its rows stay laid out at the open width under the page, so their labels are faded out
-   (the first letter of each used to show beside the icon). */
-.px-rail-label { transition: opacity 0s linear 0s; }
-/* Hidden only once the page has finished covering them (so closing still wipes them away letter by letter); opening
-   shows them at once and the sliding page uncovers them letter by letter. */
-nav.px-rail.w-14:not(.px-rail-drag) .px-rail-label { opacity: 0; transition-delay: 260ms; }
+/* The collapsed sidebar: its rows stay laid out at the open width under the page, so their labels are hidden.
+   Opening brings the letters in left to right; closing takes them away right to left. Dragging the edge shows them
+   as they are, without the stagger. */
+.px-rail-label .px-ch { transition: opacity 140ms ease; transition-delay: calc(40ms + var(--i) * 16ms); }
+nav.px-rail.w-14:not(.px-rail-drag) .px-rail-label .px-ch { opacity: 0; transition-duration: 90ms; transition-delay: calc((var(--n) - 1 - var(--i)) * 11ms); }
+nav.px-rail.px-rail-drag .px-rail-label .px-ch { transition: none; }
+@media (prefers-reduced-motion: reduce) { .px-rail-label .px-ch { transition: none !important; } }
 
 /* Keyboard focus shows on everything that can take it, not only the main buttons. */
 :where(button, a, [role="tab"], [role="menuitem"], [tabindex="0"]):focus-visible { outline: 2px solid var(--px-ink-2); outline-offset: 2px; }
@@ -841,3 +842,17 @@ nav.px-rail.w-14:not(.px-rail-drag) .px-rail-label { opacity: 0; transition-dela
     .px-pane .px-settings-page { padding: 20px 20px 32px; }
   }
 }
+
+/* Zip ties on the Topology wires (pages.rs): the line being drawn, and the tie that holds the wires it crossed. */
+.px-wires { cursor: crosshair; }
+.px-wires button { cursor: pointer; }
+.px-tie-layer { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
+.px-tie-draw { stroke: var(--px-ink-2); stroke-width: 1.2; stroke-dasharray: 3 3; stroke-linecap: round; opacity: .7; }
+.px-tie-draw.px-fade { transition: opacity 160ms ease; opacity: 0; }
+.px-tie { pointer-events: all; cursor: grab; }
+.px-tie-moving, .px-tie-moving .px-tie { cursor: grabbing; }
+.px-tie .px-tie-hit { fill: transparent; }
+.px-tie rect:not(.px-tie-hit) { fill: var(--px-ink-2); opacity: .8; transition: opacity 120ms ease, fill 120ms ease; }
+.px-tie:hover rect:not(.px-tie-hit) { opacity: 1; fill: var(--px-ink); }
+/* the wires a line being drawn would tie */
+.px-wires path.px-tie-pick { stroke: var(--px-ink); opacity: 1; }

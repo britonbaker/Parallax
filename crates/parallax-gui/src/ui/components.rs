@@ -142,7 +142,9 @@ pub fn RailButton(
                 }
             },
             span { class: "shrink-0 size-[18px] flex items-center justify-center", {children} }
-            span { class: "px-rail-label text-xs font-medium whitespace-nowrap text-left", "{label}" }
+            span { class: "px-rail-label text-xs font-medium whitespace-nowrap text-left",
+                RailText { text: label.to_string() }
+            }
         }
     }
 }
@@ -681,6 +683,18 @@ pub fn CopyCommand(cmd: &'static str) -> Element {
             onclick: copy,
             code { class: "tabular-mono", "{cmd}" }
             span { class: "px-cmd-icon", if *copied.read() { IconCheck {} } else { IconCopy {} } }
+        }
+    }
+}
+
+/// A sidebar label split into letters, so opening the sidebar can bring them in left to right and closing it can take
+/// them away right to left (input.css staggers them by `--i` of `--n`).
+#[component]
+pub fn RailText(text: String) -> Element {
+    let n = text.chars().count();
+    rsx! {
+        for (i, c) in text.chars().enumerate() {
+            span { key: "{i}", class: "px-ch", style: "--i: {i}; --n: {n};", "{c}" }
         }
     }
 }

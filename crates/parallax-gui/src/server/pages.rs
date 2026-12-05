@@ -439,6 +439,101 @@ addEventListener('mouseover',e=>{const el=e.target instanceof Element?e.target.c
 addEventListener('mousedown',hide);addEventListener('scroll',hide,true);addEventListener('blur',hide);
 addEventListener('focusin',e=>{const el=e.target instanceof Element&&e.target.matches(':focus-visible')?e.target.closest('.px-tip[data-tip]'):null;if(el)show(el)});
 addEventListener('focusout',hide)})();
+// Zip ties on the Topology wires: drag a line across two or more wires to tie them. Each tied wire is rerouted
+// through the tie as smooth curves, side by side in the order the line crossed them, so they run as one neat ribbon;
+// it springs into place like a rubber band. Drag a tie to move the bundle, double-click it to let the wires go.
+// Each wire keeps its untied shape in data-d, so the ties hold when the page redraws the wires.
+(()=>{const NS='http://www.w3.org/2000/svg',N=80,GAP=4,still=matchMedia('(prefers-reduced-motion: reduce)');
+const lanes=new WeakMap(),cache=new Map();let probe=null;
+const state=lane=>{let s=lanes.get(lane);
+  if(!s){s={ties:[],layer:null};lanes.set(lane,s)}
+  if(!s.layer||!s.layer.isConnected){s.layer=document.createElementNS(NS,'svg');s.layer.setAttribute('class','px-tie-layer');lane.append(s.layer);s.ties.forEach(t=>t.g=null)}
+  return s};
+// a path as N+1 points evenly along it
+const sample=(d,layer)=>{let pts=cache.get(d);if(pts)return pts;
+  if(!probe||!probe.isConnected){probe=document.createElementNS(NS,'path');probe.setAttribute('visibility','hidden');layer.append(probe)}
+  probe.setAttribute('d',d);const L=probe.getTotalLength();pts=[];
+  for(let i=0;i<=N;i++){const p=probe.getPointAtLength(L*i/N);pts.push({x:p.x,y:p.y})}
+  if(cache.size>600)cache.clear();cache.set(d,pts);return pts};
+// where the line a-b crosses the polyline: the point, and how far along the wire (0..1)
+const cross=(a,b,pts)=>{for(let i=0;i<pts.length-1;i++){const p=pts[i],q=pts[i+1];
+  const r={x:b.x-a.x,y:b.y-a.y},s={x:q.x-p.x,y:q.y-p.y},den=r.x*s.y-r.y*s.x;if(Math.abs(den)<1e-9)continue;
+  const t=((p.x-a.x)*s.y-(p.y-a.y)*s.x)/den,u=((p.x-a.x)*r.y-(p.y-a.y)*r.x)/den;
+  if(t>=0&&t<=1&&u>=0&&u<=1)return{x:p.x+u*s.x,y:p.y+u*s.y,f:(i+u)/N}}return null};
+const unit=(x,y)=>{const l=Math.hypot(x,y)||1;return{x:x/l,y:y/l}};
+// the way the wires run through a tie: square to it, left to right
+const flow=t=>{const r=t.ang*Math.PI/180;let x=-Math.sin(r),y=Math.cos(r);if(x<0||(x===0&&y<0)){x=-x;y=-y}return{x,y}};
+const slot=(t,i)=>{const r=t.ang*Math.PI/180,o=(i-(t.wires.length-1)/2)*GAP;return{x:t.at.x+Math.cos(r)*o,y:t.at.y+Math.sin(r)*o}};
+// a wire's route through its ties: from its own start, through each tie in order, to its own end, in smooth curves
+// that leave and enter each point along the direction the wire runs there
+const route=(pts,stops)=>{const n=pts.length-1;
+  const pass=[{p:pts[0],v:unit(pts[1].x-pts[0].x,pts[1].y-pts[0].y)},...stops,{p:pts[n],v:unit(pts[n].x-pts[n-1].x,pts[n].y-pts[n-1].y)}];
+  let d='M '+pass[0].p.x.toFixed(2)+' '+pass[0].p.y.toFixed(2);
+  for(let i=0;i<pass.length-1;i++){const A=pass[i],B=pass[i+1],k=Math.max(6,Math.hypot(B.p.x-A.p.x,B.p.y-A.p.y)*.42);
+    d+=' C '+(A.p.x+A.v.x*k).toFixed(2)+' '+(A.p.y+A.v.y*k).toFixed(2)+', '+(B.p.x-B.v.x*k).toFixed(2)+' '+(B.p.y-B.v.y*k).toFixed(2)+', '+B.p.x.toFixed(2)+' '+B.p.y.toFixed(2)}
+  return d};
+const apply=lane=>{const s=state(lane),paths=[...lane.querySelectorAll('path[data-d]')],have=new Set(paths.map(p=>p.getAttribute('data-d')));
+  // a tie whose wires the page no longer draws goes away
+  s.ties=s.ties.filter(t=>{t.wires=t.wires.filter(w=>have.has(w.d));if(t.wires.length<2){t.g&&t.g.remove();return false}return true});
+  for(const p of paths){const base=p.getAttribute('data-d'),stops=[];
+    for(const t of s.ties){const i=t.wires.findIndex(w=>w.d===base);if(i>=0)stops.push({f:t.wires[i].f,amp:t.amp,p:slot(t,i),v:flow(t)})}
+    if(!stops.length){if(p.getAttribute('d')!==base)p.setAttribute('d',base);continue}
+    stops.sort((a,b)=>a.f-b.f);const pts=sample(base,s.layer),to=sample(route(pts,stops),s.layer);
+    // springing: part way from the wire's own shape to its tied route (amp 0..1, a little past 1 on the bounce)
+    const amp=stops.reduce((m,x)=>Math.min(m,x.amp),9);
+    const d='M '+pts.map((q,k)=>(q.x+(to[k].x-q.x)*amp).toFixed(2)+' '+(q.y+(to[k].y-q.y)*amp).toFixed(2)).join(' L ');
+    if(p.getAttribute('d')!==d)p.setAttribute('d',d)}
+  // the tie: a strap across the ribbon with a small head at one end, like a cable tie
+  for(const t of s.ties){if(!t.g){t.g=document.createElementNS(NS,'g');t.g.setAttribute('class','px-tie');
+      const hit=document.createElementNS(NS,'rect');hit.setAttribute('class','px-tie-hit');
+      t.g.append(hit,document.createElementNS(NS,'rect'),document.createElementNS(NS,'rect'));s.layer.append(t.g);t.g.__tie=t}
+    const w=(t.wires.length-1)*GAP+6,[hit,strap,head]=t.g.querySelectorAll('rect');
+    const set=(el,x,y,ww,h,rx)=>{el.setAttribute('x',x);el.setAttribute('y',y);el.setAttribute('width',ww);el.setAttribute('height',h);el.setAttribute('rx',rx)};
+    set(hit,(-w/2-6).toFixed(1),-8,(w+12).toFixed(1),16,4);set(strap,(-w/2).toFixed(1),-1.25,w.toFixed(1),2.5,1.25);set(head,(w/2-1).toFixed(1),-2.25,3.5,4.5,1);
+    const k=Math.max(0,Math.min(1,t.amp));
+    t.g.setAttribute('transform','translate('+t.at.x.toFixed(2)+' '+t.at.y.toFixed(2)+') rotate('+t.ang.toFixed(1)+') scale('+k.toFixed(3)+')')}};
+// a spring from where the tie is to where it should be (1 tied, 0 let go), redrawing the wires each frame
+const spring=(lane,t,to,done)=>{if(still.matches){t.amp=to;apply(lane);done&&done();return}
+  let v=0,last=performance.now();t.run=(t.run||0)+1;const run=t.run;
+  const step=now=>{if(t.run!==run)return;const dt=Math.min(.032,(now-last)/1000);last=now;
+    v+=(420*(to-t.amp)-22*v)*dt;t.amp+=v*dt;
+    if(Math.abs(to-t.amp)<.003&&Math.abs(v)<.03){t.amp=to;apply(lane);done&&done();return}
+    apply(lane);requestAnimationFrame(step)};requestAnimationFrame(step)};
+const swallowClick=()=>{const kill=e=>{e.stopPropagation();e.preventDefault()};addEventListener('click',kill,true);setTimeout(()=>removeEventListener('click',kill,true),0)};
+const drag=(e,move,end)=>{const mv=ev=>move(ev),up=ev=>{removeEventListener('pointermove',mv);removeEventListener('pointerup',up);removeEventListener('pointercancel',up);end(ev)};
+  addEventListener('pointermove',mv);addEventListener('pointerup',up);addEventListener('pointercancel',up)};
+addEventListener('dblclick',e=>{const el=e.target instanceof Element?e.target.closest('.px-tie'):null;if(!el)return;
+  e.stopPropagation();e.preventDefault();const lane=el.closest('.px-wires'),s=state(lane),t=el.__tie;
+  spring(lane,t,0,()=>{s.ties=s.ties.filter(x=>x!==t);t.g&&t.g.remove();apply(lane)})},true);
+addEventListener('pointerdown',e=>{if(e.button!==0||!(e.target instanceof Element))return;
+  const lane=e.target.closest('.px-wires');if(!lane)return;
+  const s=state(lane),loc=ev=>{const r=lane.getBoundingClientRect();return{x:ev.clientX-r.left,y:ev.clientY-r.top}},a=loc(e);
+  const tieEl=e.target.closest('.px-tie');
+  // drag a tie: the ribbon follows it
+  if(tieEl){e.preventDefault();e.stopPropagation();swallowClick();const t=tieEl.__tie,from={...t.at};
+    lane.classList.add('px-tie-moving');
+    drag(e,ev=>{const b=loc(ev);t.at={x:from.x+b.x-a.x,y:from.y+b.y-a.y};apply(lane)},()=>{lane.classList.remove('px-tie-moving');swallowClick()});return}
+  if(e.target.closest('button'))return;
+  let b=a,line=null,lit=[];e.preventDefault();
+  // which wires the line crosses, in order along it
+  const hits=()=>{const out=[];for(const p of lane.querySelectorAll('path[data-d]')){const d=p.getAttribute('data-d'),c=cross(a,b,sample(d,s.layer));
+      if(c)out.push({p,d,c,u:(c.x-a.x)*(b.x-a.x)+(c.y-a.y)*(b.y-a.y)})}return out.sort((x,y)=>x.u-y.u)};
+  drag(e,ev=>{b=loc(ev);if(!line&&Math.hypot(b.x-a.x,b.y-a.y)<5)return;
+    if(!line){line=document.createElementNS(NS,'line');line.setAttribute('class','px-tie-draw');s.layer.append(line)}
+    line.setAttribute('x1',a.x);line.setAttribute('y1',a.y);line.setAttribute('x2',b.x);line.setAttribute('y2',b.y);
+    // the wires it would tie light up while you draw
+    lit.forEach(p=>p.classList.remove('px-tie-pick'));lit=hits().map(h=>h.p);lit.forEach(p=>p.classList.add('px-tie-pick'))},
+  ()=>{lit.forEach(p=>p.classList.remove('px-tie-pick'));if(!line)return;swallowClick();line.classList.add('px-fade');setTimeout(()=>line.remove(),200);
+    const hs=hits();if(hs.length<2)return;
+    const at={x:hs.reduce((n,h)=>n+h.c.x,0)/hs.length,y:hs.reduce((n,h)=>n+h.c.y,0)/hs.length};
+    const t={at,ang:Math.atan2(b.y-a.y,b.x-a.x)*180/Math.PI,amp:0,g:null,wires:hs.map(h=>({d:h.d,f:h.c.f}))};
+    s.ties.push(t);spring(lane,t,1)})},true);
+// the page redrew some wires (a new layout, a tab coming back): put the ties back on them
+let queued=false;new MutationObserver(ms=>{if(queued)return;
+  if(!ms.some(m=>m.type==='childList'||m.attributeName==='data-d'))return;queued=true;
+  requestAnimationFrame(()=>{queued=false;document.querySelectorAll('.px-wires').forEach(l=>{const s=lanes.get(l);if(s&&s.ties.length)apply(l)})})
+}).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['data-d']});
+})();
 "#;
 
 const MANIFEST_JSON: &str = r##"{"name":"Parallax","short_name":"Parallax","start_url":"/","display":"standalone","background_color":"#0c0c0c","theme_color":"#0c0c0c","icons":[{"src":"/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"/icon-maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}"##;
