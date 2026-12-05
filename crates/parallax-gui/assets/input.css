@@ -285,15 +285,26 @@
   .px-inspector { width: 18rem; flex-shrink: 0; background: var(--px-surface); border-left: 1px solid var(--px-border); padding: 1rem; }
   .px-kv { display: flex; justify-content: space-between; gap: 0.75rem; padding-block: var(--spacing-row-y); }
 
-  /* The one badge: a pill. Every tone carries a 1px border (clear on the tinted ones) so they are all the same height. */
-  .px-pill { display: inline-flex; align-items: center; gap: 0.25rem; font-size: var(--text-caption); font-weight: 500; line-height: 1.35; padding: 0.125rem 0.5rem; border-radius: 9999px; border: 1px solid transparent; white-space: nowrap; }
-  .px-pill-ok { background: var(--px-wg-soft); color: var(--px-wg); }
-  /* on a topology node (itself the raised colour) the neutral pill sinks instead, so it still reads as a pill */
-  .px-node .px-pill-neutral { background: var(--px-surface); }
-  .px-pill-neutral { background: var(--px-elevated); border: 1px solid var(--px-border); color: var(--px-ink-2); }
-  .px-pill-accent { background: var(--px-crimson-soft); border: 1px solid var(--px-crimson-ring); color: var(--px-crimson); }
+  /* Badges come in three kinds, and only one of them has colour:
+     - Status: how something is doing. A dot and a word: ok (green), wait (amber), err (crimson), off (grey),
+       info (blue), and trace (crimson) for what is being traced.
+     - Tag: what something is (GUI, everyone, direct, WG, network). Always grey.
+     - Value: a name, host or address, in a mono chip.
+     Status and Tag are the same pill, each with a 1px border (clear on the tinted ones) so they are the same height.
+     .px-sm makes any of them small, for tab titles and pane headers. */
+  .px-status, .px-tag { display: inline-flex; align-items: center; gap: 0.3125rem; font-size: var(--text-caption); font-weight: 500; line-height: 1.35; padding: 0.125rem 0.5rem; border-radius: 9999px; border: 1px solid transparent; white-space: nowrap; }
+  .px-tag { background: var(--px-elevated); border-color: var(--px-border); color: var(--px-ink-2); }
+  .px-status::before { content: ""; flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .px-status-ok { background: var(--px-wg-soft); color: var(--px-wg); }
+  .px-status-wait { background: var(--px-amber-soft); color: var(--px-amber); }
+  .px-status-err, .px-status-trace { background: var(--px-crimson-soft); border-color: var(--px-crimson-ring); color: var(--px-crimson); }
+  .px-status-off { background: var(--px-elevated); border-color: var(--px-border); color: var(--px-ink-2); }
+  .px-status-off::before { background: var(--px-muted); }
+  .px-status-info { background: var(--px-ts-soft); color: var(--px-ts); }
 
-  .px-chip-mono { @apply text-xs; border: 0 !important; box-shadow: inset 0 0 0 1px var(--px-edge-inset); font-family: var(--font-mono); font-variant-numeric: tabular-nums; padding: 0.25rem 0.625rem; border-radius: var(--radius-control); background: var(--px-canvas); border: 1px solid var(--px-border); color: var(--px-ink); }
+  .px-value { @apply text-xs; display: inline-flex; align-items: center; box-shadow: inset 0 0 0 1px var(--px-edge-inset); font-family: var(--font-mono); font-variant-numeric: tabular-nums; padding: 0.25rem 0.625rem; border-radius: var(--radius-control); background: var(--px-canvas); color: var(--px-ink); }
+  .px-tag.px-sm, .px-status.px-sm, .px-value.px-sm { height: 18px; padding: 0 0.375rem; font-size: 11px; border-radius: 0.3125rem; }
+  .px-status.px-sm, .px-tag.px-sm { border-radius: 9999px; }
 
   .px-node { position: relative; width: 100%; height: 62px; text-align: left; border-radius: var(--radius-control); border-width: 1px; padding: 0.5rem 0.75rem; display: flex; flex-direction: column; justify-content: center; cursor: pointer;
     transition-property: background-color, border-color, opacity; transition-duration: 150ms; transition-timing-function: var(--ease-out-strong); }
@@ -309,7 +320,7 @@
     .px-icon-btn:hover { background: var(--px-hover); }
   }
   @supports (corner-shape: superellipse(1.4)) {
-    .px-panel, .px-chip-mono, .px-node, .px-modal { corner-shape: superellipse(1.4); }
+    .px-panel, .px-value, .px-node, .px-modal { corner-shape: superellipse(1.4); }
   }
 }
 
@@ -496,8 +507,6 @@ main { scrollbar-gutter: stable; }
 .px-ov-addr { flex: 0 1 168px; min-width: 0; text-align: right; }
 /* (on a phone there is no room for a middle column: the state ends the row, and the name keeps a minimum) */
 @media (max-width: 639px) { .px-ov-status { order: 2; flex: 0 0 auto; } .px-ov-addr { flex: 0 1 auto; } .px-ov-row > div.flex-1 { min-width: 86px; } }
-.px-pill-dot { flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.px-pill-wait { background: var(--px-amber-soft); color: var(--px-amber); }
 .px-ov-dot { flex-shrink: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--px-wg); }
 .px-ov-dot-wait { background: var(--px-amber); }
 .px-ov-dot-off { background: var(--px-muted); }

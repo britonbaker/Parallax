@@ -273,19 +273,19 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
                 div { class: "px-panel overflow-hidden",
                     div { class: "px-ov-head",
                         h2 { class: "px-label-lg", "Listeners" }
-                        span { class: if up == total { "px-pill px-pill-ok" } else { "px-pill px-pill-neutral" },
+                        span { class: if up == total { "px-status px-status-ok" } else { "px-status px-status-off" },
                             "{up} of {total} up"
                         }
                     }
                     for l in &ov.listeners {
                         {
                             let (d, title, sub, mono) = listener_face(l);
-                            // its state as a pill with the dot inside, in a column of its own (the same place on every
+                            // its state as a status (a dot and a word), in a column of its own (the same place on every
                             // row), then the address at the right edge
                             let (pill, word) = match l.status.as_str() {
-                                "active" | "connected" => ("px-pill px-pill-ok", "up".to_string()),
-                                "waiting" => ("px-pill px-pill-wait", "waiting".to_string()),
-                                other => ("px-pill px-pill-neutral", other.to_string()),
+                                "active" | "connected" => ("px-status px-status-ok", "up".to_string()),
+                                "waiting" => ("px-status px-status-wait", "waiting".to_string()),
+                                other => ("px-status px-status-off", other.to_string()),
                             };
                             let meaning = match l.status.as_str() {
                                 "active" | "connected" => "Up and accepting connections",
@@ -296,7 +296,6 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
                                 OvRow { key: "{l.name}", d, title, sub, mono,
                                     span { class: "px-ov-status",
                                         span { class: "{pill}", title: "{meaning}",
-                                            span { class: "px-pill-dot" }
                                             "{word}"
                                         }
                                     }
@@ -322,13 +321,13 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
                         d: G_FILE,
                         title: "Activity logging",
                         sub: log_sub,
-                        span { class: if logging_on { "px-pill px-pill-ok" } else { "px-pill px-pill-neutral" }, "{ov.log_level}" }
+                        span { class: if logging_on { "px-status px-status-ok" } else { "px-status px-status-off" }, "{ov.log_level}" }
                     }
                     OvRow {
                         d: G_AT,
                         title: "DNS query logging",
                         sub: dns_sub,
-                        span { class: if ov.log_dns { "px-pill px-pill-ok" } else { "px-pill px-pill-neutral" },
+                        span { class: if ov.log_dns { "px-status px-status-ok" } else { "px-status px-status-off" },
                             if ov.log_dns { "on" } else { "off" }
                         }
                     }
@@ -336,7 +335,7 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
                         d: G_ARCHIVE,
                         title: "Backups",
                         sub: ov.backup_summary.clone(),
-                        span { class: if backups_on { "px-pill px-pill-ok" } else { "px-pill px-pill-neutral" },
+                        span { class: if backups_on { "px-status px-status-ok" } else { "px-status px-status-off" },
                             if backups_on { "on" } else { "off" }
                         }
                     }
@@ -345,7 +344,7 @@ pub fn OverviewPanel(snap: DashboardSnapshot, on_open_logs: EventHandler<()>) ->
                         title: "Headscale server",
                         sub: ov.headscale_url.clone(),
                         mono: true,
-                        span { class: if ov.headscale_connected { "px-pill px-pill-ok" } else { "px-pill px-pill-neutral" },
+                        span { class: if ov.headscale_connected { "px-status px-status-ok" } else { "px-status px-status-wait" },
                             if ov.headscale_connected { "connected" } else { "waiting" }
                         }
                     }

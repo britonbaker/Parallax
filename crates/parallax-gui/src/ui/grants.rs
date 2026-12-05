@@ -20,16 +20,16 @@ pub fn GrantsPanel(grants: Vec<GrantRow>) -> Element {
                         h3 { class: "text-sm font-semibold text-px-ink truncate", "{g.name}" }
                         div { class: "flex flex-wrap items-center gap-1.5",
                             if g.has_gui {
-                                span { class: "px-pill px-pill-accent font-medium ", "GUI" }
+                                span { class: "px-tag", "GUI" }
                             }
                             if g.everyone {
-                                span { class: "px-pill bg-px-amber-soft text-px-amber", "everyone" }
+                                span { class: "px-tag", "everyone" }
                             }
                             if g.direct {
-                                span { class: "px-pill bg-px-amber-soft text-px-amber", "direct" }
+                                span { class: "px-tag", "direct" }
                             }
                             if let Some(lvl) = &g.log {
-                                span { class: "px-pill px-pill-neutral tabular-mono ", "log: {lvl}" }
+                                span { class: "px-tag", "log: {lvl}" }
                             }
                         }
                     }
@@ -40,7 +40,7 @@ pub fn GrantsPanel(grants: Vec<GrantRow>) -> Element {
                         } else {
                             div { class: "flex flex-wrap gap-1.5",
                                 for r in &g.rules {
-                                    span { class: "text-xs tabular-mono px-2 py-0.5 rounded-md bg-px-elevated border border-px-border text-px-ink", "{r}" }
+                                    span { class: "px-value", "{r}" }
                                 }
                             }
                         }
@@ -54,7 +54,7 @@ pub fn GrantsPanel(grants: Vec<GrantRow>) -> Element {
                         } else {
                             div { class: "flex flex-wrap gap-1.5",
                                 for p in &g.peers {
-                                    span { class: "px-pill px-pill-neutral tabular-mono ", "{p}" }
+                                    span { class: "px-value", "{p}" }
                                 }
                             }
                         }

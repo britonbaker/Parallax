@@ -39,27 +39,28 @@ pub struct SelectOption {
     pub label: String,
 }
 
-/// Visual tone for [`Badge`].
+/// How something is doing, for [`StatusPill`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BadgeTone {
-    Neutral,
-    Crimson,
-    Emerald,
-    Sky,
-    Amber,
+pub enum Status {
+    Ok,
+    Wait,
+    Err,
+    Off,
+    Info,
 }
 
+/// A status: a dot and a word, in the status colour. The only badge with colour.
 #[component]
-pub fn Badge(label: String, tone: BadgeTone) -> Element {
+pub fn StatusPill(label: String, tone: Status) -> Element {
     let cls = match tone {
-        BadgeTone::Neutral => "bg-px-elevated border border-px-border text-px-ink-2",
-        BadgeTone::Crimson => "bg-px-crimson-soft text-px-crimson border border-px-crimson-ring",
-        BadgeTone::Emerald => "bg-px-wg-soft text-px-wg",
-        BadgeTone::Sky => "bg-px-ts-soft text-px-ts",
-        BadgeTone::Amber => "bg-px-amber-soft text-px-amber",
+        Status::Ok => "px-status-ok",
+        Status::Wait => "px-status-wait",
+        Status::Err => "px-status-err",
+        Status::Off => "px-status-off",
+        Status::Info => "px-status-info",
     };
     rsx! {
-        span { class: "px-pill {cls}", "{label}" }
+        span { class: "px-status {cls}", "{label}" }
     }
 }
 
@@ -602,28 +603,16 @@ pub fn Panel(#[props(default)] class: String, children: Element) -> Element {
     rsx! { div { class: "px-panel {class}", {children} } }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PillTone {
-    Neutral,
-    Accent,
-    Mono,
+/// What something is (GUI, everyone, direct, WG, network): a grey pill.
+#[component]
+pub fn Tag(children: Element) -> Element {
+    rsx! { span { class: "px-tag", {children} } }
 }
 
-/// Small rounded tag.
+/// A name, host or address in a mono chip.
 #[component]
-pub fn Pill(tone: PillTone, children: Element) -> Element {
-    let cls = match tone {
-        PillTone::Neutral => "px-pill px-pill-neutral",
-        PillTone::Accent => "px-pill px-pill-accent",
-        PillTone::Mono => "px-pill px-pill-neutral tabular-mono",
-    };
-    rsx! { span { class: "{cls}", {children} } }
-}
-
-/// A monospace value in a bordered chip (names, addresses, revisions).
-#[component]
-pub fn MonoChip(children: Element) -> Element {
-    rsx! { div { class: "px-chip-mono", {children} } }
+pub fn ValueChip(children: Element) -> Element {
+    rsx! { span { class: "px-value", {children} } }
 }
 
 /// Label on the left, value on the right.

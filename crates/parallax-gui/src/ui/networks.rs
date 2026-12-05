@@ -35,7 +35,7 @@ pub fn NetworksServicesPanel(snap: DashboardSnapshot) -> Element {
                             if n.domains.is_empty() { "—" } else { "{n.domains.join(\", \")}" }
                         }
                         td { class: "px-td",
-                            span { class: "px-pill px-pill-neutral",
+                            span { class: "px-tag",
                                 if n.masquerade { "masquerade" } else { "routed" }
                             }
                         }
@@ -54,7 +54,7 @@ pub fn NetworksServicesPanel(snap: DashboardSnapshot) -> Element {
                             span { class: "font-semibold text-px-ink truncate", "{n.name}" }
                             span { class: "text-xs tabular-mono text-px-muted shrink-0", "{n.interface}" }
                         }
-                        span { class: "px-pill px-pill-neutral shrink-0",
+                        span { class: "px-tag shrink-0",
                             if n.masquerade { "masquerade" } else { "routed" }
                         }
                     }
@@ -92,7 +92,7 @@ pub fn NetworksServicesPanel(snap: DashboardSnapshot) -> Element {
                         td { class: "px-td",
                             if s.proxied {
                                 div { class: "flex flex-wrap gap-1 items-center",
-                                    span { class: "px-pill px-pill-accent", "HTTPS proxy" }
+                                    span { class: "px-tag", "HTTPS proxy" }
                                     for h in &s.hostnames {
                                         span { class: "text-xs tabular-mono text-px-ink", "{h}" }
                                     }
@@ -114,9 +114,9 @@ pub fn NetworksServicesPanel(snap: DashboardSnapshot) -> Element {
                     div { class: "flex items-center justify-between gap-2",
                         span { class: "font-semibold text-px-ink truncate", "{s.name}" }
                         if s.proxied {
-                            span { class: "px-pill px-pill-accent shrink-0", "HTTPS proxy" }
+                            span { class: "px-tag shrink-0", "HTTPS proxy" }
                         } else {
-                            span { class: "px-pill px-pill-neutral shrink-0", "direct" }
+                            span { class: "px-tag shrink-0", "direct" }
                         }
                     }
                     div { class: "text-xs tabular-mono text-px-ink-2 break-all",
@@ -125,7 +125,7 @@ pub fn NetworksServicesPanel(snap: DashboardSnapshot) -> Element {
                     if s.proxied && !s.hostnames.is_empty() {
                         div { class: "flex flex-wrap gap-1 pt-0.5",
                             for h in &s.hostnames {
-                                span { class: "px-pill px-pill-neutral tabular-mono", "{h}" }
+                                span { class: "px-value", "{h}" }
                             }
                         }
                     }

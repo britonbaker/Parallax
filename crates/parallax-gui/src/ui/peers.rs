@@ -62,11 +62,6 @@ pub fn PeersPanel(
                             } else {
                                 "hover:bg-px-hover cursor-pointer"
                             };
-                            let t_cls = if p.transport == "tailscale" {
-                                "bg-px-ts-soft text-px-ts"
-                            } else {
-                                "bg-px-wg-soft text-px-wg"
-                            };
                             rsx! {
                                 tr {
                                     key: "{p.name}",
@@ -87,13 +82,13 @@ pub fn PeersPanel(
                                         }
                                     }
                                     td { class: "px-td",
-                                        span { class: "px-pill {t_cls}", "{p.transport}" }
+                                        span { class: "px-tag", "{p.transport}" }
                                     }
                                     td { class: "px-td tabular-mono text-px-ink-2", "{p.identity}" }
                                     td { class: "px-td",
                                         div { class: "flex flex-wrap gap-1",
                                             for g in &p.grants {
-                                                span { class: "px-pill px-pill-neutral", "{g}" }
+                                                span { class: "px-tag", "{g}" }
                                             }
                                         }
                                     }
@@ -102,11 +97,11 @@ pub fn PeersPanel(
                                     }
                                     td { class: "px-td",
                                         if p.active {
-                                            span { class: "px-pill px-pill-ok",
+                                            span { class: "px-status px-status-ok",
                                                 if let Some(exp) = &p.expires { "exp {exp}" } else { "active" }
                                             }
                                         } else {
-                                            span { class: "px-pill px-pill-accent",
+                                            span { class: if !p.enabled { "px-status px-status-off" } else { "px-status px-status-err" },
                                                 if !p.enabled { "disabled" } else { "expired" }
                                             }
                                         }
@@ -132,11 +127,6 @@ pub fn PeersPanel(
                     } else {
                         "border-px-border bg-px-surface hover:bg-px-hover"
                     };
-                    let t_cls = if p.transport == "tailscale" {
-                        "bg-px-ts-soft text-px-ts"
-                    } else {
-                        "bg-px-wg-soft text-px-wg"
-                    };
                     let t_short = if p.transport == "tailscale" { "TS" } else { "WG" };
                     rsx! {
                         button {
@@ -148,15 +138,15 @@ pub fn PeersPanel(
                                 div { class: "flex items-center gap-2 min-w-0",
                                     DeviceIcon { icon: icons.read().get(&p.name).cloned() }
                                     span { class: "text-sm font-semibold text-px-ink truncate", "{p.name}" }
-                                    span { class: "px-pill shrink-0 {t_cls}", "{t_short}" }
+                                    span { class: "px-tag shrink-0", "{t_short}" }
                                 }
                                 div { class: "flex items-center gap-1.5 shrink-0",
                                     if p.active {
-                                        span { class: "px-pill px-pill-ok",
+                                        span { class: "px-status px-status-ok",
                                             if let Some(exp) = &p.expires { "exp {exp}" } else { "active" }
                                         }
                                     } else {
-                                        span { class: "px-pill px-pill-accent",
+                                        span { class: if !p.enabled { "px-status px-status-off" } else { "px-status px-status-err" },
                                             if !p.enabled { "disabled" } else { "expired" }
                                         }
                                     }
@@ -172,7 +162,7 @@ pub fn PeersPanel(
                             if !p.grants.is_empty() {
                                 div { class: "flex flex-wrap gap-1 pt-0.5",
                                     for g in &p.grants {
-                                        span { class: "px-pill px-pill-neutral", "{g}" }
+                                        span { class: "px-tag", "{g}" }
                                     }
                                 }
                             }
@@ -218,7 +208,7 @@ pub fn PeersPanel(
                 div { key: "node-card-{n.id}", class: "p-3.5 space-y-1.5 text-xs",
                     div { class: "flex items-center justify-between gap-2",
                         span { class: "font-semibold text-px-ink truncate", "{n.name}" }
-                        span { class: "px-pill px-pill-neutral shrink-0",
+                        span { class: "px-value shrink-0",
                             "{n.mapped_peer.as_deref().unwrap_or(\"unmanaged\")}"
                         }
                     }

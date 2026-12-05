@@ -180,7 +180,7 @@ pub fn TopologyPanel(
             div { class: "flex items-center justify-between gap-2 flex-wrap", onclick: move |e| e.stop_propagation(),
                 if let Some((label, summary)) = trace_summary {
                     div { class: "flex items-center gap-2 min-w-0 flex-wrap",
-                        span { class: "px-pill px-pill-accent",
+                        span { class: "px-status px-status-trace",
                             "Tracing"
                         }
                         span { class: "text-xs font-medium text-px-ink truncate", "{label}" }
@@ -282,11 +282,6 @@ pub fn TopologyPanel(
                                         "border-px-border bg-px-surface hover:bg-px-hover"
                                     };
                                     let opacity = if is_dim { "opacity-45" } else { "opacity-100" };
-                                    let badge_cls = if p.transport == "tailscale" {
-                                        "bg-px-ts-soft text-px-ts"
-                                    } else {
-                                        "bg-px-wg-soft text-px-wg"
-                                    };
                                     let badge_txt = if p.transport == "tailscale" { "TS" } else { "WG" };
                                     let grant_count = topology.edges.iter().filter(|e| e.from == id).count();
                                     rsx! {
@@ -301,9 +296,9 @@ pub fn TopologyPanel(
                                             div { class: "min-w-0 space-y-0.5",
                                                 div { class: "flex items-center gap-2 min-w-0",
                                                     span { class: "text-sm font-semibold text-px-ink truncate", "{p.name}" }
-                                                    span { class: "px-pill shrink-0 {badge_cls}", "{badge_txt}" }
+                                                    span { class: "px-tag shrink-0", "{badge_txt}" }
                                                     if is_linked && !is_sel {
-                                                        span { class: "px-pill px-pill-accent shrink-0", "traced" }
+                                                        span { class: "px-status px-status-trace shrink-0", "traced" }
                                                     }
                                                 }
                                                 div { class: "text-xs tabular-mono text-px-muted truncate",
@@ -349,16 +344,16 @@ pub fn TopologyPanel(
                                                 div { class: "flex items-center gap-1.5 flex-wrap",
                                                     span { class: "text-sm font-semibold text-px-ink truncate", "{g.name}" }
                                                     if g.has_gui {
-                                                        span { class: "px-pill px-pill-accent", "GUI" }
+                                                        span { class: "px-tag", "GUI" }
                                                     } else if g.everyone {
-                                                        span { class: "px-pill bg-px-amber-soft text-px-amber", "everyone" }
+                                                        span { class: "px-tag", "everyone" }
                                                     } else if g.direct {
-                                                        span { class: "px-pill bg-px-amber-soft text-px-amber", "direct" }
+                                                        span { class: "px-tag", "direct" }
                                                     } else {
-                                                        span { class: "px-pill px-pill-neutral", "{g.attached_count} peer(s)" }
+                                                        span { class: "px-tag", "{g.attached_count} peer(s)" }
                                                     }
                                                     if is_linked && !is_sel {
-                                                        span { class: "px-pill px-pill-accent", "traced" }
+                                                        span { class: "px-status px-status-trace", "traced" }
                                                     }
                                                 }
                                                 div { class: "text-xs text-px-muted truncate", "{g.subtitle}" }
@@ -386,11 +381,6 @@ pub fn TopologyPanel(
                                         "border-px-border bg-px-surface hover:bg-px-hover"
                                     };
                                     let opacity = if is_dim { "opacity-45" } else { "opacity-100" };
-                                    let pill_cls = if t.kind == "gui" {
-                                        "bg-px-crimson-soft text-px-crimson border border-px-crimson-ring"
-                                    } else {
-                                        "bg-px-elevated border border-px-border text-px-ink-2"
-                                    };
                                     rsx! {
                                         button {
                                             key: "mt-{id}",
@@ -403,9 +393,9 @@ pub fn TopologyPanel(
                                             div { class: "min-w-0 space-y-0.5",
                                                 div { class: "flex items-center gap-1.5 flex-wrap",
                                                     span { class: "text-sm font-semibold text-px-ink truncate", "{t.name}" }
-                                                    span { class: "px-pill {pill_cls}", "{t.kind}" }
+                                                    span { class: "px-tag", "{t.kind}" }
                                                     if is_linked && !is_sel {
-                                                        span { class: "px-pill px-pill-accent", "traced" }
+                                                        span { class: "px-status px-status-trace", "traced" }
                                                     }
                                                 }
                                                 div { class: "text-xs tabular-mono text-px-muted truncate", "{t.subtitle}" }
@@ -451,11 +441,6 @@ pub fn TopologyPanel(
                                     "border-px-border bg-px-elevated hover:border-px-border-strong"
                                 };
                                 let opacity = if is_dim { "opacity-35" } else { "opacity-100" };
-                                let badge_cls = if p.transport == "tailscale" {
-                                    "bg-px-ts-soft text-px-ts"
-                                } else {
-                                    "bg-px-wg-soft text-px-wg"
-                                };
                                 let badge_txt = if p.transport == "tailscale" { "TS" } else { "WG" };
                                 rsx! {
                                     button {
@@ -471,7 +456,7 @@ pub fn TopologyPanel(
                                                 super::components::DeviceIcon { icon: icons.read().get(&p.name).cloned() }
                                                 span { class: "font-semibold text-xs text-px-ink truncate", "{p.name}" }
                                             }
-                                            span { class: "px-pill {badge_cls}", "{badge_txt}" }
+                                            span { class: "px-tag", "{badge_txt}" }
                                         }
                                         div { class: "text-[10.5px] text-px-muted tabular-mono truncate mt-0.5", "{p.subtitle}" }
                                         span { class: "absolute -right-1 top-1/2 -translate-y-1/2 w-2 h-2 rounded-full bg-px-surface border-2 border-px-border-strong" }
@@ -563,11 +548,6 @@ pub fn TopologyPanel(
                                     "border-px-border bg-px-elevated hover:border-px-border-strong"
                                 };
                                 let opacity = if is_dim { "opacity-35" } else { "opacity-100" };
-                                let pill_cls = if t.kind == "gui" {
-                                    "bg-px-crimson-soft text-px-crimson border border-px-crimson-ring"
-                                } else {
-                                    "bg-px-surface border border-px-border text-px-ink-2"
-                                };
                                 rsx! {
                                     button {
                                         r#type: "button",
@@ -580,7 +560,7 @@ pub fn TopologyPanel(
                                         span { class: "absolute -left-1 top-1/2 -translate-y-1/2 w-2 h-2 rounded-full bg-px-surface border-2 border-px-border-strong" }
                                         div { class: "flex items-center justify-between gap-2",
                                             span { class: "font-semibold text-xs text-px-ink truncate", "{t.name}" }
-                                            span { class: "px-pill {pill_cls}", "{t.kind}" }
+                                            span { class: "px-tag", "{t.kind}" }
                                         }
                                         div { class: "text-[10.5px] text-px-muted tabular-mono truncate mt-0.5", "{t.subtitle}" }
                                     }

@@ -36,11 +36,11 @@ pub fn InspectorDrawer(
     {
         if let Some(g) = snap.grants.iter().find(|g| g.name == grant_name) {
             let badge = if g.has_gui {
-                Some(("GUI", "px-pill-accent"))
+                Some(("GUI", "px-tag"))
             } else if g.everyone {
-                Some(("everyone", "bg-px-amber-soft text-px-amber"))
+                Some(("everyone", "px-tag"))
             } else if g.direct {
-                Some(("direct", "bg-px-amber-soft text-px-amber"))
+                Some(("direct", "px-tag"))
             } else {
                 None
             };
@@ -56,7 +56,7 @@ pub fn InspectorDrawer(
                             div { class: "text-xs text-px-muted", "No rules (grants nothing)." }
                         } else {
                             for r in &g.rules {
-                                div { class: "px-chip-mono break-words", "{r}" }
+                                div { class: "px-value break-words", "{r}" }
                             }
                         }
                     }
@@ -87,7 +87,7 @@ pub fn InspectorDrawer(
             InspectorFrame {
                 title: "Parallax GUI".to_string(),
                 subtitle: "INPUT · explicit gui rule".to_string(),
-                badge: Some(("GUI".to_string(), "px-pill-accent")),
+                badge: Some(("GUI".to_string(), "px-tag")),
                 on_close,
                 p { class: "text-xs text-px-ink-2 leading-relaxed",
                     "Peers coming in over WireGuard or Tailscale are dropped on the GUI port unless one of their grants carries an explicit gui rule."
@@ -98,7 +98,7 @@ pub fn InspectorDrawer(
                         div { class: "text-xs text-px-muted", "None (loopback / reverse proxy only, or no peer holds a gui rule)" }
                     } else {
                         for name in allowed {
-                            div { class: "px-chip-mono", "{name}" }
+                            div { class: "px-value", "{name}" }
                         }
                     }
                 }
@@ -141,7 +141,7 @@ pub fn InspectorDrawer(
                 InspectorFrame {
                     title: target.name.clone(),
                     subtitle: target.subtitle.clone(),
-                    badge: Some((target.kind.clone(), "px-pill-neutral")),
+                    badge: Some((target.kind.clone(), "px-tag")),
                     on_close,
                     div { class: "space-y-1.5",
                         div { class: "px-label", "Grants reaching target ({reaching_grants.len()})" }
@@ -149,7 +149,7 @@ pub fn InspectorDrawer(
                             div { class: "text-xs text-px-muted", "No grant currently points here." }
                         } else {
                             for gname in reaching_grants {
-                                div { class: "px-chip-mono", "{gname}" }
+                                div { class: "px-value", "{gname}" }
                             }
                         }
                     }
@@ -159,7 +159,7 @@ pub fn InspectorDrawer(
                             div { class: "text-xs text-px-muted", "No active peer currently reaches this target." }
                         } else {
                             for pname in reaching_peers {
-                                div { class: "px-chip-mono", "{pname}" }
+                                div { class: "px-value", "{pname}" }
                             }
                         }
                     }
@@ -177,9 +177,9 @@ pub fn InspectorDrawer(
 
     let jump_name = p.name.clone();
     let (badge_txt, badge_cls) = if p.transport == "tailscale" {
-        ("TS", "bg-px-ts-soft text-px-ts")
+        ("TS", "px-tag")
     } else {
-        ("WG", "bg-px-wg-soft text-px-wg")
+        ("WG", "px-tag")
     };
 
     let icon_peer = p.name.clone();
@@ -252,7 +252,7 @@ pub fn InspectorDrawer(
                             div { class: "bg-px-canvas border border-px-border rounded-lg p-2.5 space-y-0.5",
                                 div { class: "flex items-center justify-between gap-1",
                                     span { class: "text-xs font-medium text-px-ink truncate", "{r.label}" }
-                                    span { class: "px-pill px-pill-neutral lowercase shrink-0", "{r.mode}" }
+                                    span { class: "px-tag lowercase shrink-0", "{r.mode}" }
                                 }
                                 div { class: "text-xs tabular-mono text-px-ink-2 break-all", "{r.target} · {r.ports}" }
                                 if let Some(real) = &r.real {
@@ -270,23 +270,23 @@ pub fn InspectorDrawer(
                 div { class: "flex items-center justify-between text-xs py-1 border-b border-px-border",
                     span { class: "text-px-ink-2", "Parallax GUI" }
                     if p.can_reach_gui {
-                        span { class: "px-pill px-pill-ok", "allowed" }
+                        span { class: "px-status px-status-ok", "allowed" }
                     } else {
                         // the default for a peer, not a fault: no alarm colour
-                        span { class: "px-pill px-pill-neutral", "denied" }
+                        span { class: "px-status px-status-err", "denied" }
                     }
                 }
                 div { class: "flex items-center justify-between text-xs py-1 border-b border-px-border",
                     span { class: "text-px-ink-2", "Public DNS" }
                     if p.public_dns {
-                        span { class: "px-pill px-pill-ok", "allowed" }
+                        span { class: "px-status px-status-ok", "allowed" }
                     } else {
-                        span { class: "px-pill px-pill-neutral", "refused" }
+                        span { class: "px-status px-status-err", "refused" }
                     }
                 }
                 div { class: "flex items-center justify-between text-xs py-1",
                     span { class: "text-px-ink-2", "Activity logging" }
-                    span { class: "px-pill px-pill-neutral", "{p.log_level}" }
+                    span { class: "px-tag", "{p.log_level}" }
                 }
             }
 
@@ -295,10 +295,10 @@ pub fn InspectorDrawer(
                     div { class: "px-label", "DNS Names Answered" }
                     div { class: "flex flex-wrap gap-1",
                         for z in &p.dns_zones {
-                            span { class: "px-pill px-pill-neutral tabular-mono", "*.{z}" }
+                            span { class: "px-value", "*.{z}" }
                         }
                         for h in &p.dns_hostnames {
-                            span { class: "px-pill px-pill-neutral tabular-mono", "{h}" }
+                            span { class: "px-value", "{h}" }
                         }
                     }
                 }
@@ -355,7 +355,7 @@ fn InspectorFrame(
                         div { class: "flex items-center gap-2 min-w-0",
                             div { class: "text-sm font-semibold text-px-ink truncate", "{title}" }
                             if let Some((badge_txt, badge_cls)) = badge {
-                                span { class: "px-pill shrink-0 {badge_cls}", "{badge_txt}" }
+                                span { class: "shrink-0 {badge_cls}", "{badge_txt}" }
                             }
                         }
                         div { class: "text-xs text-px-muted tabular-mono truncate mt-0.5", "{subtitle}" }

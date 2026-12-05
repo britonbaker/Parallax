@@ -83,9 +83,9 @@ pub fn LogsPanel(
                                         td { class: "px-td",
                                             span {
                                                 class: if r.verdict.contains("denied") || r.verdict.contains("refused") {
-                                                    "px-pill px-pill-accent"
+                                                    "px-status px-status-err"
                                                 } else {
-                                                    "px-pill px-pill-ok"
+                                                    "px-status px-status-ok"
                                                 },
                                                 "{r.verdict}"
                                             }
@@ -109,9 +109,9 @@ pub fn LogsPanel(
                                         }
                                         span {
                                             class: if r.verdict.contains("denied") || r.verdict.contains("refused") {
-                                                "px-pill px-pill-accent shrink-0"
+                                                "px-status px-status-err shrink-0"
                                             } else {
-                                                "px-pill px-pill-ok shrink-0"
+                                                "px-status px-status-ok shrink-0"
                                             },
                                             "{r.verdict}"
                                         }

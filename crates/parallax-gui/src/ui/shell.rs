@@ -2966,13 +2966,13 @@ fn NotificationPopover(
                 div { class: "flex items-center gap-2 min-w-0",
                     span { class: "text-sm font-semibold text-px-ink", "Notifications" }
                     if err_count > 0 {
-                        span { class: "px-pill px-pill-accent", "{err_count} error" }
+                        span { class: "px-status px-status-err", "{err_count} error" }
                     }
                     if warn_count > 0 {
-                        span { class: "px-pill bg-px-amber-soft text-px-amber", "{warn_count} warning" }
+                        span { class: "px-status px-status-wait", "{warn_count} warning" }
                     }
                     if info_count > 0 {
-                        span { class: "px-pill bg-px-ts-soft text-px-ts", "{info_count} info" }
+                        span { class: "px-status px-status-info", "{info_count} info" }
                     }
                 }
                 button {
@@ -3765,7 +3765,7 @@ fn PaneTabStrip(
                                                 div { class: "flex-1 min-w-0 flex items-center gap-1.5 overflow-hidden",
                                                     span { class: "truncate", "{view.title()}" }
                                                     if let Some(badge) = filter_badge {
-                                                        span { class: "text-xs tabular-mono px-1 rounded bg-px-canvas/80 border border-px-border text-px-ink-2 truncate max-w-[68px] shrink",
+                                                        span { class: "px-value px-sm text-px-ink-2 truncate max-w-[68px] shrink",
                                                             "{badge}"
                                                         }
                                                     }
@@ -3863,7 +3863,7 @@ fn PaneTabStrip(
                 if show_pane_ctl {
                     span { class: "w-px h-3.5 bg-px-border mx-0.5" }
                     if pane_zoomed {
-                        span { class: "inline-flex items-center h-5 text-[11px] tabular-mono px-1.5 mr-0.5 rounded bg-px-elevated border border-px-border text-px-muted shrink-0",
+                        span { class: "px-tag px-sm tabular-mono mr-0.5 shrink-0",
                             "zoomed · {pane_count}"
                         }
                     }

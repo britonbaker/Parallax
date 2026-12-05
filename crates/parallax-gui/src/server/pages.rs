@@ -444,11 +444,17 @@ addEventListener('focusout',hide)})();
 // it springs into place like a rubber band. Drag a tie to move the bundle, double-click it to let the wires go.
 // Each wire keeps its untied shape in data-d, so the ties hold when the page redraws the wires.
 (()=>{const NS='http://www.w3.org/2000/svg',N=80,GAP=4,still=matchMedia('(prefers-reduced-motion: reduce)');
-const lanes=new WeakMap(),cache=new Map();let probe=null;
+const lanes=new WeakMap(),cache=new Map(),KEY='px-zip-ties';let probe=null;
+// The ties are kept in this browser, so they are still there after a reload; every Topology pane shows the same ones.
+const stored=()=>{try{const v=JSON.parse(localStorage.getItem(KEY)||'[]');return Array.isArray(v)?v:[]}catch(_){return[]}};
+const fresh=()=>stored().filter(t=>t&&t.at&&Array.isArray(t.wires)).map(t=>({at:{x:+t.at.x,y:+t.at.y},ang:+t.ang||0,amp:1,g:null,wires:t.wires.map(w=>({d:String(w.d),f:+w.f}))}));
 const state=lane=>{let s=lanes.get(lane);
-  if(!s){s={ties:[],layer:null};lanes.set(lane,s)}
+  if(!s){s={ties:fresh(),layer:null};lanes.set(lane,s)}
   if(!s.layer||!s.layer.isConnected){s.layer=document.createElementNS(NS,'svg');s.layer.setAttribute('class','px-tie-layer');lane.append(s.layer);s.ties.forEach(t=>t.g=null)}
   return s};
+// keep this lane's ties, and show them in the other Topology panes too
+const save=lane=>{try{localStorage.setItem(KEY,JSON.stringify(state(lane).ties.map(t=>({at:t.at,ang:t.ang,wires:t.wires}))))}catch(_){}
+  document.querySelectorAll('.px-wires').forEach(l=>{const o=lanes.get(l);if(l===lane||!o)return;o.ties.forEach(t=>t.g&&t.g.remove());o.ties=fresh();apply(l)})};
 // a path as N+1 points evenly along it
 const sample=(d,layer)=>{let pts=cache.get(d);if(pts)return pts;
   if(!probe||!probe.isConnected){probe=document.createElementNS(NS,'path');probe.setAttribute('visibility','hidden');layer.append(probe)}
@@ -473,6 +479,7 @@ const route=(pts,stops)=>{const n=pts.length-1;
     d+=' C '+(A.p.x+A.v.x*k).toFixed(2)+' '+(A.p.y+A.v.y*k).toFixed(2)+', '+(B.p.x-B.v.x*k).toFixed(2)+' '+(B.p.y-B.v.y*k).toFixed(2)+', '+B.p.x.toFixed(2)+' '+B.p.y.toFixed(2)}
   return d};
 const apply=lane=>{const s=state(lane),paths=[...lane.querySelectorAll('path[data-d]')],have=new Set(paths.map(p=>p.getAttribute('data-d')));
+  if(!paths.length)return;
   // a tie whose wires the page no longer draws goes away
   s.ties=s.ties.filter(t=>{t.wires=t.wires.filter(w=>have.has(w.d));if(t.wires.length<2){t.g&&t.g.remove();return false}return true});
   for(const p of paths){const base=p.getAttribute('data-d'),stops=[];
@@ -504,7 +511,7 @@ const drag=(e,move,end)=>{const mv=ev=>move(ev),up=ev=>{removeEventListener('poi
   addEventListener('pointermove',mv);addEventListener('pointerup',up);addEventListener('pointercancel',up)};
 addEventListener('dblclick',e=>{const el=e.target instanceof Element?e.target.closest('.px-tie'):null;if(!el)return;
   e.stopPropagation();e.preventDefault();const lane=el.closest('.px-wires'),s=state(lane),t=el.__tie;
-  spring(lane,t,0,()=>{s.ties=s.ties.filter(x=>x!==t);t.g&&t.g.remove();apply(lane)})},true);
+  spring(lane,t,0,()=>{s.ties=s.ties.filter(x=>x!==t);t.g&&t.g.remove();apply(lane);save(lane)})},true);
 addEventListener('pointerdown',e=>{if(e.button!==0||!(e.target instanceof Element))return;
   const lane=e.target.closest('.px-wires');if(!lane)return;
   const s=state(lane),loc=ev=>{const r=lane.getBoundingClientRect();return{x:ev.clientX-r.left,y:ev.clientY-r.top}},a=loc(e);
@@ -512,7 +519,7 @@ addEventListener('pointerdown',e=>{if(e.button!==0||!(e.target instanceof Elemen
   // drag a tie: the ribbon follows it
   if(tieEl){e.preventDefault();e.stopPropagation();swallowClick();const t=tieEl.__tie,from={...t.at};
     lane.classList.add('px-tie-moving');
-    drag(e,ev=>{const b=loc(ev);t.at={x:from.x+b.x-a.x,y:from.y+b.y-a.y};apply(lane)},()=>{lane.classList.remove('px-tie-moving');swallowClick()});return}
+    drag(e,ev=>{const b=loc(ev);t.at={x:from.x+b.x-a.x,y:from.y+b.y-a.y};apply(lane)},()=>{lane.classList.remove('px-tie-moving');swallowClick();save(lane)});return}
   if(e.target.closest('button'))return;
   let b=a,line=null,lit=[];e.preventDefault();
   // which wires the line crosses, in order along it
@@ -527,11 +534,11 @@ addEventListener('pointerdown',e=>{if(e.button!==0||!(e.target instanceof Elemen
     const hs=hits();if(hs.length<2)return;
     const at={x:hs.reduce((n,h)=>n+h.c.x,0)/hs.length,y:hs.reduce((n,h)=>n+h.c.y,0)/hs.length};
     const t={at,ang:Math.atan2(b.y-a.y,b.x-a.x)*180/Math.PI,amp:0,g:null,wires:hs.map(h=>({d:h.d,f:h.c.f}))};
-    s.ties.push(t);spring(lane,t,1)})},true);
-// the page redrew some wires (a new layout, a tab coming back): put the ties back on them
+    s.ties.push(t);save(lane);spring(lane,t,1)})},true);
+// the page drew or redrew some wires (loading, a new layout, a tab coming back): put the ties on them
 let queued=false;new MutationObserver(ms=>{if(queued)return;
   if(!ms.some(m=>m.type==='childList'||m.attributeName==='data-d'))return;queued=true;
-  requestAnimationFrame(()=>{queued=false;document.querySelectorAll('.px-wires').forEach(l=>{const s=lanes.get(l);if(s&&s.ties.length)apply(l)})})
+  requestAnimationFrame(()=>{queued=false;document.querySelectorAll('.px-wires').forEach(l=>{if(l.querySelector('path[data-d]')&&state(l).ties.length)apply(l)})})
 }).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['data-d']});
 })();
 "#;

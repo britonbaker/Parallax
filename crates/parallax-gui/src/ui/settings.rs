@@ -335,22 +335,22 @@ pub fn SettingsPanel(
                         }
                         Group { label: if tabs_on { "Shortcuts" } else { "Shortcuts (when tabs are on)" },
                             Row { title: "Open a view in a new tab", sub: "The same view can be open more than once",
-                                span { class: "px-chip-mono", "Middle-click its menu item" } }
+                                span { class: "px-value", "Middle-click its menu item" } }
                             Row { title: "Open a view in a split to the right", sub: "",
-                                span { class: "px-chip-mono", "Alt / Ctrl / Cmd + Click" } }
+                                span { class: "px-value", "Alt / Ctrl / Cmd + Click" } }
                             Row { title: "Open a view in a split below", sub: "",
-                                span { class: "px-chip-mono", "Shift + Alt / Ctrl + Click" } }
+                                span { class: "px-value", "Shift + Alt / Ctrl + Click" } }
                             Row { title: "Drop into any edge or pane", sub: "",
-                                span { class: "px-chip-mono", "Drag a menu item or tab" } }
+                                span { class: "px-value", "Drag a menu item or tab" } }
                         }
                         p { class: "text-xs text-px-muted md:hidden", "Tabs and splits are for wider screens." }
                     },
                     Section::Logging => rsx! {
                         Group { label: "",
                             Row { title: "Activity logging", sub: "",
-                                span { class: "px-chip-mono", "{snap.overview.log_level}" } }
+                                span { class: "px-value", "{snap.overview.log_level}" } }
                             Row { title: "DNS query logging", sub: "",
-                                span { class: "px-chip-mono", if snap.overview.log_dns { "enabled" } else { "off" } } }
+                                span { class: "px-value", if snap.overview.log_dns { "enabled" } else { "off" } } }
                             Row { title: "Turn logging on", sub: "On the gateway; this records every connection, for everyone",
                                 CopyCommand { cmd: "parallax log level connections" } }
                         }
@@ -366,7 +366,7 @@ pub fn SettingsPanel(
                     },
                     Section::Headscale => rsx! {
                         Group { label: "",
-                            Row { title: "Server", sub: "", span { class: "px-chip-mono", "{snap.overview.headscale_url}" } }
+                            Row { title: "Server", sub: "", span { class: "px-value", "{snap.overview.headscale_url}" } }
                             Row { title: "Status", sub: "",
                                 span { class: "text-xs text-px-ink", if snap.overview.headscale_connected { "Connected" } else { "Not connected" } } }
                             Row { title: "Nodes seen", sub: "",
@@ -378,17 +378,17 @@ pub fn SettingsPanel(
                         Group { label: "Listening on",
                             for l in snap.overview.listeners.iter() {
                                 Row { title: "{l.name}", sub: "{l.address}",
-                                    span { class: "px-pill px-pill-neutral", "{l.badge}" } }
+                                    span { class: "px-tag", "{l.badge}" } }
                             }
                         }
                         ReadOnlyNote {}
                     },
                     Section::About => rsx! {
                         Group { label: "",
-                            Row { title: "Gateway GUI", sub: "", span { class: "px-chip-mono", "{listen_label}" } }
-                            Row { title: "Config revision", sub: "", span { class: "px-chip-mono", "{snap.overview.revision}" } }
-                            Row { title: "Firewall", sub: "", span { class: "px-chip-mono", "{snap.overview.firewall_backend}" } }
-                            Row { title: "Version", sub: "", span { class: "px-chip-mono", "{env!(\"CARGO_PKG_VERSION\")}" } }
+                            Row { title: "Gateway GUI", sub: "", span { class: "px-value", "{listen_label}" } }
+                            Row { title: "Config revision", sub: "", span { class: "px-value", "{snap.overview.revision}" } }
+                            Row { title: "Firewall", sub: "", span { class: "px-value", "{snap.overview.firewall_backend}" } }
+                            Row { title: "Version", sub: "", span { class: "px-value", "{env!(\"CARGO_PKG_VERSION\")}" } }
                         }
                     },
                 }
@@ -642,7 +642,7 @@ fn SessionsList() -> Element {
                             title: "{s.device}",
                             sub: "Signed in {s.signed_in}",
                             if s.current {
-                                span { class: "px-pill px-pill-neutral", "This browser" }
+                                span { class: "px-tag", "This browser" }
                             } else {
                                 button {
                                     r#type: "button",

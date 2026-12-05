@@ -10,7 +10,7 @@ use dioxus::prelude::*;
 use crate::types::PlanPreview;
 
 use super::components::{
-    ActionButton, AlertKind, Badge, BadgeTone, ButtonVariant, InlineAlert, ModalShell,
+    ActionButton, AlertKind, ButtonVariant, InlineAlert, ModalShell, Status, StatusPill,
 };
 
 #[component]
@@ -163,7 +163,7 @@ pub fn PlanApplyModal(
                         "Configuration Diff (secrets redacted)"
                     }
                     if !plan.has_changes {
-                        Badge { label: "no changes".to_string(), tone: BadgeTone::Neutral }
+                        StatusPill { label: "no changes".to_string(), tone: Status::Off }
                     }
                 }
                 if plan.config_diff.trim().is_empty() {
@@ -199,12 +199,12 @@ pub fn PlanApplyModal(
                                     class: "rounded-lg border border-px-border bg-px-canvas p-2.5 space-y-1.5",
                                     div { class: "flex items-center justify-between gap-2 text-xs",
                                         span { class: "tabular-mono text-px-ink font-medium truncate", "{art.path}" }
-                                        Badge {
+                                        StatusPill {
                                             label: art.change.clone(),
                                             tone: match art.change.as_str() {
-                                                "created" => BadgeTone::Emerald,
-                                                "removed" => BadgeTone::Crimson,
-                                                _ => BadgeTone::Amber,
+                                                "created" => Status::Ok,
+                                                "removed" => Status::Err,
+                                                _ => Status::Wait,
                                             },
                                         }
                                     }
